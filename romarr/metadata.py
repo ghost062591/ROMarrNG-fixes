@@ -257,6 +257,16 @@ IGDB_CATALOG_DETAIL_FIELDS = (
 #: shelf out of a query that looks correct.
 IGDB_MAIN_GAMES = "game_type = 0"
 
+#: What a catalogue search may offer as a requestable game: main games plus
+#: standalone expansions (4), remakes (8), remasters (9), expanded games (10)
+#: and ports (11). Many handheld releases are expanded games or ports in IGDB,
+#: so main games alone hide titles that exist as their own ROMs. DLC, bundles,
+#: episodes, seasons, mods, forks, packs and updates stay out.
+IGDB_CATALOG_GAME_TYPES = (0, 4, 8, 9, 10, 11)
+IGDB_CATALOG_GAMES = (
+    "game_type = (" + ",".join(str(t) for t in IGDB_CATALOG_GAME_TYPES) + ")"
+)
+
 #: IGDB's own ceiling on `limit`. Asking for more is a 400, not a truncation.
 IGDB_MAX_LIMIT = 500
 
@@ -518,14 +528,14 @@ def igdb_catalog_search(cfg: dict, query: str, limit: int, offset: int,
     if query_text:
         # IGDB rejects `search` combined with `sort` (HTTP 406) and returns no
         # rows when `search` is combined with a `where` filter. Request a
-        # relevance-ordered page and apply the main-game, platform and year
+        # relevance-ordered page and apply the game-type, platform and year
         # filters to it locally, preserving IGDB's relevance order.
         rows = igdb_query(
             cfg, "games", f'search "{escaped}"; {IGDB_CATALOG_FIELDS} {page}',
             strict=True,
         )
     else:
-        where = [IGDB_MAIN_GAMES]
+        where = [IGDB_CATALOG_GAMES]
         if platform_ids:
             where.append("platforms = (" + ",".join(str(i) for i in platform_ids) + ")")
         if release_year:
@@ -546,7 +556,7 @@ def igdb_catalog_search(cfg: dict, query: str, limit: int, offset: int,
         consumed += 1
         if query_text:
             try:
-                if int(row.get("game_type") or 0) != 0:
+                if int(row.get("game_type") or 0) not in IGDB_CATALOG_GAME_TYPES:
                     continue
             except (TypeError, ValueError):
                 continue
@@ -594,7 +604,7 @@ def igdb_catalog_popular_page(cfg: dict, offset: int,
     rows = igdb_query(
         cfg, "games",
         f"{IGDB_CATALOG_FIELDS} where id = ({','.join(str(i) for i in ranked)}) "
-        f"& {IGDB_MAIN_GAMES}; limit {len(ranked)};", strict=True,
+        f"& {IGDB_CATALOG_GAMES}; limit {len(ranked)};", strict=True,
     )
     found = {int(row["id"]): row for row in rows if row.get("id")}
     allowed = set(platform_ids or [])
@@ -644,7 +654,7 @@ def igdb_catalog_game(cfg: dict, igdb_id: int,
         rows = igdb_query(
             cfg, "games",
             f"{IGDB_CATALOG_DETAIL_FIELDS} where id = {int(igdb_id)} "
-            f"& {IGDB_MAIN_GAMES}; limit 1;", strict=True,
+            f"& {IGDB_CATALOG_GAMES}; limit 1;", strict=True,
         )
         return igdb_catalog_row(rows[0]) if rows else None
 
@@ -655,7 +665,7 @@ def igdb_catalog_game(cfg: dict, igdb_id: int,
     query = (
         'query games "SeerrNG Game" {'
         f"{IGDB_CATALOG_DETAIL_FIELDS} where id = {int(igdb_id)} "
-        f"& {IGDB_MAIN_GAMES}; limit 1;"
+        f"& {IGDB_CATALOG_GAMES}; limit 1;"
         '}; query release_dates "Platform Release Dates" {'
         "fields d,m,y,release_region.region; "
         f"where game = {int(igdb_id)} & platform = {platform_id} "
