@@ -521,3 +521,12 @@ def _check_network_target(host: str, allow_private: bool) -> None:
         raise OIDCAuthError("provider_host_unavailable")
     if not allow_private and any(not address.is_global for address in addresses):
         raise OIDCAuthError("provider_private_address_blocked")
+
+
+# Keep upstream's settings-based provider available alongside the fork's
+# stricter session-authentication flow.
+from .oidc_compat import (  # noqa: E402
+    COOKIE_NONCE, COOKIE_STATE, COOKIE_TTL, COOKIE_VERIFIER,
+    OidcClient, OidcError, b64url_encode, client_from_settings, generate_pkce,
+    signature_verification_enabled,
+)

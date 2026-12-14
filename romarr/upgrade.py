@@ -17,6 +17,7 @@ upgrade the only one in this class of tool that cannot be wrong.
 from __future__ import annotations
 
 import logging
+import os
 import re
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -124,10 +125,20 @@ class ScanResult:
     candidates: list[Candidate] = field(default_factory=list)
     skipped: int = 0
     error: str = ""
+    warnings: list[str] = field(default_factory=list)
+    next_offset: int | None = None
 
 
 #: Never offered for import. Nothing here is a ROM, and listing them makes an
 #: operator read past twenty rows of noise to find the four that matter.
+# Manual imports can contain No-Intro variants that have a different suffix
+# from what indexers normally use. Keep these aliases out of release scoring.
+MANUAL_EXTENSIONS = {
+    "vic-20": (".20", ".40", ".60", ".70", ".a0", ".b0"),
+    "atari7800": (".bin",),
+    "gamegear": (".sms",),
+}
+
 _IGNORE_SUFFIXES = (
     ".nfo", ".txt", ".diz", ".sfv", ".jpg", ".jpeg", ".png", ".gif",
     ".url", ".md5", ".sha1", ".par2", ".exe", ".bat", ".db", ".ini",
@@ -135,35 +146,93 @@ _IGNORE_SUFFIXES = (
 )
 
 
-def scan(directory, platforms, dats=None, *, limit: int = 2000) -> ScanResult:
-    """Find importable files under a directory.
+def scan(directory, platforms, dats=None, *, limit: int = 2000, offset: int = 0,
+         dat_platform=None, name_filter: str = "", hash_cache: dict | None = None,
+         progress_cb=None) -> ScanResult:
+    """Find importable files under a directory or for a single file path."""
+    import fnmatch
 
-    Radarr calls this Manual Import and it exists for the same reason here:
-    an operator arrives with a library already on disk, and telling them to
-    re-download everything ROMarr could have adopted is absurd.
-
-    The platform is guessed from the extension and the *parent directory
-    name*, in that order. Extension alone is not enough -- `.bin` is Mega
-    Drive, Atari 2600 and a PlayStation track, and `.iso` is five systems --
-    so a file sitting in a folder called `psx` is taken at its word.
-    """
-    root = Path(directory)
-    if not root.is_dir():
-        return ScanResult(error=f"{root} is not a directory")
+    raw_dir = str(directory or "").strip()
+    if not raw_dir:
+        return ScanResult(error="Enter a directory or file path to scan.")
+    root = Path(raw_dir)
+    try:
+        is_dir = root.is_dir()
+        is_file = root.is_file()
+    except OSError as exc:
+        log.warning("manual import cannot access %s: %s", root, exc)
+        return ScanResult(error=f"Cannot access {root}: {exc}")
+    if not is_dir and not is_file:
+        return ScanResult(error=f"{root} is not a directory or file")
 
     by_extension: dict[str, list] = {}
     by_slug = {}
     for platform in platforms:
         by_slug[platform.slug.lower()] = platform
-        for extension in platform.extensions:
+        for extension in (*platform.extensions, *MANUAL_EXTENSIONS.get(platform.slug, ())):
             by_extension.setdefault(extension.lower(), []).append(platform)
 
     result = ScanResult()
-    for path in sorted(root.rglob("*")):
-        if len(result.candidates) >= limit:
-            break
-        if not path.is_file():
-            continue
+    max_warnings = 20
+    remaining = offset
+    filt = str(name_filter or "").strip()
+    filt_low = filt.lower()
+    use_glob = any(ch in filt for ch in ("*", "?", "["))
+
+    def _matches_filter(name: str) -> bool:
+        if not filt:
+            return True
+        low = name.lower()
+        return fnmatch.fnmatch(low, filt_low) if use_glob else (filt_low in low)
+
+    def _on_walk_error(err: OSError) -> None:
+        target = getattr(err, "filename", None) or str(root)
+        detail = getattr(err, "strerror", None) or str(err)
+        log.warning("manual import skipped unreadable path %s: %s", target, detail)
+        if len(result.warnings) < max_warnings:
+            result.warnings.append(f"Skipped unreadable directory {target}: {detail}")
+
+    collected: list[tuple[Path, os.stat_result]] = []
+    if is_file:
+        if _matches_filter(root.name):
+            try:
+                collected.append((root, root.stat()))
+            except OSError as exc:
+                result.skipped += 1
+                result.warnings.append(f"Skipped unreadable file {root}: {exc.strerror or exc}")
+    else:
+        for dirpath, dirnames, filenames in os.walk(root, onerror=_on_walk_error):
+            # Browser uploads have an explicit review folder. Scanning a parent
+            # must never walk partial or already-reviewed staging implicitly.
+            dirnames[:] = sorted(name for name in dirnames if name != ".manual-uploads")
+            filenames.sort()
+            for fname in filenames:
+                if not _matches_filter(fname):
+                    continue
+                path = Path(dirpath) / fname
+                try:
+                    if not path.is_file():
+                        continue
+                    st = path.stat()
+                except OSError as exc:
+                    result.skipped += 1
+                    log.warning("manual import could not read %s: %s", path, exc)
+                    if len(result.warnings) < max_warnings:
+                        result.warnings.append(f"Skipped unreadable file {path}: {exc.strerror or exc}")
+                    continue
+                collected.append((path, st))
+
+    total_collected = len(collected)
+    processed = 0
+
+    for path, st in collected:
+        processed += 1
+        if progress_cb is not None:
+            try:
+                progress_cb(processed, total_collected, path.name)
+            except Exception:
+                pass
+        size = st.st_size
         suffix = path.suffix.lower()
         if suffix in _IGNORE_SUFFIXES:
             result.skipped += 1
@@ -187,24 +256,54 @@ def scan(directory, platforms, dats=None, *, limit: int = 2000) -> ScanResult:
             result.skipped += 1
             continue
 
+        if remaining:
+            remaining -= 1
+            continue
+        if len(result.candidates) >= limit:
+            result.next_offset = offset + len(result.candidates)
+            return result
+
         candidate = Candidate(
             path=str(path), filename=path.name,
-            size=path.stat().st_size,
+            size=size,
             platform=platform.slug, reason=reason,
         )
         if dats is not None:
-            from .dat import hash_file
+            from .chd_header import DVD, chd_media, chd_raw_sha1
+            from .dat import Match, UNKNOWN, file_hash_variants, lookup_hash_variants
 
             try:
-                match = dats.lookup(**hash_file(path))
+                if suffix == ".chd":
+                    media = chd_media(path)
+                    raw_sha = chd_raw_sha1(path) if media == DVD else ""
+                    if raw_sha:
+                        match = dats.lookup(sha1=raw_sha)
+                    else:
+                        match = Match(UNKNOWN)
+                else:
+                    cache_key = (str(path), st.st_size, st.st_mtime_ns, st.st_ctime_ns)
+                    variants = hash_cache.get(cache_key) if hash_cache is not None else None
+                    if variants is None:
+                        variants = file_hash_variants(path)
+                        if hash_cache is not None:
+                            hash_cache[cache_key] = variants
+                    match, _ = lookup_hash_variants(dats, variants)
                 candidate.verdict = match.status
                 candidate.game = match.game
                 # A DAT match is a stronger statement than either guess above,
-                # and it names the actual game rather than the file.
-                if match.status == VERIFIED and match.game:
-                    candidate.reason = f"verified in a DAT as {match.game}"
+                # and it names the actual game (and platform) rather than guessing
+                # from an ambiguous extension.
+                if match.status == VERIFIED:
+                    if dat_platform is not None and match.dat:
+                        resolved_slug = dat_platform(match.dat)
+                        if resolved_slug:
+                            candidate.platform = resolved_slug
+                    if match.game:
+                        candidate.reason = f"verified in a DAT as {match.game}"
             except OSError as exc:
                 log.warning("could not hash %s: %s", path, exc)
+                if len(result.warnings) < max_warnings:
+                    result.warnings.append(f"Could not hash {path.name}: {exc.strerror or exc}")
         result.candidates.append(candidate)
 
     return result

@@ -140,39 +140,59 @@ class Auth:
 
     # -- sessions -----------------------------------------------------------
 
-    def issue_session(self, oidc_identity: dict[str, str] | None = None) -> str:
+    def issue_session(self, subject: str = "", *, role: str = "", policy: str = "") -> str:
         """A signed `<expiry>.<signature>` token.
 
-        Signed with an independent installation key, bound to the administrator
-        key and current security epoch/policy. Revocation does not require
-        changing integration credentials.
+        Signed with the API key, so a session cannot be carried to another
+        install and a rotated key invalidates every outstanding session --
+        which is what rotating a key is for.
+
+        `subject` names who the session belongs to when something other than
+        "whoever holds the key/password" established it -- an OIDC login
+        records the IdP's account here. Absent keeps the old two-part shape
+        byte-for-byte, so sessions issued by earlier builds still validate.
         """
-        expires = int(time.time()) + min(self.session_seconds, 3600 if oidc_identity else self.session_seconds)
-        claims = {"exp": expires, "iat": int(time.time()),
-                  "security": self.security_version()}
-        if oidc_identity:
-            issuer = str(oidc_identity.get("iss") or "")
-            subject = str(oidc_identity.get("sub") or "")
-            if issuer and subject:
-                claims["oidc"] = {"iss": issuer, "sub": subject}
+        expires = int(time.time()) + self.session_seconds
+        claims = {"exp": expires}
+        if subject:
+            claims["sub"] = subject
+        if subject and role and policy:
+            claims.update(role=role, policy=policy)
         body = base64.urlsafe_b64encode(
-            json.dumps(claims, separators=(",", ":")).encode()).decode().rstrip("=")
+            json.dumps(claims).encode()).decode().rstrip("=")
         return f"{body}.{self._sign(body)}"
 
-    def check_session(self, token: str | None) -> bool:
+    def _session_claims(self, token: str | None) -> dict | None:
         if not token or not self.api_key or "." not in token:
-            return False
+            return None
         body, _, signature = token.rpartition(".")
-        if not hmac.compare_digest(signature, self._sign(body)):
-            return False
+        if not signature.isascii() or not hmac.compare_digest(signature, self._sign(body)):
+            return None
         try:
             padding = "=" * (-len(body) % 4)
             claims = json.loads(base64.urlsafe_b64decode(body + padding))
-            return (int(claims["exp"]) > time.time()
-                    and hmac.compare_digest(str(claims.get("security", "")),
-                                            self.security_version()))
-        except Exception:
-            return False
+            if isinstance(claims, dict) and int(claims["exp"]) > time.time():
+                return claims
+        except (KeyError, ValueError, TypeError, OverflowError):
+            return None
+        return None
+
+    def check_session(self, token: str | None) -> bool:
+        """Check a general session. Role sessions require their own live policy."""
+        claims = self._session_claims(token)
+        return claims is not None and "role" not in claims and "policy" not in claims
+
+    def session_subject(self, token: str | None) -> str:
+        """The `sub` claim of a valid session, or "" (password and key logins have none)."""
+        claims = self._session_claims(token)
+        return str(claims.get("sub") or "") if claims else ""
+
+    def session_account(self, token: str | None, policy: str) -> tuple[str, str]:
+        """Return the role and subject of a session issued under the same policy."""
+        claims = self._session_claims(token)
+        if not claims or not policy or claims.get("policy") != policy:
+            return "", ""
+        return str(claims.get("role") or ""), str(claims.get("sub") or "")
 
     def _sign(self, body: str) -> str:
         key = hmac.new((self.session_key or self.api_key).encode(),

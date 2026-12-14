@@ -10,6 +10,7 @@ from __future__ import annotations
 from rom_fixtures import crc_collision
 import hashlib
 
+import hashlib
 import zlib
 import zipfile
 from pathlib import Path
@@ -77,15 +78,23 @@ def test_a_correct_rom_is_reported_verified(tmp_path, dats):
     assert result.verification.game == "Super Metroid (USA)"
 
 
-def test_a_corrupt_rom_is_reported_as_a_bad_dump(tmp_path, dats):
-    """Same size, different bytes. Every other *arr imports this and tells you
-    it succeeded, because filename scoring cannot see inside a file."""
+@pytest.fixture
+def conflicting_dats():
+    contents = b"\x00" + ROM[1:]
+    crc = f"{zlib.crc32(contents) & 0xFFFFFFFF:08x}"
+    index = DatIndex()
+    index.add(parse_dat(DAT.replace(f'crc="{CRC.upper()}"',
+                                   f'crc="{crc}" sha1="{hashlib.sha1(ROM).hexdigest()}"')))
+    return index
+
+
+def test_a_conflicting_sha1_is_reported_as_a_bad_dump(tmp_path, conflicting_dats):
     downloads, lib = tmp_path / "dl", tmp_path / "lib"
     downloads.mkdir()
     corrupt = crc_collision(ROM)
     make_zip(downloads / "g.zip", {"Super Metroid (USA).sfc": corrupt})
 
-    result = import_rom(downloads / "g.zip", SNES, lib, dats=dats)
+    result = import_rom(downloads / "g.zip", SNES, lib, dats=conflicting_dats)
 
     assert result.verification.status == BAD_DUMP
     assert "checksum" in result.verification.detail
@@ -104,7 +113,7 @@ def test_an_unrecognised_rom_is_unknown_and_still_imports(tmp_path, dats):
     assert result.verification.status == UNKNOWN
 
 
-def test_a_bad_dump_still_imports_by_default(tmp_path, dats):
+def test_a_bad_dump_still_imports_by_default(tmp_path, conflicting_dats):
     """Reported, not refused. The operator may have grabbed the only copy that
     exists, and a tool that silently discards it has made that decision for
     them -- the verdict is on the result either way."""
@@ -112,18 +121,19 @@ def test_a_bad_dump_still_imports_by_default(tmp_path, dats):
     downloads.mkdir()
     make_zip(downloads / "g.zip", {"Super Metroid (USA).sfc": crc_collision(ROM)})
 
-    result = import_rom(downloads / "g.zip", SNES, lib, dats=dats)
+    result = import_rom(downloads / "g.zip", SNES, lib, dats=conflicting_dats)
 
     assert result.ok
+    assert result.verification.status == BAD_DUMP
     assert result.destination.exists()
 
 
-def test_a_bad_dump_can_be_refused_when_asked(tmp_path, dats):
+def test_a_bad_dump_can_be_refused_when_asked(tmp_path, conflicting_dats):
     downloads, lib = tmp_path / "dl", tmp_path / "lib"
     downloads.mkdir()
     make_zip(downloads / "g.zip", {"Super Metroid (USA).sfc": crc_collision(ROM)})
 
-    result = import_rom(downloads / "g.zip", SNES, lib, dats=dats,
+    result = import_rom(downloads / "g.zip", SNES, lib, dats=conflicting_dats,
                         require_verified=True)
 
     assert not result.ok

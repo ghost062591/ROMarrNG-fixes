@@ -1,0 +1,256 @@
+name: trivy-image
+
+# Trivy scans the published ghcr.io/snapetech-org/romarrng images (the Alpine
+# standard image and the Ubuntu `-browser` image) for known vulnerabilities in
+# OS packages and Python packages.
+#
+#   nightly / weekly / manual / release
+#                              Reports, after each nightly publish on main too,
+#                              so a finding fixed in a rebuilt image closes the
+#                              same day. The job summary shows every count; code
+#                              scanning receives only HIGH and CRITICAL findings
+#                              that have a fix available, because an
+#                              unfixed Debian advisory is not something a
+#                              maintainer can act on. Never fails the run: the
+#                              published image already exists.
+#   pull request               Only when a Dockerfile, the entrypoint or
+#                              requirements change. Builds the amd64 image the
+#                              same way docker.yml does and fails on a CRITICAL
+#                              vulnerability that has a fix available.
+#
+# Trivy runs from its official container image, pinned by digest, rather than
+# through a third-party action. This is not a required status check.
+
+on:
+  schedule:
+    - cron: "41 5 * * 3"
+  # Rescan the nightly images as soon as docker.yml republishes them from a
+  # push to main. Only the published image is read; no code is checked out
+  # from the triggering run.
+  workflow_run:
+    workflows: [docker]
+    types: [completed]
+    branches: [main]
+  pull_request:
+    paths:
+      - "Dockerfile"
+      - "Dockerfile.browser"
+      - "docker/entrypoint.sh"
+      - "requirements*.txt"
+      - ".github/workflows/trivy.yml"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Image tag to scan (nightly, latest, 1.20.0...)
+        default: nightly
+        required: true
+        type: string
+  workflow_call:
+    inputs:
+      tag:
+        description: Image tag to scan (the -browser variant is derived from it)
+        default: nightly
+        required: false
+        type: string
+
+permissions:
+  contents: read
+
+env:
+  # Trivy v0.76.2, by digest.
+  TRIVY_IMAGE: ghcr.io/aquasecurity/trivy@sha256:8f6bb947dbc528902e11f2f5be52f7b519f6a39d5d148f41166f2040499768fb
+  # The default database host is rate limited now and then; the mirror is the
+  # documented fallback.
+  TRIVY_DB_REPOSITORY: ghcr.io/aquasecurity/trivy-db:2,public.ecr.aws/aquasecurity/trivy-db:2
+  TRIVY_JAVA_DB_REPOSITORY: ghcr.io/aquasecurity/trivy-java-db:1,public.ecr.aws/aquasecurity/trivy-java-db:1
+
+jobs:
+  published:
+    name: scan published image (${{ matrix.name }})
+    if: >-
+      github.event_name != 'pull_request'
+      && (github.event_name != 'workflow_run'
+          || (github.event.workflow_run.conclusion == 'success'
+              && github.event.workflow_run.event == 'push'
+              && github.event.workflow_run.head_repository.full_name == github.repository))
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      contents: read
+      security-events: write
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: standard
+            suffix: ""
+          - name: browser
+            suffix: "-browser"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Scan
+        env:
+          IMAGE: ghcr.io/snapetech-org/romarrng:${{ inputs.tag || 'nightly' }}${{ matrix.suffix }}
+        run: |
+          set -eu
+          mkdir -p "$RUNNER_TEMP/trivy" "$RUNNER_TEMP/trivy-cache"
+          run_trivy() {
+            docker run --rm -v "$RUNNER_TEMP/trivy:/out" -v "$RUNNER_TEMP/trivy-cache:/root/.cache" \
+              -e TRIVY_DB_REPOSITORY -e TRIVY_JAVA_DB_REPOSITORY "$TRIVY_IMAGE" "$@"
+          }
+          # Two passes over the same cached image: everything for the summary,
+          # then the fixable HIGH and CRITICAL findings for code scanning
+          # (`trivy convert` has no --ignore-unfixed).
+          run_trivy image --quiet --scanners vuln --format json --output /out/trivy.json "$IMAGE"
+          run_trivy image --quiet --scanners vuln --severity HIGH,CRITICAL --ignore-unfixed \
+            --format sarif --output /out/trivy.sarif "$IMAGE"
+          {
+            echo "### Trivy: \`$IMAGE\`"
+            echo
+            python3 - "$RUNNER_TEMP/trivy/trivy.json" <<'PY'
+          import collections, json, sys
+          report = json.load(open(sys.argv[1]))
+          total, fixable = collections.Counter(), collections.Counter()
+          for result in report.get("Results", []):
+              for vuln in result.get("Vulnerabilities") or []:
+                  total[vuln["Severity"]] += 1
+                  if vuln.get("FixedVersion"):
+                      fixable[vuln["Severity"]] += 1
+          print("| Severity | Total | With a fix available |")
+          print("|---|---:|---:|")
+          for sev in ("CRITICAL", "HIGH", "MEDIUM", "LOW", "UNKNOWN"):
+              print(f"| {sev} | {total[sev]} | {fixable[sev]} |")
+          PY
+            echo
+            echo "Code scanning receives HIGH and CRITICAL findings that have a fix available."
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - uses: github/codeql-action/upload-sarif@915412ff23e8b7659517e607487dbeae018f2934 # v4.39.5
+        with:
+          sarif_file: ${{ runner.temp }}/trivy/trivy.sarif
+          category: trivy-image-${{ matrix.name }}
+
+  pull-request:
+    # Keep the original amd64 check names for existing branch rules.
+    name: scan built image (${{ matrix.label }})
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - label: standard
+            file: Dockerfile
+            scope: ""
+            platform: linux/amd64
+            machine: x86_64
+          - label: standard arm64
+            file: Dockerfile
+            scope: ""
+            platform: linux/arm64
+            machine: aarch64
+          - label: standard armv7
+            file: Dockerfile
+            scope: ""
+            platform: linux/arm/v7
+            machine: armv7l
+          - label: browser
+            file: Dockerfile.browser
+            scope: browser
+            platform: linux/amd64
+            machine: x86_64
+          - label: browser arm64
+            file: Dockerfile.browser
+            scope: browser
+            platform: linux/arm64
+            machine: aarch64
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4
+      - name: Verify the pinned Trivy scanner
+        run: |
+          cosign verify "$TRIVY_IMAGE" \
+            --certificate-identity-regexp '^https://github\.com/aquasecurity/trivy/\.github/workflows/.+@refs/tags/v0\.76\.2$' \
+            --certificate-oidc-issuer https://token.actions.githubusercontent.com >/dev/null
+
+      - uses: docker/setup-qemu-action@99012661954931238ded8c8b007157a8430204e1 # v4.4.0
+        if: matrix.platform != 'linux/amd64'
+        with:
+          platforms: arm64,arm
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+
+      # Build precisely one platform per runner. Read the existing main cache;
+      # neither the image nor cache nor any SARIF is published from this job.
+      - name: Build and load the requested platform
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: .
+          file: ${{ matrix.file }}
+          platforms: ${{ matrix.platform }}
+          load: true
+          push: false
+          tags: romarr:scan
+          build-args: |
+            ROMARR_WITH_DISCORD=1
+          cache-from: ${{ matrix.scope == '' && 'type=gha' || format('type=gha,scope={0}', matrix.scope) }}
+          provenance: false
+
+      - name: Check loaded runtime and export one local image archive
+        env:
+          SCAN_PLATFORM: ${{ matrix.platform }}
+          EXPECTED_MACHINE: ${{ matrix.machine }}
+        run: |
+          set -euo pipefail
+          runtime() {
+            docker run --rm --pull=never --network none --platform "$SCAN_PLATFORM" --entrypoint /bin/sh romarr:scan "$@"
+          }
+          actual=$(runtime -ec 'uname -m')
+          if [[ "$actual" != "$EXPECTED_MACHINE" ]]; then
+            echo "Expected $SCAN_PLATFORM ($EXPECTED_MACHINE); loaded image reported $actual."
+            exit 1
+          fi
+          mkdir -p "$RUNNER_TEMP/trivy-cache" "$RUNNER_TEMP/romarr-scan-input"
+          {
+            printf '### Rebuilt image runtime (%s)\n```text\n' "$SCAN_PLATFORM"
+            docker image inspect --format 'Local image ID: {{.Id}}' romarr:scan
+            printf 'Runtime machine: %s\n' "$actual"
+            runtime -ec '
+              node --version
+              python -c "import sqlite3; print(\"Python SQLite runtime: \", sqlite3.sqlite_version, sep=\"\")"
+              if command -v apk >/dev/null 2>&1; then
+                apk list --installed nodejs sqlite-libs
+              else
+                dpkg-query -W libsqlite3-0
+              fi
+            '
+            printf '%s\n' '```'
+          } | tee -a "$GITHUB_STEP_SUMMARY"
+          docker image save --output "$RUNNER_TEMP/romarr-scan-input/image.tar" romarr:scan
+
+      - name: Scan the built image (report and unchanged critical gate)
+        env:
+          SCAN_PLATFORM: ${{ matrix.platform }}
+        run: |
+          set -euo pipefail
+          run_trivy() {
+            docker run --rm \
+              --mount "type=bind,src=$RUNNER_TEMP/romarr-scan-input,dst=/input,readonly" \
+              --mount "type=bind,src=$RUNNER_TEMP/trivy-cache,dst=/root/.cache" \
+              -e TRIVY_DB_REPOSITORY -e TRIVY_JAVA_DB_REPOSITORY "$TRIVY_IMAGE" \
+              image --input /input/image.tar --quiet --scanners vuln "$@"
+          }
+          {
+            printf '### Trivy HIGH and CRITICAL (%s), including findings without a fix\n' "$SCAN_PLATFORM"
+            printf '%s\n' '```text'
+            run_trivy --severity HIGH,CRITICAL --format table --exit-code 0
+            printf '%s\n' '```'
+          } 2>&1 | tee -a "$GITHUB_STEP_SUMMARY"
+          echo "--- gate: CRITICAL with a fix available ---"
+          run_trivy --severity CRITICAL --ignore-unfixed --format table --exit-code 1

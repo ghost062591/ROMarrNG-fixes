@@ -33,14 +33,16 @@ import logging
 import os
 import re
 import secrets
+import tempfile
 import threading
 import time
-from contextlib import contextmanager
+import uuid
+from contextlib import contextmanager, suppress
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from email.utils import parsedate_to_datetime
-from pathlib import Path
-from urllib.parse import unquote, urlsplit
+from pathlib import Path, PurePosixPath, PureWindowsPath
+from urllib.parse import unquote, urljoin, urlparse, urlsplit
 from urllib.robotparser import RobotFileParser
 
 import requests
@@ -55,6 +57,14 @@ from defusedxml.xmlrpc import (
     xmlrpc_client as _safe_xmlrpc_client,
 )
 
+from .mdm import (
+    MdmDirectClient,
+    MdmDirectConfig,
+    MdmTorrentClient,
+    MdmTorrentConfig,
+)
+from .nntp import BuiltinNzbClient, BuiltinNzbConfig
+
 log = logging.getLogger(__name__)
 
 # rTorrent replies are XML from a configured remote service. Harden the
@@ -63,12 +73,85 @@ log = logging.getLogger(__name__)
 _harden_xmlrpc()
 
 
+def _torrent_tag(download_id: str) -> str:
+    """Return the ROMarr torrent correlation tag for qBit or MDM job IDs."""
+    raw = str(download_id or "")
+    for prefix in ("qbit-tag:", "mdm-tag:"):
+        if raw.startswith(prefix):
+            return raw[len(prefix):]
+    return ""
+
+
+def _bounded_timeout(base: float, deadline: float | None) -> float | None:
+    """Return bounded request timeout before `deadline`, or None if expired."""
+    base_val = float(base or 30)
+    if deadline is None:
+        return base_val
+    remaining = deadline - time.monotonic()
+    if remaining <= 0:
+        return None
+    return max(0.01, min(base_val, remaining))
+
+
 @dataclass(frozen=True)
 class SabConfig:
     base_url: str
     api_key: str = ""
     category: str = "romarr"
     timeout: int = 30
+
+
+_MAX_NZB_UPLOAD_BYTES = 32 * 1024 * 1024
+
+
+def _fetch_nzb_for_upload(
+    session,
+    url: str,
+    *,
+    timeout: float,
+    client_name: str,
+    max_bytes: int = _MAX_NZB_UPLOAD_BYTES,
+) -> bytes | None:
+    """Fetch an NZB over HTTP(S) so the download client receives bytes instead of a URL.
+
+    SABnzbd and NZBGet frequently run in separate containers or behind a VPN
+    without a route to Prowlarr or the upstream Usenet indexer (which Prowlarr
+    redirects to). Fetching the NZB in ROMarr and uploading it directly means
+    only ROMarr needs access to Prowlarr and the indexer (#391). The URL
+    carries the indexer API key, so it is never logged.
+    """
+    if urlsplit(str(url or "")).scheme.lower() not in ("http", "https"):
+        return None
+    get_fn = getattr(session, "get", None)
+    if not callable(get_fn):
+        return None
+    try:
+        response = get_fn(url, timeout=timeout, stream=True)
+        response.raise_for_status()
+        chunks: list[bytes] = []
+        total = 0
+        iter_fn = getattr(response, "iter_content", None)
+        stream = (
+            iter_fn(chunk_size=64 * 1024)
+            if callable(iter_fn)
+            else [getattr(response, "content", b"")]
+        )
+        for chunk in stream:
+            if not isinstance(chunk, bytes) or not chunk:
+                continue
+            total += len(chunk)
+            if total > max_bytes:
+                log.warning("%s: nzb exceeds the size limit; handing over the url", client_name)
+                return None
+            chunks.append(chunk)
+    except (requests.RequestException, ValueError) as err:
+        log.warning("could not fetch the nzb for %s: %s", client_name, err.__class__.__name__)
+        return None
+    data = b"".join(chunks)
+    if b"<nzb" not in data[:4096].lower():
+        log.warning("%s: fetched document is not an nzb; handing over the url", client_name)
+        return None
+    return data
 
 
 class SABnzbd:
@@ -88,21 +171,24 @@ class SABnzbd:
         self._session = session or requests.Session()
         self._added = threading.local()
 
+    #: The id of the job the last `add` on this thread created, or "".
     @property
     def last_job_id(self) -> str:
-        """The SABnzbd history id returned by the last add on this thread."""
         return getattr(self._added, "job_id", "")
 
     @property
     def configured(self) -> bool:
         return bool(self._config.base_url and self._config.api_key)
 
-    def _call(self, mode: str, _timeout: int | None = None, **params) -> dict | None:
+    def _call(self, mode: str, _timeout: float | None = None, **params) -> dict | None:
+        """Query the SABnzbd HTTP API with an optional bounded timeout."""
+        if _timeout is not None and float(_timeout) <= 0:
+            return None
         url = f"{self._config.base_url.rstrip('/')}/api"
         query = {"mode": mode, "output": "json", "apikey": self._config.api_key, **params}
+        req_timeout = self._config.timeout if _timeout is None else max(0.01, min(float(self._config.timeout), float(_timeout)))
         try:
-            response = self._session.get(url, params=query,
-                                         timeout=_timeout or self._config.timeout)
+            response = self._session.get(url, params=query, timeout=req_timeout)
             response.raise_for_status()
             return response.json()
         except (requests.RequestException, ValueError) as err:
@@ -118,11 +204,23 @@ class SABnzbd:
         out = self._call("version", _timeout=self.HEALTH_TIMEOUT)
         return bool(out and out.get("version"))
 
+    #: Upper bound for an NZB ROMarr fetches on SABnzbd's behalf.
+    MAX_NZB_BYTES = _MAX_NZB_UPLOAD_BYTES
+
     def add(self, url: str, *, name: str = "") -> bool:
-        """Hand SABnzbd an NZB URL to fetch and queue."""
+        """Fetch the NZB and upload it via mode=addfile, falling back to mode=addurl (#391)."""
         self._added.job_id = ""
         if not self.configured:
             return False
+        data = _fetch_nzb_for_upload(
+            self._session,
+            url,
+            timeout=self._config.timeout,
+            client_name="sabnzbd",
+            max_bytes=self.MAX_NZB_BYTES,
+        )
+        if data is not None:
+            return self.add_nzb(data, name=name)
         params = {"name": url, "cat": self._config.category}
         if name:
             params["nzbname"] = name
@@ -130,15 +228,50 @@ class SABnzbd:
         if not out or not out.get("status"):
             log.warning("sabnzbd rejected the nzb")
             return False
+        # SABnzbd's id for the job. History reports it back as `nzo_id`, so
+        # the import sweep can pair the finished job with its queue row
+        # without trusting that the job kept the title it was given. Kept
+        # per thread, and read straight after `add` by hand_off_with_id.
         ids = out.get("nzo_ids") or []
         self._added.job_id = str(ids[0]) if ids else ""
         return True
 
-    def completed(self) -> list[dict]:
+    def add_nzb(self, data: bytes, *, name: str = "") -> bool:
+        """Upload an NZB document (mode=addfile) rather than a URL to fetch.
+
+        For NZBs ROMarr fetched itself -- Arcade Punks ships its NZBs zipped,
+        and the zip is opened and checked here before anything is queued.
+        """
+        self._added.job_id = ""
+        if not self.configured or not data:
+            return False
+        filename = (str(name or "romarr").strip() or "romarr") + ".nzb"
+        params = {"mode": "addfile", "output": "json",
+                  "apikey": self._config.api_key, "cat": self._config.category}
+        if name:
+            params["nzbname"] = name
+        try:
+            response = self._session.post(
+                f"{self._config.base_url.rstrip('/')}/api", params=params,
+                files={"name": (filename, data, "application/x-nzb")},
+                timeout=max(self._config.timeout, 120))
+            response.raise_for_status()
+            out = response.json()
+        except (requests.RequestException, ValueError) as err:
+            log.warning("sabnzbd addfile failed: %s", err.__class__.__name__)
+            return False
+        if not out or not out.get("status"):
+            log.warning("sabnzbd rejected the nzb")
+            return False
+        ids = out.get("nzo_ids") or []
+        self._added.job_id = str(ids[0]) if ids else ""
+        return True
+
+    def completed(self, timeout: float | None = None) -> list[dict]:
         """Finished items in our category, shaped like qBittorrent's."""
         if not self.configured:
             return []
-        out = self._call("history", limit=100, category=self._config.category)
+        out = self._call("history", _timeout=timeout, limit=100, category=self._config.category)
         slots = ((out or {}).get("history") or {}).get("slots") or []
         return [
             {
@@ -151,6 +284,94 @@ class SABnzbd:
             for s in slots
             if str(s.get("status", "")).lower() == "completed"
         ]
+
+    #: Every missing-articles failure SABnzbd has written since at least 2.3
+    #: ("Aborted, cannot be completed", "Download failed - Not on your
+    #: server(s)", "Download might fail, only ... available") ends in this
+    #: link, and the link is appended outside SABnzbd's translation, so it
+    #: reads the same in every UI language.
+    NOT_COMPLETE_LINK = "sabnzbd.org/not-complete"
+
+    #: The other reasons that blame the release, in SABnzbd's English wording,
+    #: unchanged from 2.3 to 5.1. A translated install only has the link above
+    #: recognised.
+    RELEASE_FAULTS = (
+        "encryption detected",
+        "unwanted extension detected",
+        "requires a password",
+        "crc error",
+        "corrupt rar file",
+        "unusable rar file",
+        "failed to verify",
+        "repairing failed",
+    )
+
+    @classmethod
+    def _release_fault(cls, reason: str) -> bool:
+        """Whether SABnzbd's reason blames the release rather than this machine.
+
+        Deliberately narrow. A full disk, a failed move, a post-processing
+        script, or wording from a version or language not listed here is left
+        to the stall timeout exactly as before: blocklisting a release for a
+        local fault would burn through good releases a sweep at a time.
+        """
+        text = reason.lower()
+        if "disk" in text:
+            # "Repairing failed, Disk full" shares its prefix with a bad release.
+            return False
+        return (cls.NOT_COMPLETE_LINK in text
+                or any(marker in text for marker in cls.RELEASE_FAULTS))
+
+    def failed_jobs(self) -> list[dict]:
+        """Jobs in our category that SABnzbd gave up on, and why.
+
+        Most fail within seconds of being added -- articles gone from every
+        server, a password, an extension the operator refuses -- and none will
+        ever reach `completed`, so without this the queue row sits out the
+        whole stall timeout before anything retires it.
+        """
+        if not self.configured:
+            return []
+        # Page the failed history so a backlog of old failures cannot hide the
+        # job that is currently blocking a queue row. SABnzbd's history API
+        # accepts start and limit alongside failed_only.
+        page_size = 100
+        start = 0
+        jobs = []
+        seen_ids = set()
+        seen_pages = set()
+        while True:
+            out = self._call("history", start=start, limit=page_size,
+                             category=self._config.category, failed_only=1)
+            slots = ((out or {}).get("history") or {}).get("slots") or []
+            if not slots:
+                break
+            page = tuple(str(row.get("nzo_id") or "") for row in slots)
+            if page in seen_pages:
+                # Avoid looping forever if an older server ignores the offset.
+                break
+            seen_pages.add(page)
+            for row in slots:
+                # failed_only has been in the API since at least 2.3; checking
+                # status as well costs nothing if a build ignores that filter.
+                if str(row.get("status", "")).lower() != "failed":
+                    continue
+                job_id = str(row.get("nzo_id") or "")
+                if job_id and job_id in seen_ids:
+                    continue
+                if job_id:
+                    seen_ids.add(job_id)
+                reason = str(row.get("fail_message") or "")
+                jobs.append({
+                    "name": row.get("name", ""),
+                    "id": job_id,
+                    "detail": reason,
+                    "release_fault": self._release_fault(reason),
+                })
+            if len(slots) < page_size:
+                break
+            start += len(slots)
+        return jobs
 
 
 @dataclass(frozen=True)
@@ -179,15 +400,20 @@ class NZBGet:
     def configured(self) -> bool:
         return bool(self._config.base_url)
 
-    def _rpc(self, method: str, params: list | None = None):
+    def _rpc(self, method: str, params: list | None = None, _timeout: float | None = None):
+        """Send one NZBGet JSON-RPC request with an optional bounded timeout."""
+        if _timeout is not None and float(_timeout) <= 0:
+            return None
         url = f"{self._config.base_url.rstrip('/')}/jsonrpc"
         auth = None
         if self._config.username:
             auth = (self._config.username, self._config.password)
+        req_timeout = (self._config.timeout if _timeout is None
+                       else max(0.01, min(float(self._config.timeout), float(_timeout))))
         try:
             response = self._session.post(
                 url, json={"method": method, "params": params or [], "id": 1},
-                auth=auth, timeout=self._config.timeout)
+                auth=auth, timeout=req_timeout)
             response.raise_for_status()
             return response.json().get("result")
         except (requests.RequestException, ValueError) as err:
@@ -198,10 +424,28 @@ class NZBGet:
         return bool(self.configured and self._rpc("version"))
 
     def add(self, url: str, *, name: str = "") -> bool:
+        """Queue an NZB by URL; NZBGet fetches it."""
+        return self._append(url, name)
+
+    def add_nzb(self, data: bytes, *, name: str = "") -> bool:
+        """Queue an NZB document ROMarr already holds (base64 in `append`).
+
+        NZBGet's `append` takes either a URL or the base64 of the NZB itself,
+        and only the second works for a zipped NZB: NZBGet does not open a
+        zip it fetched. ROMarr unzips and validates it first.
+        """
+        if not data:
+            return False
+        return self._append(base64.b64encode(data).decode("ascii"), name)
+
+    def _append(self, content: str, name: str) -> bool:
         # append(NZBFilename, Content, Category, Priority, AddToTop, AddPaused,
         #        DupeKey, DupeScore, DupeMode, PPParameters)
+        filename = str(name or "romarr").strip() or "romarr"
+        if not filename.lower().endswith(".nzb"):
+            filename += ".nzb"
         result = self._rpc("append", [
-            name or "romarr.nzb", url, self._config.category, 0,
+            filename, content, self._config.category, 0,
             False, False, "", 0, "SCORE", [],
         ])
         # A new-enough NZBGet returns the new id; anything falsy is a refusal.
@@ -210,8 +454,11 @@ class NZBGet:
             return False
         return True
 
-    def completed(self) -> list[dict]:
-        rows = self._rpc("history", [False]) or []
+    def completed(self, timeout: float | None = None) -> list[dict]:
+        """Finished NZBGet items, shaped like qBittorrent's."""
+        if not self.configured:
+            return []
+        rows = self._rpc("history", [False], _timeout=timeout) or []
         out = []
         for row in rows:
             if not isinstance(row, dict):
@@ -284,10 +531,14 @@ class NZBVortex:
     def _url(self, path: str) -> str:
         return f"{self._config.base_url.rstrip('/')}/api/{path.lstrip('/')}"
 
-    def _fetch(self, path: str, **kwargs) -> dict | None:
+    def _fetch(self, path: str, *, _deadline: float | None = None, **kwargs) -> dict | None:
+        """Fetch one NZBVortex endpoint JSON payload before `_deadline`."""
+        req_timeout = _bounded_timeout(self._config.timeout, _deadline)
+        if req_timeout is None:
+            return None
         try:
             response = self._session.get(
-                self._url(path), timeout=self._config.timeout,
+                self._url(path), timeout=req_timeout,
                 verify=self._config.verify_tls, **kwargs)
             response.raise_for_status()
             return response.json()
@@ -295,8 +546,9 @@ class NZBVortex:
             log.warning("nzbvortex %s failed: %s", path, err.__class__.__name__)
             return None
 
-    def _login(self) -> bool:
-        body = self._fetch("auth/nonce")
+    def _login(self, *, _deadline: float | None = None) -> bool:
+        """Authenticate NZBVortex via challenge-response nonce exchange."""
+        body = self._fetch("auth/nonce", _deadline=_deadline)
         nonce = (body or {}).get("authNonce") or (body or {}).get("authnonce")
         if not nonce:
             log.warning("nzbvortex would not issue a nonce")
@@ -310,7 +562,7 @@ class NZBVortex:
         # would break the protocol; the random server nonce prevents replay.
         digest = hashlib.sha256(
             f"{nonce}:{cnonce}:{self._config.api_key}".encode()).digest()
-        body = self._fetch("auth/login", params={
+        body = self._fetch("auth/login", _deadline=_deadline, params={
             "nonce": nonce, "cnonce": cnonce,
             "hash": base64.b64encode(digest).decode(),
         })
@@ -323,18 +575,22 @@ class NZBVortex:
         return bool(self._sid)
 
     def _call(self, path: str, *, params: dict | None = None,
-              files=None) -> dict:
+              files=None, _deadline: float | None = None) -> dict:
+        """Call NZBVortex API with session re-authentication on expired sessions."""
         for attempt in range(2):
-            if not self._sid and not self._login():
+            if not self._sid and not self._login(_deadline=_deadline):
                 return {}
             query = {"sessionid": self._sid, **(params or {})}
             if files is None:
-                body = self._fetch(path, params=query)
+                body = self._fetch(path, params=query, _deadline=_deadline)
             else:
+                req_timeout = _bounded_timeout(self._config.timeout, _deadline)
+                if req_timeout is None:
+                    return {}
                 try:
                     response = self._session.post(
                         self._url(path), params=query, files=files,
-                        timeout=self._config.timeout,
+                        timeout=req_timeout,
                         verify=self._config.verify_tls)
                     response.raise_for_status()
                     body = response.json()
@@ -388,13 +644,15 @@ class NZBVortex:
             return False
         return True
 
-    def completed(self) -> list[dict]:
+    def completed(self, timeout: float | None = None) -> list[dict]:
+        """Finished NZBVortex items, bounded by an optional timeout."""
         if not self.configured:
             return []
+        deadline = None if timeout is None else time.monotonic() + max(0.0, float(timeout))
         params = {"limitDone": 100}
         if self._config.category:
             params["groupName"] = self._config.category
-        body = self._call("nzb", params=params)
+        body = self._call("nzb", params=params, _deadline=deadline)
         out = []
         for item in (body or {}).get("nzbs") or []:
             if not isinstance(item, dict):
@@ -413,11 +671,13 @@ class NZBVortex:
 
 @dataclass
 class TransmissionConfig:
+    """Connection settings and optional destination for Transmission."""
     base_url: str
     username: str = ""
     password: str = ""
     category: str = "romarr"
     timeout: int = 30
+    save_path: str = ""
 
 
 class Transmission:
@@ -433,68 +693,481 @@ class Transmission:
     request for nothing.
     """
 
+    supports_torrent_file = True
     protocol = "torrent"
     name = "Transmission"
     RPC_PATH = "/transmission/rpc"
     SESSION_HEADER = "X-Transmission-Session-Id"
 
     def __init__(self, config, session=None):
+        """Initialize RPC state, submission identity and synchronization."""
         self._config = config
         self._session = session or requests.Session()
         self._session_id = ""
+        self._added = threading.local()
+        self.owned_torrents_provider = lambda: ()
+        self.queued_torrents_provider = dict
+        self._rpc_version = None
+        self._default_download_dir = ""
+        self._rpc_version_lock = threading.Lock()
+        self._selection_lock = threading.RLock()
+        self._pending_labels = {}
+
+    def endpoint_id(self):
+        """Identify the configured RPC endpoint without storing credentials."""
+        parts = urlsplit(self._config.base_url)
+        if not parts.hostname or parts.scheme not in ("http", "https"):
+            raise ValueError("invalid Transmission endpoint")
+        port = parts.port
+        if port is None:
+            port = 443 if parts.scheme == "https" else 80
+        endpoint = (parts.scheme, parts.hostname, port, parts.path.rstrip("/") + self.RPC_PATH,
+                    parts.query, parts.fragment)
+        return hashlib.sha256(json.dumps(endpoint).encode()).hexdigest()
+
+    @property
+    def last_job_id(self):
+        """Read or update this thread's most recent successful submission."""
+        return getattr(self._added, "job_id", "")
+
+    @last_job_id.setter
+    def last_job_id(self, value):
+        """Read or update this thread's most recent successful submission."""
+        self._added.job_id = value
 
     @property
     def configured(self) -> bool:
         return bool(self._config.base_url)
 
-    def _call(self, method: str, arguments: dict) -> dict:
+    def _call(self, method: str, arguments: dict, *,
+              _deadline: float | None = None) -> dict:
+        """Issue one Transmission JSON-RPC request, handling the 409 session handshake."""
         url = self._config.base_url.rstrip("/") + self.RPC_PATH
         payload = json.dumps({"method": method, "arguments": arguments})
         auth = ((self._config.username, self._config.password)
                 if self._config.username else None)
         for attempt in range(2):
+            req_timeout = _bounded_timeout(self._config.timeout, _deadline)
+            if req_timeout is None:
+                return {}
             headers = {"Content-Type": "application/json"}
             if self._session_id:
                 headers[self.SESSION_HEADER] = self._session_id
             response = self._session.post(
                 url, data=payload, headers=headers, auth=auth,
-                timeout=self._config.timeout)
+                timeout=req_timeout)
             if getattr(response, "status_code", 200) == 409 and attempt == 0:
                 self._session_id = response.headers.get(self.SESSION_HEADER, "")
                 continue
+            status = int(getattr(response, "status_code", 200) or 200)
+            if status >= 400:
+                # requests' own HTTPError message carries the URL, and a
+                # configured URL may embed Basic Auth credentials. Report only
+                # the RPC method and the status.
+                import requests as _requests
+                raise _requests.HTTPError(
+                    f"Transmission RPC {method} failed with HTTP {status}",
+                    response=None)
             try:
                 return response.json() or {}
             except Exception:
                 return {}
         return {}
 
+    def _get_rpc_version(self, *, refresh=False) -> int:
+        """Cache successful capability discovery for version-aware labelling."""
+        with self._rpc_version_lock:
+            if refresh or self._rpc_version is None:
+                body = self._call("session-get", {})
+                settings = body.get("arguments") or {}
+                version = settings.get("rpc-version")
+                if body.get("result") != "success" or type(version) is not int or version < 1:
+                    raise RuntimeError("could not discover Transmission RPC version")
+                self._default_download_dir = settings.get("download-dir", "")
+                self._rpc_version = version
+            return self._rpc_version
+
     def reachable(self) -> bool:
+        """Probe current RPC availability and refresh its capabilities."""
+        if not self.configured:
+            return False
         try:
-            return bool(self._call("session-get", {}))
+            self._get_rpc_version(refresh=True)
+            return True
         except Exception as exc:
-            log.warning("Transmission unreachable: %s", exc)
+            log.warning("%s unreachable: %s", self.name, type(exc).__name__)
             return False
 
-    def add(self, magnet_or_url: str, *, save_path: str | None = None) -> bool:
-        arguments = {"filename": magnet_or_url}
-        if save_path:
-            arguments["download-dir"] = save_path
-        if self._config.category:
-            arguments["labels"] = [self._config.category]
+    def add(self, magnet_or_url: str, *, save_path: str | None = None,
+            category: str | None = None) -> bool:
+        """Add a torrent, or attach an unowned magnet without moving its files."""
+        return self._add({"filename": magnet_or_url}, save_path=save_path, category=category)
+
+    def add_torrent_file(self, torrent: bytes, *, save_path: str | None = None,
+                         category: str | None = None) -> bool:
+        """Upload locally resolved metainfo without sharing the indexer URL."""
+        return self._add({"metainfo": base64.b64encode(torrent).decode("ascii")},
+                         save_path=save_path, category=category)
+
+    def _add(self, arguments: dict, *, save_path=None, category=None) -> bool:
+        """Serialize attachment with other submissions through this client."""
+        with self._selection_lock:
+            return self._add_locked(arguments, save_path=save_path, category=category)
+
+    def _add_locked(self, arguments: dict, *, save_path=None, category=None) -> bool:
+        """Submit once, verifying legacy labels and duplicate attachment."""
+        self.last_job_id = ""
+        category = self._config.category if category is None else category
+        destination = save_path or self._config.save_path
+        if destination:
+            arguments["download-dir"] = destination
         try:
+            version = self._get_rpc_version() if category else None
+            if version is not None:
+                if version < 16:
+                    raise RuntimeError("configured labels require Transmission RPC 16 or later")
+                if version >= 17:
+                    arguments["labels"] = [category]
             body = self._call("torrent-add", arguments)
+            if body.get("result") != "success":
+                return False
+            added = body.get("arguments", {})
+            job = added.get("torrent-added") or added.get("torrent-duplicate") or {}
+            identity = str(job.get("hashString") or "").lower()
+            if not identity:
+                return False
+            # Torrents this client added for ROMarr whose RPC 16 label step
+            # failed afterwards. A retry gets `torrent-duplicate` for them, and
+            # finishing the label is the only way to recover the grab.
+            pending = self._pending_labels
+            retry = pending.get(identity)
+            if added.get("torrent-duplicate") and retry:
+                if (retry[:2] != (category, destination)
+                        or not self._recover_v16_label(identity, category, retry[2])):
+                    return False
+                pending.pop(identity, None)
+            elif added.get("torrent-duplicate"):
+                if not self._adopt_duplicate(arguments.get("filename", ""), identity, category):
+                    return False
+            elif version == 16:
+                pending.pop(identity, None)
+                try:
+                    self._apply_v16_label(identity, category, destination)
+                except Exception:
+                    directory = destination or self._default_download_dir
+                    if not directory:
+                        rows = self._torrent_identity(identity)
+                        directory = rows and rows[0].get("downloadDir")
+                    if self._safe_download_directory(directory):
+                        pending[identity] = (category, destination, directory)
+                    raise
+            self.last_job_id = identity
+            return True
         except Exception as exc:
-            log.warning("Transmission add failed: %s", exc)
+            log.warning("%s add failed; torrent left intact: %s", self.name, type(exc).__name__)
             return False
-        # Transmission answers HTTP 200 with {"result": "<error text>"} when
-        # it refuses, so reading the status code alone calls every rejection a
-        # success. "torrent-duplicate" in the arguments means it is already
-        # there, which is the outcome the caller wanted.
-        if body.get("result") != "success":
-            log.warning("Transmission refused the torrent: %s", body.get("result"))
+
+    def _recover_v16_label(self, identity, category, directory):
+        """Verify pending ownership and directory before replacing any labels."""
+        if identity in self.owned_torrents_provider() or identity in self.queued_torrents_provider():
             return False
+        rows = self._torrent_identity(identity)
+        if not rows or str(rows[0].get("downloadDir") or "").rstrip("/") != str(directory).rstrip("/"):
+            return False
+        labels = rows[0].get("labels", [])
+        if not isinstance(labels, list) or any(label != category for label in labels):
+            return False
+        if not labels:
+            self._apply_v16_label(identity, category, directory)
         return True
 
+    def _apply_v16_label(self, identity, category, destination):
+        """Label a just-added torrent on RPC 16 and confirm it is ours, or raise."""
+        result = self._call("torrent-set", {"ids": [identity], "labels": [category]})
+        if result.get("result") != "success":
+            raise RuntimeError("could not apply the configured torrent label")
+        rows = self._torrent_identity(identity)
+        if (len(rows) != 1
+                or category not in (rows[0].get("labels") or [])
+                or not rows[0].get("downloadDir")
+                or (destination and str(rows[0]["downloadDir"]).rstrip("/") != str(destination).rstrip("/"))):
+            raise RuntimeError("torrent hash, label or download directory does not match ROMarr")
+
+    def _torrent_identity(self, identity):
+        """Inspect exactly one returned hash without trusting a display name."""
+        body = self._call("torrent-get", {"ids": [identity],
+                          "fields": ["hashString", "labels", "downloadDir"]})
+        rows = (body.get("arguments") or {}).get("torrents") or []
+        if (body.get("result") != "success" or len(rows) != 1
+                or str(rows[0].get("hashString") or "").lower() != identity):
+            return []
+        return rows
+
+    def _adopt_duplicate(self, magnet, identity, category):
+        """Claim an unowned magnet, preserving its directory and unrelated labels."""
+        from .retained_collection import magnet_hash
+
+        if not category or not str(magnet).startswith("magnet:") or magnet_hash(magnet) != identity:
+            return False
+        if identity in self.owned_torrents_provider() or identity in self.queued_torrents_provider():
+            return False
+        rows = self._torrent_identity(identity)
+        if not rows or not self._safe_download_directory(rows[0].get("downloadDir")):
+            return False
+        original = rows[0]
+        labels = original.get("labels") or []
+        if (not isinstance(labels, list) or any(not isinstance(label, str) for label in labels)
+                or any(label in (category, self._config.category) or label.startswith("romarr-") for label in labels)):
+            return False
+        try:
+            result = self._call("torrent-set", {"ids": [identity], "labels": labels + [category]})
+            verified = self._torrent_identity(identity)
+            if (result.get("result") == "success" and verified
+                    and set(verified[0].get("labels") or []) == set(labels + [category])
+                    and verified[0].get("downloadDir") == original["downloadDir"]):
+                return True
+        except Exception:
+            pass
+        try:
+            current = self._torrent_identity(identity)
+            if current:
+                restored = [label for label in current[0].get("labels", []) if label != category]
+                result = self._call("torrent-set", {"ids": [identity], "labels": restored})
+                if result.get("result") != "success":
+                    log.warning("%s duplicate label rollback failed", self.name)
+        except Exception:
+            log.warning("%s duplicate label rollback failed", self.name)
+        return False
+
+    def torrents(self, *, category: str | None = None) -> list[dict]:
+        """Read torrent state and safe payload paths for the selected category."""
+        category = self._config.category if category is None else category
+        body = self._call("torrent-get", {"fields": ["hashString", "name", "downloadDir",
+                          "labels", "status", "totalSize", "pieceSize", "percentDone",
+                          "files", "metadataPercentComplete", "leftUntilDone",
+                          "rateDownload"]})
+        if body.get("result") != "success":
+            raise RuntimeError("Transmission could not list torrents")
+        states = {0: "pausedDL", 1: "queuedDL", 2: "checkingDL", 3: "queuedDL",
+                  4: "downloading", 5: "queuedUP", 6: "uploading"}
+        return [{"hash": str(row.get("hashString") or "").lower(),
+                 "name": row.get("name", ""), "save_path": row.get("downloadDir", ""),
+                 "state": states.get(row.get("status"), "unknown"),
+                 "size": row.get("totalSize", 0), "piece_size": row.get("pieceSize", 0),
+                 "progress": row.get("percentDone", 0),
+                 # The stall sweep retires a download that reports neither a
+                 # rate nor seeds; a trickling torrent must not look idle.
+                 "dlspeed": int(row.get("rateDownload") or 0),
+                 "payload_complete": self._payload_complete(row),
+                 "content_path": self._content_path(row),
+                 "member_paths": self._member_paths(row),
+                 "labels": row.get("labels") or [],
+                 "category": category if category in row.get("labels", []) else ""}
+                for row in body.get("arguments", {}).get("torrents", [])]
+
+    def pause_torrent(self, torrent_hash: str) -> bool:
+        """Wait for the daemon to confirm the torrent has stopped."""
+        if self._call("torrent-stop", {"ids": [torrent_hash]}).get("result") != "success":
+            return False
+        deadline = time.monotonic() + 10
+        while time.monotonic() < deadline:
+            body = self._call("torrent-get", {"ids": [torrent_hash], "fields": ["hashString", "status"]},
+                              _deadline=deadline)
+            rows = body.get("arguments", {}).get("torrents", [])
+            if (body.get("result") == "success" and len(rows) == 1
+                    and str(rows[0].get("hashString") or "").lower() == torrent_hash.lower()
+                    and rows[0].get("status") == 0):
+                return True
+            time.sleep(0.1)
+        return False
+
+    def resume_torrent(self, torrent_hash: str) -> bool:
+        """Resume the torrent without changing its selection."""
+        return self._call("torrent-start", {"ids": [torrent_hash]}).get("result") == "success"
+
+    def torrent_files(self, torrent_hash: str) -> list[dict]:
+        """Read file identities, wanted flags and original native priorities."""
+        body = self._call("torrent-get", {"ids": [torrent_hash],
+                          "fields": ["hashString", "files", "fileStats"]})
+        rows = body.get("arguments", {}).get("torrents", [])
+        if (body.get("result") != "success" or len(rows) != 1
+                or str(rows[0].get("hashString") or "").lower() != torrent_hash.lower()):
+            raise RuntimeError("Transmission could not read the torrent files")
+        files, stats = rows[0].get("files"), rows[0].get("fileStats")
+        if not isinstance(files, list) or not isinstance(stats, list) or len(files) != len(stats):
+            raise RuntimeError("Transmission returned an invalid torrent file list")
+        out = []
+        for index, (item, stat) in enumerate(zip(files, stats)):
+            size = int(item["length"])
+            completed = int(stat["bytesCompleted"])
+            priority = {-1: 2, 0: 1, 1: 6}[int(stat["priority"])] if stat["wanted"] else 0
+            out.append({"index": index, "name": item["name"], "size": size,
+                        "progress": completed / size if size else 1.0,
+                        "priority": priority, "native_priority": int(stat["priority"])})
+        return out
+
+    def set_file_priorities(self, torrent_hash: str, priorities: dict[int, int], *,
+                            native_priorities: dict[int, int] | None = None) -> bool:
+        """Apply wanted flags and native priorities in one RPC request."""
+        values = {0: "files-unwanted", 1: "priority-normal", 2: "priority-low", 6: "priority-high"}
+        if any(value not in values for value in priorities.values()):
+            raise ValueError("Transmission cannot represent the requested file priority")
+        args = {"ids": [torrent_hash]}
+        for value, key in values.items():
+            indexes = [index for index, priority in priorities.items() if priority == value]
+            if indexes:
+                args[key] = indexes
+        wanted = [index for index, priority in priorities.items() if priority != 0]
+        if wanted:
+            args["files-wanted"] = wanted
+        if native_priorities is not None:
+            if any(value not in (-1, 0, 1) for value in native_priorities.values()):
+                raise ValueError("invalid saved Transmission priority")
+            for priority, key in ((-1, "priority-low"), (0, "priority-normal"), (1, "priority-high")):
+                args.pop(key, None)
+                indexes = [index for index, value in native_priorities.items() if value == priority]
+                if indexes:
+                    args[key] = indexes
+        return self._call("torrent-set", args).get("result") == "success"
+
+    @staticmethod
+    def _safe_download_directory(directory):
+        """Accept absolute remote paths without traversal or null characters."""
+        if not isinstance(directory, str) or not directory or chr(0) in directory:
+            return False
+        parts = directory.replace("\\", "/").split("/")
+        return (".." not in parts and (PurePosixPath(directory).is_absolute()
+                or PureWindowsPath(directory).is_absolute()))
+
+    @staticmethod
+    def _payload_complete(torrent):
+        """Check all file bytes independently of the selected files' progress."""
+        if (torrent.get("status") in (1, 2) or torrent.get("metadataPercentComplete") != 1
+                or torrent.get("percentDone") != 1 or torrent.get("leftUntilDone", 1) != 0
+                or torrent.get("totalSize", 0) <= 0):
+            return False
+        entries = torrent.get("files") or []
+        return bool(entries) and all(isinstance(entry, dict)
+                and type(entry.get("length")) is int and entry["length"] >= 0
+                and type(entry.get("bytesCompleted")) is int
+                and entry["bytesCompleted"] == entry["length"] for entry in entries)
+
+    @staticmethod
+    def _member_paths(torrent) -> list[str]:
+        """Absolute paths of the files this torrent itself reports.
+
+        A multifile torrent's content path is its top folder, which can also
+        hold files the torrent never delivered. Consumers that upload or
+        import files restrict themselves to this list.
+        """
+        if not Transmission._content_path(torrent):
+            return []
+        raw = str(torrent.get("downloadDir") or "")
+        separator = "\\" if ("\\" in raw and "/" not in raw) else "/"
+        directory = raw.rstrip("/\\")
+        return [directory + separator + str(entry.get("name") or "").replace("\\", "/").replace("/", separator)
+                for entry in torrent.get("files") or []]
+
+    @staticmethod
+    def _content_path(torrent):
+        """Resolve a complete torrent's payload without returning a shared root."""
+        directory = torrent.get("downloadDir")
+        if not Transmission._safe_download_directory(directory) or not Transmission._payload_complete(torrent):
+            return ""
+        files = [str(entry.get("name") or "").replace("\\", "/").split("/")
+                 for entry in torrent.get("files") or []]
+        if not files or any(part in ("", ".", "..") or ":" in part or chr(0) in part
+                            for path in files for part in path):
+            return ""
+        if len(files) == 1:
+            relative = "/".join(files[0])
+        else:
+            root = files[0][0]
+            if not all(len(path) > 1 and path[0] == root for path in files):
+                # Never point the importer at a shared downloads folder.
+                return ""
+            relative = root
+        separator = "\\" if ("\\" in directory and "/" not in directory) else "/"
+        return directory.rstrip("/\\") + separator + relative.replace("/", separator)
+
+    def completed(self, timeout: float | None = None) -> list[dict]:
+        """List complete categorized downloads and exact legacy queue matches."""
+        if not self.configured:
+            return []
+        deadline = None if timeout is None else time.monotonic() + max(0.0, float(timeout))
+        body = self._call("torrent-get", {"fields": [
+            "name", "hashString", "downloadDir", "percentDone",
+            "metadataPercentComplete", "files", "labels",
+            "leftUntilDone", "totalSize", "status",
+        ]}, _deadline=deadline)
+        if body.get("result") != "success":
+            raise RuntimeError("Transmission could not list completed downloads")
+
+        category = self._config.category
+        queued = self.queued_torrents_provider()
+        completed = []
+        for torrent in (body.get("arguments") or {}).get("torrents") or []:
+            info_hash = str(torrent.get("hashString") or "").lower()
+            labels = torrent.get("labels") or []
+            if not info_hash or "romarr-soundtracks" in labels:
+                continue
+            if labels and category and category not in labels:
+                continue
+            if not labels and queued.get(info_hash) != 1:
+                continue
+            content_path = self._content_path(torrent)
+            if not content_path:
+                continue
+            completed.append({
+                "id": info_hash, "hash": info_hash, "name": torrent.get("name") or "",
+                "save_path": torrent["downloadDir"],
+                "content_path": content_path,
+                "member_paths": self._member_paths(torrent),
+                "category": category if category in labels else "",
+            })
+            if not labels:
+                completed[-1]["_romarr_exact_torrent_owner"] = True
+        return completed
+
+    def progress(self, *, deadline: float | None = None) -> dict[str, dict]:
+        """Read category-scoped progress within the queue's shared deadline."""
+        import math
+
+        if deadline is None:
+            deadline = time.monotonic() + 2
+        body = self._call("torrent-get", {"fields": ["hashString", "labels", "percentDone",
+                          "eta", "rateDownload", "status"]}, _deadline=deadline)
+        if body.get("result") != "success":
+            return {}
+        states = {0: "pausedDL", 1: "queuedDL", 2: "checkingDL", 3: "queuedDL",
+                  4: "downloading", 5: "queuedUP", 6: "uploading"}
+        queued = self.queued_torrents_provider()
+        out = {}
+        for row in ((body.get("arguments") or {}).get("torrents") or [])[:10000]:
+            if not isinstance(row, dict):
+                continue
+            identity = str(row.get("hashString") or "").lower()
+            if not re.fullmatch(r"[0-9a-f]{40}|[0-9a-f]{64}", identity):
+                continue
+            labels = row.get("labels") or []
+            if labels and ("romarr-soundtracks" in labels or
+                           (self._config.category and self._config.category not in labels)):
+                continue
+            if not labels and queued.get(identity) != 1:
+                continue
+            try:
+                percent, eta, speed = (float(row.get(key, default)) for key, default in
+                                       (("percentDone", 0), ("eta", -1), ("rateDownload", 0)))
+                if not all(math.isfinite(value) for value in (percent, eta, speed)):
+                    continue
+            except (ValueError, TypeError, OverflowError):
+                continue
+            out[identity] = {"progress": round(max(0, min(1, percent)) * 100, 1),
+                             "eta": int(eta) if 0 <= eta < 8640000 else None,
+                             "speed": max(0, int(speed)), "dl_state": states.get(row.get("status"), "unknown")}
+            if not labels:
+                out[identity]["_romarr_exact_torrent_owner"] = True
+        return out
 
 class Vuze(Transmission):
     """Vuze, which is Transmission's RPC wearing a different badge.
@@ -530,6 +1203,7 @@ class DelugeConfig:
     base_url: str
     password: str = ""
     category: str = "romarr"
+    save_path: str = ""
     timeout: int = 30
 
 
@@ -550,41 +1224,48 @@ class Deluge:
     protocol = "torrent"
     name = "Deluge"
     RPC_PATH = "/json"
+    supports_torrent_file = True
 
     def __init__(self, config, session=None):
         self._config = config
         self._session = session or requests.Session()
         self._id = 0
+        self.last_job_id = ""
+        self.last_error = ""
 
     @property
     def configured(self) -> bool:
         return bool(self._config.base_url)
 
-    def _call(self, method: str, params: list) -> dict:
+    def _call(self, method: str, params: list, *, _timeout: float | None = None) -> dict:
         self._id += 1
         url = self._config.base_url.rstrip("/") + self.RPC_PATH
+        req_timeout = (self._config.timeout if _timeout is None
+                       else max(0.01, min(float(self._config.timeout or 30), float(_timeout))))
         response = self._session.post(
             url,
             data=json.dumps({"method": method, "params": params, "id": self._id}),
             headers={"Content-Type": "application/json"},
-            timeout=self._config.timeout)
+            timeout=req_timeout)
         try:
             return response.json() or {}
         except Exception:
             return {}
 
-    def _ready(self) -> bool:
-        if not self._call("auth.login", [self._config.password]).get("result"):
+    def _ready(self, *, _timeout: float | None = None) -> bool:
+        if not self._call("auth.login", [self._config.password], _timeout=_timeout).get("result"):
+            self.last_error = "Deluge rejected the WebUI password"
             log.warning("Deluge rejected the WebUI password")
             return False
-        if self._call("web.connected", []).get("result"):
+        if self._call("web.connected", [], _timeout=_timeout).get("result"):
             return True
-        hosts = self._call("web.get_hosts", []).get("result") or []
+        hosts = self._call("web.get_hosts", [], _timeout=_timeout).get("result") or []
         if not hosts:
+            self.last_error = "Deluge WebUI is not attached to a daemon"
             log.warning("Deluge WebUI is not attached to a daemon and knows "
                         "no hosts to attach to")
             return False
-        return bool(self._call("web.connect", [hosts[0][0]]).get("result", True))
+        return bool(self._call("web.connect", [hosts[0][0]], _timeout=_timeout).get("result", True))
 
     def reachable(self) -> bool:
         try:
@@ -593,25 +1274,144 @@ class Deluge:
             log.warning("Deluge unreachable: %s", exc)
             return False
 
+    def _apply_label(self, torrent_hash: str) -> None:
+        if not self._config.category or not torrent_hash:
+            return
+        # Best effort: the Label plugin may not be enabled, and a missing
+        # label is no reason to call a successful add a failure. When the
+        # plugin is enabled but the label has not been created yet, Deluge
+        # returns an Unknown Label error; creating it once and retrying makes
+        # a fresh Deluge install work out of the box.
+        reply = self._call("label.set_torrent", [torrent_hash, self._config.category])
+        err = str((reply.get("error") or {}).get("message") or "")
+        if "unknown label" in err.lower():
+            self._call("label.add", [self._config.category])
+            self._call("label.set_torrent", [torrent_hash, self._config.category])
+
     def add(self, magnet_or_url: str, *, save_path: str | None = None) -> bool:
+        self.last_job_id = ""
+        self.last_error = ""
         try:
             if not self._ready():
                 return False
-            options = {"download_location": save_path} if save_path else {}
-            body = self._call("core.add_torrent_magnet", [magnet_or_url, options])
+            dest = save_path or getattr(self._config, "save_path", "")
+            options = {"download_location": dest} if dest else {}
+            target = str(magnet_or_url or "").strip()
+            method = ("core.add_torrent_url"
+                      if target.lower().startswith(("http://", "https://"))
+                      else "core.add_torrent_magnet")
+            body = self._call(method, [target, options])
             if body.get("error") or not body.get("result"):
+                err_msg = str((body.get("error") or {}).get("message") or body.get("error") or "refused")
+                self.last_error = f"Deluge refused the torrent: {err_msg}"
                 log.warning("Deluge refused the torrent: %s", body.get("error"))
                 return False
-            if self._config.category:
-                # Best effort: the Label plugin may not be enabled, and a
-                # missing label is no reason to call a successful add a
-                # failure.
-                self._call("label.set_torrent",
-                           [body.get("result"), self._config.category])
+            self.last_job_id = str(body.get("result") or "").lower()
+            self._apply_label(str(body.get("result") or ""))
             return True
         except Exception as exc:
+            self.last_error = f"Deluge add failed: {exc}"
             log.warning("Deluge add failed: %s", exc)
             return False
+
+    def add_torrent_file(self, torrent: bytes, *, save_path: str | None = None) -> bool:
+        """Upload locally fetched .torrent bytes via core.add_torrent_file."""
+        self.last_job_id = ""
+        self.last_error = ""
+        if not torrent:
+            return False
+        try:
+            if not self._ready():
+                return False
+            dest = save_path or getattr(self._config, "save_path", "")
+            options = {"download_location": dest} if dest else {}
+            encoded = base64.b64encode(torrent).decode("ascii")
+            body = self._call("core.add_torrent_file", ["romarr.torrent", encoded, options])
+            if body.get("error") or not body.get("result"):
+                err_msg = str((body.get("error") or {}).get("message") or body.get("error") or "refused")
+                self.last_error = f"Deluge refused the torrent file: {err_msg}"
+                log.warning("Deluge refused the torrent file: %s", body.get("error"))
+                return False
+            self.last_job_id = str(body.get("result") or "").lower()
+            self._apply_label(str(body.get("result") or ""))
+            return True
+        except Exception as exc:
+            self.last_error = f"Deluge add_torrent_file failed: {exc}"
+            log.warning("Deluge add_torrent_file failed: %s", exc)
+            return False
+
+    @staticmethod
+    def _content_path(row: dict) -> str:
+        save_dir = str(row.get("save_path") or "").strip()
+        if not save_dir or chr(0) in save_dir:
+            return ""
+        sep = "\\" if ("\\" in save_dir and "/" not in save_dir) else "/"
+        base = save_dir.rstrip("/\\")
+        files = row.get("files") or []
+        if isinstance(files, list) and files:
+            parts_list = [str(f.get("path") or "").replace("\\", "/").strip("/").split("/")
+                          for f in files if isinstance(f, dict) and f.get("path")]
+            if parts_list and not any(p in ("", ".", "..") or ":" in p or chr(0) in p
+                                      for parts in parts_list for p in parts):
+                if len(parts_list) == 1:
+                    rel = "/".join(parts_list[0])
+                else:
+                    root = parts_list[0][0]
+                    rel = root if all(len(p) > 1 and p[0] == root for p in parts_list) else ""
+                if rel:
+                    return base + sep + rel.replace("/", sep)
+        name = str(row.get("name") or "").strip().replace("\\", "/")
+        if not name or "/" in name or name in (".", "..") or ":" in name or chr(0) in name:
+            return ""
+        return base + sep + name
+
+    def completed(self, timeout: float | None = None) -> list[dict]:
+        """Finished torrents from Deluge, filtered by label when the Label plugin is active."""
+        if not self.configured:
+            return []
+        try:
+            if not self._ready(_timeout=timeout):
+                return []
+            body = self._call(
+                "core.get_torrents_status",
+                [{}, ["name", "save_path", "state", "progress", "is_finished", "label", "files"]],
+                _timeout=timeout,
+            )
+        except Exception as exc:
+            log.warning("Deluge completed query failed: %s", exc)
+            return []
+        torrents = body.get("result")
+        if not isinstance(torrents, dict):
+            return []
+        category = (self._config.category or "").strip()
+        out = []
+        for raw_hash, row in torrents.items():
+            if not isinstance(row, dict):
+                continue
+            info_hash = str(raw_hash or "").strip().lower()
+            label = str(row.get("label") or "").strip()
+            if label == "romarr-soundtracks":
+                continue
+            if label and category and label != category:
+                continue
+            done = (bool(row.get("is_finished"))
+                    or float(row.get("progress") or 0) >= 100.0
+                    or str(row.get("state") or "").lower() == "seeding")
+            if not done:
+                continue
+            content_path = self._content_path(row)
+            if not content_path:
+                continue
+            out.append({
+                "id": info_hash,
+                "hash": info_hash,
+                "name": str(row.get("name") or ""),
+                "save_path": str(row.get("save_path") or ""),
+                "content_path": content_path,
+                "category": label or category,
+                "state": "done",
+            })
+        return out
 
 
 @dataclass
@@ -638,18 +1438,45 @@ class Rtorrent:
     name = "rTorrent"
 
     def __init__(self, config: RtorrentConfig, proxy=None):
+        """Initialize the rTorrent client with its configuration and optional proxy."""
         self._config = config
         self._proxy = proxy  # tests inject one; live use builds lazily
+        self._injected_proxy = proxy is not None
 
     @property
     def configured(self) -> bool:
         return bool(self._config.base_url)
 
-    def _server(self):
+    @staticmethod
+    def _build_proxy(base_url: str, timeout: float):
+        """Build an XML-RPC ServerProxy enforcing `timeout` on sockets."""
+        import xmlrpc.client
+
+        is_https = str(base_url).lower().startswith("https://")
+        base_cls = xmlrpc.client.SafeTransport if is_https else xmlrpc.client.Transport
+
+        class _TimeoutTransport(base_cls):
+            """XML-RPC transport applying an explicit per-request timeout."""
+
+            def make_connection(self, host):
+                """Return a connection whose timeout matches the configured cap."""
+                conn = super().make_connection(host)
+                conn.timeout = timeout
+                return conn
+
+        return xmlrpc.client.ServerProxy(
+            base_url, transport=_TimeoutTransport(), allow_none=True)
+
+    def _server(self, *, timeout: float | None = None):
+        """Return the active XML-RPC proxy or build one bounded by `timeout`."""
+        if self._injected_proxy:
+            return self._proxy
+        if timeout is not None:
+            eff_timeout = max(0.01, min(float(self._config.timeout or 30), float(timeout)))
+            return self._build_proxy(self._config.base_url, eff_timeout)
         if self._proxy is None:
-            # defusedxml has already replaced the parser and gzip decoder.
-            self._proxy = _safe_xmlrpc_client.ServerProxy(
-                self._config.base_url, allow_none=True)
+            self._proxy = self._build_proxy(
+                self._config.base_url, float(self._config.timeout or 30))
         return self._proxy
 
     def reachable(self) -> bool:
@@ -678,12 +1505,14 @@ class Rtorrent:
             log.warning("rTorrent refused the torrent: %s", exc)
             return False
 
-    def completed(self) -> list[dict]:
+    def completed(self, timeout: float | None = None) -> list[dict]:
         """Finished downloads carrying our label, shaped like qBittorrent's."""
         if not self.configured:
             return []
+        if timeout is not None and float(timeout) <= 0:
+            return []
         try:
-            rows = self._server().d.multicall2(
+            rows = self._server(timeout=timeout).d.multicall2(
                 "", "main", "d.name=", "d.complete=", "d.directory=",
                 "d.custom1=")
         except Exception as exc:
@@ -737,7 +1566,11 @@ class SynologyDownloadStation:
     def configured(self) -> bool:
         return bool(self._config.base_url and self._config.username)
 
-    def _login(self) -> bool:
+    def _login(self, *, _deadline: float | None = None) -> bool:
+        """Obtain a Download Station session id, honoring any probe deadline."""
+        req_timeout = _bounded_timeout(self._config.timeout, _deadline)
+        if req_timeout is None:
+            return False
         url = f"{self._config.base_url.rstrip('/')}/webapi/auth.cgi"
         try:
             response = self._session.get(url, params={
@@ -745,7 +1578,7 @@ class SynologyDownloadStation:
                 "account": self._config.username,
                 "passwd": self._config.password,
                 "session": "DownloadStation", "format": "sid",
-            }, timeout=self._config.timeout)
+            }, timeout=req_timeout)
             body = response.json()
         except (requests.RequestException, ValueError) as err:
             # Do not log the URL, credentials, or request/response body.
@@ -757,16 +1590,21 @@ class SynologyDownloadStation:
                         (body.get("error") or {}).get("code"))
         return bool(self._sid)
 
-    def _call(self, method: str, extra: dict | None = None) -> dict:
+    def _call(self, method: str, extra: dict | None = None, *,
+              _deadline: float | None = None) -> dict:
+        """Call a Download Station task API method, retrying stale session ids once."""
         url = f"{self._config.base_url.rstrip('/')}/webapi/DownloadStation/task.cgi"
         for attempt in range(2):
-            if not self._sid and not self._login():
+            if not self._sid and not self._login(_deadline=_deadline):
+                return {}
+            req_timeout = _bounded_timeout(self._config.timeout, _deadline)
+            if req_timeout is None:
                 return {}
             params = {"api": "SYNO.DownloadStation.Task", "version": "1",
                       "method": method, "_sid": self._sid, **(extra or {})}
             try:
                 body = self._session.get(url, params=params,
-                                         timeout=self._config.timeout).json()
+                                         timeout=req_timeout).json()
             except (requests.RequestException, ValueError) as err:
                 log.warning("Download Station %s failed: %s", method,
                             err.__class__.__name__)
@@ -794,8 +1632,10 @@ class SynologyDownloadStation:
             return False
         return True
 
-    def completed(self) -> list[dict]:
-        body = self._call("list", {"additional": "detail"})
+    def completed(self, timeout: float | None = None) -> list[dict]:
+        """Finished Download Station tasks, bounded by `timeout`."""
+        deadline = None if timeout is None else time.monotonic() + max(0.0, float(timeout))
+        body = self._call("list", {"additional": "detail"}, _deadline=deadline)
         tasks = ((body.get("data") or {}).get("tasks") or [])
         out = []
         for task in tasks:
@@ -848,7 +1688,13 @@ class Aria2:
     def configured(self) -> bool:
         return bool(self._config.base_url)
 
-    def _rpc(self, method: str, params: list | None = None):
+    def _rpc(self, method: str, params: list | None = None, *,
+             _timeout: float | None = None):
+        """Send one aria2 JSON-RPC request with optional timeout bound."""
+        if _timeout is not None and float(_timeout) <= 0:
+            return None
+        req_timeout = (self._config.timeout if _timeout is None
+                       else max(0.01, min(float(self._config.timeout), float(_timeout))))
         url = self._config.base_url.rstrip("/") + self.RPC_PATH
         args = list(params or [])
         if self._config.secret:
@@ -857,7 +1703,7 @@ class Aria2:
             response = self._session.post(
                 url, json={"jsonrpc": "2.0", "id": "romarr",
                            "method": method, "params": args},
-                timeout=self._config.timeout)
+                timeout=req_timeout)
             response.raise_for_status()
             body = response.json() or {}
         except (requests.RequestException, ValueError) as err:
@@ -885,10 +1731,11 @@ class Aria2:
         # to come after it -- aria2 reads its parameters by position.
         return bool(self._rpc("aria2.addUri", [[magnet_or_url], options]))
 
-    def completed(self) -> list[dict]:
+    def completed(self, timeout: float | None = None) -> list[dict]:
+        """Finished aria2 downloads, bounded by `timeout`."""
         if not self.configured:
             return []
-        rows = self._rpc("aria2.tellStopped", [0, 1000]) or []
+        rows = self._rpc("aria2.tellStopped", [0, 1000], _timeout=timeout) or []
         out = []
         for row in rows:
             if not isinstance(row, dict) or row.get("status") != "complete":
@@ -952,13 +1799,17 @@ class Flood:
     def _url(self, path: str) -> str:
         return f"{self._config.base_url.rstrip('/')}/api{path}"
 
-    def _login(self) -> bool:
+    def _login(self, *, _deadline: float | None = None) -> bool:
+        """Authenticate Flood session cookie within any active probe deadline."""
+        req_timeout = _bounded_timeout(self._config.timeout, _deadline)
+        if req_timeout is None:
+            return False
         try:
             response = self._session.post(
                 self._url("/auth/authenticate"),
                 json={"username": self._config.username,
                       "password": self._config.password},
-                timeout=self._config.timeout)
+                timeout=req_timeout)
             response.raise_for_status()
         except requests.RequestException as err:
             # Log only the exception type; the response may contain auth data.
@@ -969,13 +1820,18 @@ class Flood:
         self._authed = True
         return True
 
-    def _call(self, method: str, path: str, payload: dict | None = None):
+    def _call(self, method: str, path: str, payload: dict | None = None, *,
+              _deadline: float | None = None):
+        """Send a Flood REST call, re-authenticating once on expired cookies."""
         for attempt in range(2):
-            if not self._authed and not self._login():
+            if not self._authed and not self._login(_deadline=_deadline):
+                return None
+            req_timeout = _bounded_timeout(self._config.timeout, _deadline)
+            if req_timeout is None:
                 return None
             try:
                 caller = getattr(self._session, method)
-                kwargs = {"timeout": self._config.timeout}
+                kwargs = {"timeout": req_timeout}
                 if payload is not None:
                     kwargs["json"] = payload
                 response = caller(self._url(path), **kwargs)
@@ -1010,10 +1866,12 @@ class Flood:
             return False
         return True
 
-    def completed(self) -> list[dict]:
+    def completed(self, timeout: float | None = None) -> list[dict]:
+        """Finished Flood torrents carrying our tag, bounded by `timeout`."""
         if not self.configured:
             return []
-        body = self._call("get", "/torrents") or {}
+        deadline = None if timeout is None else time.monotonic() + max(0.0, float(timeout))
+        body = self._call("get", "/torrents", _deadline=deadline) or {}
         out = []
         for torrent in (body.get("torrents") or {}).values():
             if not isinstance(torrent, dict):
@@ -1078,20 +1936,27 @@ class FreeboxDownload:
     def _url(self, path: str) -> str:
         return f"{self._config.base_url.rstrip('/')}/{path.lstrip('/')}"
 
-    def _open_session(self) -> bool:
+    def _open_session(self, *, _deadline: float | None = None) -> bool:
+        """Negotiate a Freebox challenge-response session within any probe deadline."""
         try:
+            req_timeout = _bounded_timeout(self._config.timeout, _deadline)
+            if req_timeout is None:
+                return False
             challenge = self._session.get(
-                self._url("login"), timeout=self._config.timeout).json()
+                self._url("login"), timeout=req_timeout).json()
             phrase = ((challenge.get("result") or {}).get("challenge") or "")
             if not phrase:
                 log.warning("freebox issued no challenge")
                 return False
             password = hmac.new(self._config.app_token.encode("ascii"),
                                 phrase.encode("ascii"), hashlib.sha1).hexdigest()
+            req_timeout = _bounded_timeout(self._config.timeout, _deadline)
+            if req_timeout is None:
+                return False
             body = self._session.post(
                 self._url("login/session"),
                 json={"app_id": self._config.app_id, "password": password},
-                timeout=self._config.timeout).json()
+                timeout=req_timeout).json()
         except (requests.RequestException, ValueError, AttributeError) as err:
             # Log only the exception type; the response may contain auth data.
             log.warning("freebox login failed: %s", err.__class__.__name__)  # nosemgrep: python.lang.security.audit.logging.logger-credential-leak.python-logger-credential-disclosure
@@ -1102,12 +1967,17 @@ class FreeboxDownload:
                         body.get("error_code"))
         return bool(self._token)
 
-    def _call(self, method: str, path: str, *, data=None, payload=None) -> dict:
+    def _call(self, method: str, path: str, *, data=None, payload=None,
+              _deadline: float | None = None) -> dict:
+        """Issue one Freebox API call, refreshing expired session tokens once."""
         for attempt in range(2):
-            if not self._token and not self._open_session():
+            if not self._token and not self._open_session(_deadline=_deadline):
+                return {}
+            req_timeout = _bounded_timeout(self._config.timeout, _deadline)
+            if req_timeout is None:
                 return {}
             try:
-                kwargs = {"timeout": self._config.timeout,
+                kwargs = {"timeout": req_timeout,
                           "headers": {"X-Fbx-App-Auth": self._token}}
                 if data is not None:
                     kwargs["data"] = data
@@ -1145,10 +2015,12 @@ class FreeboxDownload:
             return False
         return True
 
-    def completed(self) -> list[dict]:
+    def completed(self, timeout: float | None = None) -> list[dict]:
+        """Finished Freebox downloads, bounded by `timeout`."""
         if not self.configured:
             return []
-        body = self._call("get", "downloads/")
+        deadline = None if timeout is None else time.monotonic() + max(0.0, float(timeout))
+        body = self._call("get", "downloads/", _deadline=deadline)
         out = []
         for task in body.get("result") or []:
             if not isinstance(task, dict) or task.get("status") != "done":
@@ -1241,7 +2113,13 @@ class Hadouken:
     def configured(self) -> bool:
         return bool(self._config.base_url)
 
-    def _rpc(self, method: str, params: list | None = None):
+    def _rpc(self, method: str, params: list | None = None, *,
+             _timeout: float | None = None):
+        """Send one Hadouken JSON-RPC request with optional timeout bound."""
+        if _timeout is not None and float(_timeout) <= 0:
+            return None
+        req_timeout = (self._config.timeout if _timeout is None
+                       else max(0.01, min(float(self._config.timeout), float(_timeout))))
         url = self._config.base_url.rstrip("/") + self.RPC_PATH
         auth = ((self._config.username, self._config.password)
                 if self._config.username else None)
@@ -1249,7 +2127,7 @@ class Hadouken:
             response = self._session.post(
                 url, json={"jsonrpc": "2.0", "id": 1, "method": method,
                            "params": params or []},
-                auth=auth, timeout=self._config.timeout)
+                auth=auth, timeout=req_timeout)
             response.raise_for_status()
             body = response.json() or {}
         except (requests.RequestException, ValueError) as err:
@@ -1278,10 +2156,11 @@ class Hadouken:
             return False
         return True
 
-    def completed(self) -> list[dict]:
+    def completed(self, timeout: float | None = None) -> list[dict]:
+        """Finished Hadouken downloads carrying our label, bounded by `timeout`."""
         if not self.configured:
             return []
-        body = self._rpc("webui.list") or {}
+        body = self._rpc("webui.list", _timeout=timeout) or {}
         return _utorrent_completed(body.get("torrents"), self._config.category)
 
 
@@ -1336,11 +2215,15 @@ class UTorrent:
         return ((self._config.username, self._config.password)
                 if self._config.username else None)
 
-    def _fetch_token(self) -> bool:
+    def _fetch_token(self, *, _deadline: float | None = None) -> bool:
+        """Fetch a uTorrent WebUI CSRF token and cookie pair."""
+        req_timeout = _bounded_timeout(self._config.timeout, _deadline)
+        if req_timeout is None:
+            return False
         url = self._config.base_url.rstrip("/") + self.GUI_PATH + "token.html"
         try:
             response = self._session.get(url, auth=self._auth(),
-                                         timeout=self._config.timeout)
+                                         timeout=req_timeout)
             response.raise_for_status()
         except requests.RequestException as err:
             # The token page's contents and URL can carry credentials; log no payload.
@@ -1353,15 +2236,19 @@ class UTorrent:
             log.warning("utorrent's token page held no token")
         return bool(self._token)
 
-    def _call(self, params: dict) -> dict:
+    def _call(self, params: dict, *, _deadline: float | None = None) -> dict:
+        """Invoke a uTorrent WebUI action, refreshing stale tokens once."""
         url = self._config.base_url.rstrip("/") + self.GUI_PATH
         for attempt in range(2):
-            if not self._token and not self._fetch_token():
+            if not self._token and not self._fetch_token(_deadline=_deadline):
+                return {}
+            req_timeout = _bounded_timeout(self._config.timeout, _deadline)
+            if req_timeout is None:
                 return {}
             try:
                 response = self._session.get(
                     url, params={"token": self._token, **params},
-                    auth=self._auth(), timeout=self._config.timeout)
+                    auth=self._auth(), timeout=req_timeout)
                 if getattr(response, "status_code", 200) in (400, 401) \
                         and attempt == 0:
                     # The token went stale with the session. Take a new pair.
@@ -1394,10 +2281,12 @@ class UTorrent:
                         "s": "label", "v": self._config.category})
         return True
 
-    def completed(self) -> list[dict]:
+    def completed(self, timeout: float | None = None) -> list[dict]:
+        """Finished uTorrent downloads carrying our label, bounded by `timeout`."""
         if not self.configured:
             return []
-        body = self._call({"list": 1})
+        deadline = None if timeout is None else time.monotonic() + max(0.0, float(timeout))
+        body = self._call({"list": 1}, _deadline=deadline)
         return _utorrent_completed(body.get("torrents"), self._config.category)
 
 
@@ -1435,14 +2324,20 @@ class Porla:
     def configured(self) -> bool:
         return bool(self._config.base_url and self._config.api_token)
 
-    def _rpc(self, method: str, params: dict | None = None):
+    def _rpc(self, method: str, params: dict | None = None, *,
+             _timeout: float | None = None):
+        """Send one porla JSON-RPC request with optional timeout bound."""
+        if _timeout is not None and float(_timeout) <= 0:
+            return None
+        req_timeout = (self._config.timeout if _timeout is None
+                       else max(0.01, min(float(self._config.timeout), float(_timeout))))
         url = self._config.base_url.rstrip("/") + self.RPC_PATH
         try:
             response = self._session.post(
                 url, json={"jsonrpc": "2.0", "id": 1, "method": method,
                            "params": params or {}},
                 headers={"Authorization": f"Bearer {self._config.api_token}"},
-                timeout=self._config.timeout)
+                timeout=req_timeout)
             response.raise_for_status()
             body = response.json() or {}
         except (requests.RequestException, ValueError) as err:
@@ -1470,13 +2365,14 @@ class Porla:
             return False
         return True
 
-    def completed(self) -> list[dict]:
+    def completed(self, timeout: float | None = None) -> list[dict]:
+        """Finished porla downloads, bounded by `timeout`."""
         if not self.configured:
             return []
         params = {"page_size": 500}
         if self._config.category:
             params["filters"] = {"category": self._config.category}
-        result = self._rpc("torrents.list", params) or {}
+        result = self._rpc("torrents.list", params, _timeout=timeout) or {}
         out = []
         for torrent in result.get("torrents") or []:
             if not isinstance(torrent, dict):
@@ -1512,6 +2408,17 @@ class DebridConfig:
     timeout: int = 30
 
 
+@dataclass(frozen=True)
+class _DebridJob:
+    """One finished remote download, with optional stable local identity."""
+
+    name: str
+    links: list
+    info_hash: str = ""
+    job_id: str = ""
+    folder: str = ""
+
+
 class DebridClient:
     """The half of a debrid service that is the same for all of them.
 
@@ -1540,21 +2447,28 @@ class DebridClient:
 
     protocol = "torrent"
     name = "Debrid"
+    #: Whether this service unlocks file-host links (1fichier, gofile…) as
+    #: well as magnets. The services that do override `_resolve` to unlock.
+    takes_hoster_links = False
+    #: Its own `/hosts` list, read once an hour: (monotonic time, domains).
+    _hosts_cache: tuple[float, frozenset] | None = None
 
     #: Per service, so two rows pointed at the same save path do not read each
     #: other's ids and "import" the other's downloads.
     LEDGER = ".romarr-debrid.json"
+    _ledger_lock = threading.Lock()
 
     #: What the status row calls a finished item. Cosmetic, but each service
     #: has its own word for it and echoing theirs makes a log readable.
     DONE_STATE = "downloaded"
 
     def __init__(self, config, session: requests.Session | None = None):
+        """Initialize the debrid client with its configuration and HTTP session."""
         self._config = config
-        self._session = session or PublicSession()
-        with _SITE_LOCKS_LOCK:
-            self._ledger_lock = _SITE_LOCKS.setdefault(
-                str(self._ledger_path().absolute()), threading.RLock())
+        self._session = session or requests.Session()
+        self._probe_state = threading.local()
+        self._fetched_lock = threading.RLock()
+        self._fetched_local: dict[str, dict] = {}
 
     @property
     def configured(self) -> bool:
@@ -1565,10 +2479,39 @@ class DebridClient:
     def _headers(self) -> dict:
         return {"Authorization": f"Bearer {self._config.api_token}"}
 
+    def _get_probe_deadline(self) -> float | None:
+        """Return the current thread's active Queue probe deadline, or None."""
+        state = getattr(self, "_probe_state", None)
+        return getattr(state, "deadline", None) if state is not None else None
+
+    def _set_probe_deadline(self, deadline: float | None) -> None:
+        """Store the current thread's active Queue probe deadline."""
+        state = getattr(self, "_probe_state", None)
+        if state is None:
+            state = threading.local()
+            self._probe_state = state
+        state.deadline = deadline
+
+    def _probe_timed_out(self) -> bool:
+        """True when an active Queue probe deadline has elapsed."""
+        deadline = self._get_probe_deadline()
+        return deadline is not None and time.monotonic() >= deadline
+
+    def _request_timeout(self) -> float:
+        """Bounded HTTP request timeout respecting any active probe deadline."""
+        base = float(getattr(self._config, "timeout", 30) or 30)
+        deadline = self._get_probe_deadline()
+        if deadline is None:
+            return base
+        return min(base, max(0.01, deadline - time.monotonic()))
+
     def _get(self, path: str, params: dict | None = None):
+        """Perform a bounded GET request against the debrid API."""
+        if self._probe_timed_out():
+            return None
         # params is only passed when there is one: a service whose GETs never
         # take a query string should not have every call carry an empty dict.
-        kwargs = {"headers": self._headers(), "timeout": self._config.timeout}
+        kwargs = {"headers": self._headers(), "timeout": self._request_timeout()}
         if params:
             kwargs["params"] = params
         try:
@@ -1576,13 +2519,17 @@ class DebridClient:
             response.raise_for_status()
             return response.json()
         except (requests.RequestException, ValueError) as err:
+            self._last_api_error = True
             log.warning("%s GET %s failed: %s", self.name, path,
                         err.__class__.__name__)
             return None
 
     def _post(self, path: str, data: dict | None = None, files=None):
+        """Perform a bounded POST request against the debrid API."""
+        if self._probe_timed_out():
+            return None
         kwargs = {"data": data, "headers": self._headers(),
-                  "timeout": self._config.timeout}
+                  "timeout": self._request_timeout()}
         if files is not None:
             kwargs["files"] = files
         try:
@@ -1592,6 +2539,7 @@ class DebridClient:
                 return {}
             return response.json()
         except (requests.RequestException, ValueError) as err:
+            self._last_api_error = True
             log.warning("%s POST %s failed: %s", self.name, path,
                         err.__class__.__name__)
             return None
@@ -1624,18 +2572,247 @@ class DebridClient:
             return str(entry.get("id", ""))
         return str(entry)
 
-    def _remember(self, item_id, **extra) -> None:
+    def _remember(self, item_id, **extra) -> bool:
+        """Atomically record a submitted job, including across concurrent grabs."""
+        path = self._ledger_path()
+        tmp = None
         with self._ledger_lock:
-            entries = self._ours()
-            if any(self._entry_id(e) == str(item_id) for e in entries):
-                return
-            entries.append({"id": str(item_id), **extra} if extra else str(item_id))
-            write_json(self._ledger_path(), entries)
+            try:
+                try:
+                    entries = json.loads(path.read_text(encoding="utf-8"))
+                except FileNotFoundError:
+                    entries = []
+                if not isinstance(entries, list):
+                    raise ValueError("expected a debrid ledger list")
+                # A second game from the same collection torrent is a job of
+                # its own: same service id, its own selection, so it stages
+                # and completes under its own identity.
+                if any(self._entry_matches(entry, item_id, extra.get("select"))
+                       for entry in entries):
+                    return True
+                entries.append({"id": str(item_id), **extra} if extra else str(item_id))
+                path.parent.mkdir(parents=True, exist_ok=True)
+                with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=path.parent,
+                                                 prefix=".romarr-debrid-", delete=False) as handle:
+                    tmp = Path(handle.name)
+                    json.dump(entries, handle)
+                tmp.replace(path)
+                return True
+            except (OSError, ValueError) as err:
+                log.warning("could not record the %s item id: %s", self.name, type(err).__name__)
+                return False
+            finally:
+                if tmp is not None:
+                    with suppress(OSError):
+                        tmp.unlink(missing_ok=True)
+
+    @classmethod
+    def _entry_matches(cls, entry, item_id, select=None) -> bool:
+        """Whether ledger `entry` is the job for `item_id` and this selection."""
+        if cls._entry_id(entry) != str(item_id):
+            return False
+        wanted = [p for p in select or () if p]
+        held = list(entry.get("select") or ()) if isinstance(entry, dict) else []
+        # A whole-torrent job and a one-file job on the same torrent are two
+        # different jobs, so an empty selection matches only an empty one.
+        return held == wanted
+
+    def _update_entry(self, item_id, select, **fields) -> bool:
+        """Add `fields` to the ledger entry for `item_id` and `select`."""
+        path = self._ledger_path()
+        tmp = None
+        with self._ledger_lock:
+            try:
+                entries = json.loads(path.read_text(encoding="utf-8"))
+                if not isinstance(entries, list):
+                    raise ValueError("expected a debrid ledger list")
+                found = False
+                for i, entry in enumerate(entries):
+                    if self._entry_matches(entry, item_id, select):
+                        base = entry if isinstance(entry, dict) else {"id": str(entry)}
+                        entries[i] = {**base, **fields}
+                        found = True
+                if not found:
+                    return False
+                with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=path.parent,
+                                                 prefix=".romarr-debrid-", delete=False) as handle:
+                    tmp = Path(handle.name)
+                    json.dump(entries, handle)
+                tmp.replace(path)
+                return True
+            except (OSError, ValueError) as err:
+                log.warning("could not update the %s ledger: %s", self.name, type(err).__name__)
+                return False
+            finally:
+                if tmp is not None:
+                    with suppress(OSError):
+                        tmp.unlink(missing_ok=True)
+
+    # -- one file out of a collection torrent --------------------------------
+
+    #: Whether this service can fetch one exact file out of a collection
+    #: torrent (MiNERVA). Not `supports_selective`, which means a local
+    #: client with its own per-file completion rows.
+    selects_collection_files = False
+
+    @staticmethod
+    def _selection_path(file_path: str) -> str:
+        """The comparable form of a collection row's file path, or ""."""
+        from .clients import _normalise_torrent_path
+        return _normalise_torrent_path(file_path)
+
+    def _failed_job_id(self, entry) -> str:
+        """The queue identity a failed ledger entry is reported under."""
+        return self._entry_id(entry)
+
+    def _fail_selection(self, item_id: str, entry) -> bool:
+        """Mark a one-file job whose collection does not hold that file."""
+        detail = f"the selected collection path did not match a {self.name} file"
+        return self._update_entry(item_id, entry.get("select"), failed=detail)
+
+    def failed_jobs(self) -> list[dict]:
+        """One-file jobs whose collection turned out not to hold the file."""
+        if not self.configured or not self.selects_collection_files:
+            return []
+        # `scope` keeps the blocklist to this one file: the rest of the
+        # collection is still good for every other game it holds.
+        return [{"id": self._failed_job_id(entry), "name": self._entry_id(entry),
+                 "detail": str(entry["failed"]), "release_fault": True,
+                 "scope": str((entry.get("select") or [""])[0])}
+                for entry in self._ours() if isinstance(entry, dict) and entry.get("failed")]
+
+    @staticmethod
+    def _selection_key(entry) -> str:
+        """A short stable key for a selective entry, or "" for a whole torrent."""
+        wanted = entry.get("select") if isinstance(entry, dict) else None
+        if not wanted:
+            return ""
+        return hashlib.sha1("\n".join(wanted).encode("utf-8")).hexdigest()[:12]
+
+    @classmethod
+    def _selected(cls, entry, path: str) -> bool:
+        """Whether a file at `path` in the torrent is one this job asked for.
+
+        An entry with no "select" takes every file. The torrent's own top
+        folder may or may not lead the path, as with qBittorrent.
+        """
+        wanted = entry.get("select") if isinstance(entry, dict) else None
+        if not wanted:
+            return True
+        norm = cls._selection_path(path)
+        if not norm:
+            return False
+        tail = norm.split("/", 1)[1] if "/" in norm else ""
+        return norm in wanted or (bool(tail) and tail in wanted)
+
+    # -- file-host links ----------------------------------------------------
+
+    def _host_domains(self) -> frozenset:
+        """Domains this service says it can unlock; empty when it cannot say."""
+        return frozenset()
+
+    def supports_host(self, host: str) -> bool:
+        """Whether this service unlocks links on `host`.
+
+        True when its host list could not be read: refusing a link the
+        service might well unlock would be the worse mistake, and a link it
+        cannot unlock fails at resolve time with its own reason.
+        """
+        if not self.takes_hoster_links:
+            return False
+        cached = self._hosts_cache
+        if cached is None or time.monotonic() - cached[0] > 3600:
+            try:
+                domains = frozenset(d.lower() for d in self._host_domains())
+            except Exception as err:   # a listing failure is not a refusal
+                log.warning("%s host list could not be read: %s", self.name,
+                            type(err).__name__)
+                domains = frozenset()
+            self._hosts_cache = cached = (time.monotonic(), domains)
+        domains = cached[1]
+        if not domains:
+            return True
+        host = (host or "").lower()
+        while host:
+            if host in domains:
+                return True
+            if "." not in host:
+                return False
+            host = host.split(".", 1)[1]
+        return False
+
+    @staticmethod
+    def _is_hoster_link(url: str) -> bool:
+        """An http(s) link to a file host's page -- not a .torrent file URL,
+        which these services take only as an upload and is refused."""
+        text = str(url or "")
+        if not text.lower().startswith(("http://", "https://")):
+            return False
+        try:
+            return not urlsplit(text).path.lower().endswith(".torrent")
+        except ValueError:
+            return False
+
+    @staticmethod
+    def _job_folder_name(name: str, fallback: str) -> str:
+        """One safe folder name for a job: `completed` writes to save_path/name,
+        so a source title such as "../Game (USA)" must never leave save_path."""
+        unsafe = set("\\/:*?\"<>|") | {chr(c) for c in range(32)}
+        clean = "".join(" " if ch in unsafe else ch for ch in str(name or "")).strip(" .")
+        clean = re.sub(r"\s+", " ", clean)[:180]
+        return clean if clean and clean not in (".", "..") else fallback
+
+    def link_available(self, url: str) -> bool:
+        """Whether the service says this file-host link can be fetched now.
+
+        True when it cannot say: refusing a link the service might unlock is
+        the worse mistake. Services with a link-check call override it.
+        """
+        return True
+
+    def _add_hoster_link(self, url: str, name: str = "") -> bool:
+        """Record a file-host link as one of our jobs; `completed` unlocks it.
+
+        False when the ledger could not be written: a job nothing recorded
+        would be reported as grabbed and never fetched.
+        """
+        key = "link:" + hashlib.sha1(url.encode("utf-8")).hexdigest()[:24]
+        folder = self._job_folder_name(name, _basename_of(url) or key[5:])
+        self._remember(key, link=url, name=folder)
+        return any(self._entry_id(e) == key for e in self._ours())
+
+    def _hoster_jobs(self) -> list[tuple[str, list]]:
+        """`(name, [link])` for every file-host link this ROMarr added."""
+        return [(self._job_folder_name(str(e.get("name") or ""), str(e.get("id"))[5:] or "download"),
+                 [str(e["link"])])
+                for e in self._ours() if isinstance(e, dict) and e.get("link")]
+
+    @staticmethod
+    def _is_hoster_entry(entry) -> bool:
+        return isinstance(entry, dict) and bool(entry.get("link"))
 
     # -- the client interface -----------------------------------------------
 
-    def _finished(self) -> list[tuple]:
-        """`(name, links[, infohash[, download_id]])` for each finished item we own.
+    def active_downloads(self) -> list[dict]:
+        """Items the cloud has finished that are still being fetched here.
+
+        `completed(fetch=False)` reports an item only once every file is on
+        disk, so an item the service finished while its local download is
+        still running was neither complete nor active to the stalled-download
+        sweep -- and was blocklisted for being slow to copy. An item the
+        cloud has not finished is not reported: that is the stall to catch.
+        """
+        if not self.configured:
+            return []
+        try:
+            finished = self._finished()
+        except Exception:
+            return []
+        return [{"name": str(item[0]), "worker_active": True, "progress": 1.0}
+                for item in finished if item]
+
+    def _finished(self) -> list[tuple[str, list]]:
+        """`(name, links)` for every one of our items the cloud has finished.
 
         A "link" is whatever this service needs to produce a URL later -- a
         string, or a tuple its own `_resolve` understands.
@@ -1653,61 +2830,263 @@ class DebridClient:
             return link
         return _basename_of(str(link)), str(link)
 
-    def completed(self) -> list[dict]:
+    def _fetched_cache_path(self) -> Path:
+        """Path to the local cache of resolved link filenames and completed rows."""
+        stem = self.LEDGER[:-5] if self.LEDGER.endswith(".json") else self.LEDGER
+        return Path(self._config.save_path) / f"{stem}-fetched.json"
+
+    @staticmethod
+    def _link_key(link) -> str:
+        """Stable key identifying one resolved debrid link entry."""
+        if isinstance(link, tuple):
+            return "tuple:" + json.dumps(list(link))
+        return f"str:{link}"
+
+    def _read_fetched_cache(self) -> dict[str, dict]:
+        """Load per-target fetched filename and completion metadata."""
+        lock = getattr(self, "_fetched_lock", None)
+        if lock is None:
+            return {}
+        with lock:
+            data: dict[str, dict] = {}
+            if self._config.save_path:
+                try:
+                    raw = json.loads(self._fetched_cache_path().read_text(encoding="utf-8"))
+                    if isinstance(raw, dict):
+                        data = {
+                            str(k): dict(v)
+                            for k, v in raw.items()
+                            if isinstance(v, dict)
+                        }
+                except (OSError, ValueError):
+                    pass
+            for k, v in getattr(self, "_fetched_local", {}).items():
+                if k not in data and isinstance(v, dict):
+                    data[k] = dict(v)
+            return data
+
+    def _update_fetched_cache(self, target, *, resolved: dict[str, str] | None = None,
+                              completed_row: dict | None = None,
+                              files: list[str] | None = None,
+                              clear_completed: bool = False,
+                              clear_links: bool = False) -> None:
+        """Persist or invalidate resolved filenames and completed row state for `target`."""
+        lock = getattr(self, "_fetched_lock", None)
+        if lock is None:
+            return
+        key = str(target)
+        with lock:
+            cache = self._read_fetched_cache()
+            entry = dict(cache.get(key) or {})
+            if clear_links:
+                entry.pop("links", None)
+            elif resolved:
+                merged = dict(entry.get("links") or {})
+                merged.update(resolved)
+                entry["links"] = merged
+            if clear_completed:
+                entry.pop("row", None)
+                entry.pop("files", None)
+            elif completed_row is not None and files:
+                entry["row"] = dict(completed_row)
+                entry["files"] = list(files)
+            if entry:
+                cache[key] = entry
+                self._fetched_local[key] = entry
+            else:
+                cache.pop(key, None)
+                self._fetched_local.pop(key, None)
+            if self._config.save_path:
+                try:
+                    path = self._fetched_cache_path()
+                    path.parent.mkdir(parents=True, exist_ok=True)
+                    tmp = path.with_suffix(path.suffix + ".tmp")
+                    tmp.write_text(json.dumps(cache), encoding="utf-8")
+                    tmp.replace(path)
+                except OSError as err:
+                    log.warning("could not record %s fetched cache: %s", self.name, err)
+
+    def _recorded_links_for(self, target) -> dict[str, str]:
+        """Return `{link_key: filename}` previously fetched into `target`."""
+        entry = self._read_fetched_cache().get(str(target)) or {}
+        links = entry.get("links")
+        return {str(k): str(v) for k, v in links.items()} if isinstance(links, dict) else {}
+
+    def _cached_completed_rows(self) -> dict[str, dict]:
+        """Return locally cached completed rows whose fetched files still exist without collisions."""
+        verified: dict[str, dict] = {}
+        for entry in self._read_fetched_cache().values():
+            row = entry.get("row")
+            files = entry.get("files")
+            if not isinstance(row, dict) or not isinstance(files, list) or not files:
+                continue
+            names = [str(fname) for fname in files if fname]
+            if len(names) != len(files):
+                continue
+            if len({os.path.normcase(name) for name in names}) != len(names):
+                continue
+            raw_path = str(row.get("content_path") or "")
+            if not raw_path:
+                continue
+            target = Path(raw_path)
+            if not target.is_dir():
+                continue
+            if all((target / name).is_file() for name in names):
+                verified[str(target)] = dict(row)
+        return verified
+
+    def _expected_filenames(self, links: list, target, *, fetch: bool = True) -> list[str] | None:
+        """Return resolved filenames for `links` in `target`, or None if incomplete."""
+        if not links:
+            return []
+        if not fetch:
+            try:
+                if not target.is_dir():
+                    return None
+                present = {
+                    p.name
+                    for p in target.iterdir()
+                    if p.is_file() and not p.name.endswith(".partial")
+                }
+            except OSError:
+                return None
+            recorded = self._recorded_links_for(target)
+            expected: list[str] = []
+            seen_names: set[str] = set()
+            default_resolve = type(self)._resolve is DebridClient._resolve
+            for link in links:
+                known = recorded.get(self._link_key(link), "")
+                if not known:
+                    if isinstance(link, tuple):
+                        if len(link) == 2:
+                            known = os.path.basename(str(link[0] or "").replace("\\", "/"))
+                        elif len(link) == 3:
+                            known = os.path.basename(str(link[2] or "").replace("\\", "/"))
+                    elif default_resolve and isinstance(link, str):
+                        known = _basename_of(link)
+                if not known or known not in present:
+                    return None
+                norm_known = os.path.normcase(known)
+                if norm_known in seen_names:
+                    return None
+                seen_names.add(norm_known)
+                expected.append(known)
+            return expected
+        return None
+
+    def completed(self, *, fetch=True, timeout: float | None = None) -> list[dict]:
         """Fetch what the cloud has finished, then report it like a local client."""
         if not self.configured:
             return []
-        out = []
-        for entry in self._finished():
-            name, links, *rest = entry
+        if not fetch and timeout is not None and float(timeout) <= 0:
+            return list(self._cached_completed_rows().values()) if self._config.save_path else []
+        if not fetch and self._config.save_path:
+            cached = self._cached_completed_rows()
+            save_root = Path(self._config.save_path)
             try:
-                if len(relative_parts(name)) != 1:
-                    raise ValueError("invalid torrent directory")
-            except ValueError:
-                log.warning("%s refused an unsafe torrent name", self.name)
-                continue
-            target = Path(self._config.save_path) / name
-            if self._fetch_links(links, target):
-                row = {"name": name, "content_path": str(target),
-                       "save_path": self._config.save_path,
-                       "state": self.DONE_STATE}
-                if rest and rest[0]:
-                    row["hash"] = str(rest[0])
-                if len(rest) > 1 and rest[1]:
-                    row["id"] = str(rest[1])
-                out.append(row)
+                disk_dirs = {
+                    p.name
+                    for p in save_root.iterdir()
+                    if p.is_dir() and any(
+                        child.is_file() and not child.name.endswith(".partial")
+                        for child in p.iterdir()
+                    )
+                } if save_root.is_dir() else set()
+            except OSError:
+                disk_dirs = set()
+            cached_dirs = {Path(path).name for path in cached}
+            if not (disk_dirs - cached_dirs):
+                return list(cached.values())
+        out = []
+        seen_paths = set()
+        self._last_api_error = False
+        prev_deadline = self._get_probe_deadline()
+        if timeout is not None:
+            self._set_probe_deadline(time.monotonic() + max(0.0, float(timeout)))
+        try:
+            for entry in self._finished():
+                job = entry if isinstance(entry, _DebridJob) else _DebridJob(*entry)
+                links = job.links
+                target = Path(self._config.save_path) / (job.folder or job.name)
+                if self._fetch_links(links, target, fetch=fetch):
+                    row = {"name": job.name, "content_path": str(target),
+                           "save_path": self._config.save_path,
+                           "state": self.DONE_STATE}
+                    if job.info_hash:
+                        row["hash"] = str(job.info_hash)
+                    if job.job_id:
+                        row["id"] = job.job_id
+                    if fetch and links:
+                        recorded = self._recorded_links_for(target)
+                        files = [recorded.get(self._link_key(link), "") for link in links]
+                        if (len(files) == len(links) and all(files)
+                                and len({os.path.normcase(f) for f in files}) == len(files)):
+                            self._update_fetched_cache(
+                                target, completed_row=row, files=files,
+                            )
+                    out.append(row)
+                    seen_paths.add(str(target))
+                if self._probe_timed_out():
+                    break
+            # Always reconcile valid locally cached completions even when
+            # fetch=True and cloud discovery returned no jobs or failed (#380).
+            for content_path, row in self._cached_completed_rows().items():
+                if content_path not in seen_paths:
+                    out.append(row)
+                    seen_paths.add(content_path)
+        finally:
+            self._set_probe_deadline(prev_deadline)
         return out
 
-    def _fetch_links(self, links: list, target) -> bool:
+    def _fetch_links(self, links: list, target, *, fetch=True) -> bool:
         """Download every link into `target/`. True if all the files are
         present afterwards, counting ones a previous sweep already fetched."""
-        if len(links) > limit("ROMARR_MAX_ARCHIVE_FILES", 10000):
-            return False
-        budget = Budget()
-        ok = True
-        for link in links:
-            if time.monotonic() > budget.deadline or budget.remaining <= 0:
+        if not fetch:
+            if not links:
                 return False
+            return self._expected_filenames(links, target, fetch=False) is not None
+        ok = True
+        collided = False
+        seen_names: set[str] = set()
+        resolved_names: dict[str, str] = {}
+        recorded = self._recorded_links_for(target)
+        for link in links:
+            link_key = self._link_key(link)
             filename, url = self._resolve(link)
             if not url:
+                known_name = recorded.get(link_key, "")
+                if known_name:
+                    known_dest = target / known_name
+                    norm_known = os.path.normcase(known_name)
+                    if known_dest.is_file() and norm_known not in seen_names:
+                        seen_names.add(norm_known)
+                        resolved_names[link_key] = known_dest.name
+                        continue
                 ok = False
                 continue
-            try:
-                parts = relative_parts(filename or "download.bin")
-                destination = target.joinpath(*parts)
-                destination.absolute().relative_to(Path(self._config.save_path).absolute())
-                if destination.exists():
-                    with source_file(destination) as existing:
-                        size = os.fstat(existing.fileno()).st_size
-                    if size > budget.member or size > budget.remaining:
-                        return False
-                    budget.remaining -= size
+            safe_name = os.path.basename(str(filename or "").replace("\\", "/")).strip() or "download.bin"
+            norm_name = os.path.normcase(safe_name)
+            if norm_name in seen_names:
+                log.warning("%s filename collision in %s: %s", self.name, target, safe_name)
+                ok = False
+                collided = True
+                continue
+            seen_names.add(norm_name)
+            destination = target / safe_name
+            if not destination.exists():
+                if not self._download(url, destination):
+                    ok = False
                     continue
-            except (ValueError, OSError):
-                ok = False
-                continue
-            if not self._download(url, destination, budget=budget):
-                ok = False
+            resolved_names[self._link_key(link)] = destination.name
+        if collided:
+            self._update_fetched_cache(target, clear_completed=True, clear_links=True)
+            return False
+        if resolved_names or not ok:
+            self._update_fetched_cache(
+                target,
+                resolved=resolved_names or None,
+                clear_completed=not ok,
+            )
         return ok
 
     def _download(self, url: str, destination, *, budget=None) -> bool:
@@ -1751,6 +3130,9 @@ class RealDebrid(DebridClient):
     """
 
     name = "Real-Debrid"
+    magnet_only = True
+    takes_hoster_links = True
+    TAKES_NAME = True
 
     LEDGER = ".romarr-realdebrid.json"
     DEFAULT_URL = "https://api.real-debrid.com/rest/1.0"
@@ -1761,9 +3143,28 @@ class RealDebrid(DebridClient):
         user = self._get("/user")
         return bool(user and user.get("id"))
 
-    def add(self, magnet_or_url: str, *, save_path: str | None = None) -> bool:
+    def _host_domains(self) -> frozenset:
+        listed = self._get("/hosts/domains")
+        return frozenset(str(d) for d in listed) if isinstance(listed, list) else frozenset()
+
+    def link_available(self, url: str) -> bool:
+        """/unrestrict/check: a deleted or offline file answers an error."""
+        try:
+            checked = self._post("/unrestrict/check", {"link": url})
+        except Exception:
+            return True
+        if not isinstance(checked, dict):
+            return True
+        return not checked.get("error") and checked.get("supported", 1) != 0
+
+    def add(self, magnet_or_url: str, *, save_path: str | None = None,
+            name: str = "") -> bool:
+        self.last_job_id = ""
         if not self.configured:
             return False
+        if self._is_hoster_link(magnet_or_url):
+            # A file-host link: unlocked with /unrestrict/link when fetched.
+            return self._add_hoster_link(magnet_or_url, name)
         if not magnet_or_url.startswith("magnet:"):
             # RD can ingest .torrent files too, but that is an upload flow;
             # magnets cover what indexers hand out. Saying so beats a 400.
@@ -1777,17 +3178,147 @@ class RealDebrid(DebridClient):
         # Without file selection the torrent sits in "waiting_files" forever.
         self._post(f"/torrents/selectFiles/{torrent_id}", {"files": "all"})
         self._remember(str(torrent_id))
+        self.last_job_id = str(torrent_id)
         return True
 
-    def _finished(self) -> list[tuple]:
-        out = []
+    selects_collection_files = True
+    last_error = ""
+
+    def add_magnet_selective(self, magnet: str, selected_file: str, *,
+                             owned_selections=()) -> bool:
+        """Add a collection magnet and select only `selected_file` on Real-Debrid.
+
+        Real-Debrid downloads just the selected file, so nothing else in the
+        collection is fetched by the service or by ROMarr. When the file list
+        is not ready yet the job is recorded with its selection and the
+        completion sweep selects it once Real-Debrid lists the files.
+        """
+        del owned_selections
+        self.last_job_id = ""
+        self.last_error = ""
+        if not self.configured:
+            self.last_error = "Real-Debrid needs an API token and save path"
+            return False
+        wanted = self._selection_path(selected_file)
+        if not wanted:
+            self.last_error = "the source did not provide a safe relative file path"
+            return False
+        if not str(magnet or "").startswith("magnet:"):
+            self.last_error = "file selection requires a magnet link"
+            return False
+        body = self._post("/torrents/addMagnet", {"magnet": magnet})
+        torrent_id = str((body or {}).get("id") or "")
+        if not torrent_id:
+            self.last_error = "Real-Debrid did not accept the magnet"
+            return False
+        entry = {"id": torrent_id, "select": [wanted]}
+        for _ in range(5):
+            outcome = self._select_collection_file(torrent_id, entry)
+            if outcome is not None:
+                break
+            time.sleep(1)
+        else:
+            outcome = None
+        if outcome is False:
+            self.last_error = "the selected collection path did not match a Real-Debrid file"
+            if not any(self._entry_id(e) == torrent_id for e in self._ours()) \
+                    and not self._delete_torrent(torrent_id):
+                self.last_error += ", and ROMarr could not remove the torrent from Real-Debrid"
+            return False
+        if not self._remember(torrent_id, select=[wanted]):
+            self.last_error = "Real-Debrid accepted the magnet, but ROMarr could not save its ID"
+            return False
+        self.last_job_id = torrent_id
+        return True
+
+    def _select_collection_file(self, torrent_id: str, entry) -> bool | None:
+        """Select the entry's files on a torrent waiting for a selection.
+
+        True once selected, False when no file matches, None when Real-Debrid
+        has not listed the files yet.
+        """
+        info = self._get(f"/torrents/info/{torrent_id}")
+        if not isinstance(info, dict):
+            return None
+        files = info.get("files") if isinstance(info.get("files"), list) else []
+        ours = [f for f in files if isinstance(f, dict) and f.get("id") is not None
+                and self._selected(entry, str(f.get("path") or "").lstrip("/"))]
+        if info.get("status") != "waiting_files_selection":
+            if info.get("status") in ("magnet_conversion", "queued"):
+                return None
+            # Already selected, as when Real-Debrid hands back a torrent it
+            # already holds: only good if our file is among the chosen ones.
+            if files and all("selected" in f for f in files if isinstance(f, dict)):
+                return any(f.get("selected") for f in ours)
+            return True
+        if not ours:
+            return False
+        picked = self._post(f"/torrents/selectFiles/{torrent_id}",
+                            {"files": ",".join(str(f.get("id")) for f in ours)})
+        return None if picked is None else True
+
+    def _delete_torrent(self, torrent_id: str) -> bool:
+        """DELETE /torrents/delete/{id}; True once the torrent is gone.
+
+        A 404 means Real-Debrid no longer has it, which is what removal was
+        for, so it counts as done rather than being retried every sweep.
+        """
+        try:
+            response = self._session.delete(
+                f"{self._config.base_url}/torrents/delete/{torrent_id}",
+                headers=self._headers(), timeout=self._request_timeout())
+            if response.status_code == 404:
+                return True
+            response.raise_for_status()
+            return True
+        except requests.RequestException as err:
+            log.warning("%s could not remove torrent %s: %s", self.name, torrent_id,
+                        err.__class__.__name__)
+            return False
+
+    def _fail_selection(self, torrent_id: str, entry) -> bool:
+        """Retire a job whose collection turned out not to hold its file.
+
+        The failure is recorded first: a torrent removed before the ledger
+        said why would leave nothing to report. If recording fails the entry
+        stays waiting; if removal fails `_finished` tries it again.
+        """
+        if not super()._fail_selection(torrent_id, entry):
+            return False
+        if self._delete_torrent(torrent_id):
+            self._update_entry(torrent_id, entry.get("select"), removed=True)
+        return True
+
+    def _finished(self) -> list[_DebridJob | tuple[str, list, str]]:
+        """List completed Real-Debrid torrents from our ledger."""
+        out: list[_DebridJob | tuple[str, list, str]] = [
+            (name, links, "") for name, links in self._hoster_jobs()
+        ]
         for entry in self._ours():
+            if self._probe_timed_out():
+                break
+            if self._is_hoster_entry(entry):
+                continue
+            if isinstance(entry, dict) and entry.get("failed"):
+                if not entry.get("removed") and self._delete_torrent(self._entry_id(entry)):
+                    self._update_entry(self._entry_id(entry), entry.get("select"), removed=True)
+                continue
             torrent_id = self._entry_id(entry)
             info = self._get(f"/torrents/info/{torrent_id}")
+            if (info and info.get("status") == "waiting_files_selection"
+                    and isinstance(entry, dict) and entry.get("select")):
+                # Recorded before Real-Debrid had listed the collection's files.
+                if self._select_collection_file(torrent_id, entry) is False:
+                    self._fail_selection(torrent_id, entry)
+                continue
             if not info or info.get("status") != "downloaded":
                 continue
-            out.append((info.get("filename") or torrent_id,
-                        info.get("links") or [], info.get("hash") or ""))
+            out.append(_DebridJob(
+                name=info.get("filename") or torrent_id,
+                links=info.get("links") or [],
+                info_hash=info.get("hash") or "",
+                job_id=str(torrent_id),
+            ))
         return out
 
     def _resolve(self, link) -> tuple[str, str]:
@@ -1829,9 +3360,33 @@ class AllDebrid(DebridClient):
             return False
         return bool(self._data(self._get("/user")).get("user"))
 
-    def add(self, magnet_or_url: str, *, save_path: str | None = None) -> bool:
+    takes_hoster_links = True
+    TAKES_NAME = True
+
+    def link_available(self, url: str) -> bool:
+        """/link/infos: a dead link comes back with an error of its own."""
+        try:
+            infos = self._data(self._post("/link/infos", {"link[]": url})).get("infos") or []
+        except Exception:
+            return True
+        first = infos[0] if isinstance(infos, list) and infos else {}
+        return not (isinstance(first, dict) and first.get("error"))
+
+    def _host_domains(self) -> frozenset:
+        hosts = self._data(self._get("/hosts")).get("hosts") or {}
+        out = set()
+        for spec in (hosts.values() if isinstance(hosts, dict) else []):
+            for domain in (spec or {}).get("domains") or []:
+                out.add(str(domain))
+        return frozenset(out)
+
+    def add(self, magnet_or_url: str, *, save_path: str | None = None,
+            name: str = "") -> bool:
         if not self.configured:
             return False
+        if self._is_hoster_link(magnet_or_url):
+            # A file-host link: unlocked with /link/unlock when fetched.
+            return self._add_hoster_link(magnet_or_url, name)
         if not magnet_or_url.startswith("magnet:"):
             # `magnets[]` takes a magnet or a bare infohash. A .torrent URL is
             # a different endpoint and a file upload; saying so beats a 400.
@@ -1848,8 +3403,13 @@ class AllDebrid(DebridClient):
         return True
 
     def _finished(self) -> list[tuple[str, list]]:
-        out = []
+        """List completed AllDebrid magnets from our ledger."""
+        out = self._hoster_jobs()
         for entry in self._ours():
+            if self._probe_timed_out():
+                break
+            if self._is_hoster_entry(entry):
+                continue
             ident = self._entry_id(entry)
             magnet = self._data(self._post("/magnet/status", {"id": ident})) \
                 .get("magnets") or {}
@@ -1859,7 +3419,10 @@ class AllDebrid(DebridClient):
                 continue
             links = magnet.get("links")
             if links is None:
-                files = self._data(self._post("/magnet/files", {"id[]": ident}))
+                raw_files = self._post("/magnet/files", {"id[]": ident})
+                if not isinstance(raw_files, dict) or raw_files.get("status") != "success":
+                    continue
+                files = self._data(raw_files)
                 rows = files.get("magnets") or []
                 first = rows[0] if rows and isinstance(rows[0], dict) else {}
                 links = _alldebrid_links(first.get("files"))
@@ -1928,10 +3491,13 @@ class Premiumize(DebridClient):
         return True
 
     def _finished(self) -> list[tuple[str, list]]:
+        """List completed Premiumize transfers from our ledger."""
         body = self._get("/transfer/list") or {}
         mine = {self._entry_id(e) for e in self._ours()}
         out = []
         for transfer in body.get("transfers") or []:
+            if self._probe_timed_out():
+                break
             if not isinstance(transfer, dict):
                 continue
             if str(transfer.get("id")) not in mine:
@@ -1939,41 +3505,81 @@ class Premiumize(DebridClient):
             if str(transfer.get("status", "")).lower() not in self.DONE:
                 continue
             name = transfer.get("name") or str(transfer.get("id"))
-            out.append((name, self._links_for(transfer)))
+            links = self._links_for(transfer)
+            if links is None:
+                continue
+            out.append((name, links))
         return out
 
-    def _links_for(self, transfer: dict) -> list:
+    def _links_for(self, transfer: dict) -> list | None:
+        """Resolve folder or single-file links for a Premiumize transfer, or None if unavailable."""
         if transfer.get("folder_id"):
-            listing = self._get("/folder/list",
-                                {"id": transfer["folder_id"]}) or {}
+            listing = self._get("/folder/list", {"id": transfer["folder_id"]})
+            if not isinstance(listing, dict):
+                return None
             return [(item.get("name") or _basename_of(item.get("link", "")),
                      item.get("link") or "")
                     for item in listing.get("content") or []
                     if isinstance(item, dict) and item.get("type") == "file"]
         if transfer.get("file_id"):
-            item = self._get("/item/details", {"id": transfer["file_id"]}) or {}
+            item = self._get("/item/details", {"id": transfer["file_id"]})
+            if not isinstance(item, dict):
+                return None
             if item.get("link"):
                 return [(item.get("name") or _basename_of(item["link"]),
                          item["link"])]
         return []
 
 
+@dataclass(frozen=True)
+class TorBoxConfig(DebridConfig):
+    """TorBox's per-client submission options."""
+
+    base_url: str = "https://api.torbox.app/v1/api"
+    cached_only: bool = False
+    seed_mode: str = ""
+    allow_private: bool = False
+
+
 class TorBox(DebridClient):
-    """TorBox, whose download URLs are minted one file at a time.
-
-    `torrents/mylist` names the files but does not link them; a CDN URL comes
-    from `torrents/requestdl` per file and lasts three hours. So the links in
-    `_finished` are `(torrent id, file id, name)` triples and `_resolve` is
-    what actually asks for a URL -- which also means a sweep that finds
-    everything already downloaded asks for no URLs at all.
-
-    That one endpoint takes the key as a query parameter rather than in the
-    header, alone among all of them. It is not a mistake in the docs.
-    """
+    """Submit torrents to TorBox and stage completed files by their job ID."""
 
     name = "TorBox"
     LEDGER = ".romarr-torbox.json"
-    DEFAULT_URL = "https://api.torbox.app/v1/api"
+    DEFAULT_URL = TorBoxConfig.base_url
+    supports_torrent_file = True
+    SEED_MODES = {"auto": "1", "seed": "2", "never": "3"}
+    REFUSALS = {
+        "DOWNLOAD_NOT_CACHED": "TorBox does not have this torrent cached.",
+        "ACTIVE_LIMIT": "TorBox has no free download slots.",
+        "DOWNLOAD_TOO_LARGE": "This torrent exceeds the TorBox account's size limit.",
+    }
+
+    def __init__(self, config, session=None):
+        """Keep each submission's result on its calling thread."""
+        super().__init__(config, session)
+        self._submission = threading.local()
+
+    @property
+    def last_job_id(self) -> str:
+        """Queue identity from this thread's most recent submission."""
+        return getattr(self._submission, "job_id", "")
+
+    @property
+    def last_error(self) -> str:
+        """Credential-free explanation of this thread's last refusal."""
+        return getattr(self._submission, "error", "")
+
+    @property
+    def allows_private_torrents(self) -> bool:
+        """Whether the operator authorized private tracker metadata uploads."""
+        return getattr(self._config, "allow_private", False) is True
+
+    @staticmethod
+    def _id(value) -> str:
+        """Accept TorBox's integer IDs, including zero, as canonical strings."""
+        ident = str(value)
+        return ident if re.fullmatch(r"0|[1-9][0-9]{0,18}", ident) else ""
 
     def __init__(self, config: DebridConfig, session: requests.Session | None = None):
         super().__init__(config, session)
@@ -1985,67 +3591,207 @@ class TorBox(DebridClient):
         return getattr(self._added, "job_id", "")
 
     def reachable(self) -> bool:
+        """Verify the API key against the authenticated user endpoint."""
         if not self.configured:
             return False
         body = self._get("/user/me")
-        return bool(body and body.get("success"))
+        return isinstance(body, dict) and body.get("success") is True
 
     def add(self, magnet_or_url: str, *, save_path: str | None = None) -> bool:
-        self._added.job_id = ""
+        """Submit a magnet without handing TorBox an indexer or proxy URL."""
+        self._submission.job_id = ""
+        self._submission.error = ""
+        if not magnet_or_url.lower().startswith("magnet:?"):
+            self._submission.error = "TorBox requires a magnet or a locally fetched torrent file."
+            return False
+        return self._submit({"magnet": (None, magnet_or_url)})
+
+    def add_torrent_file(self, torrent: bytes, *, save_path: str | None = None) -> bool:
+        """Upload validated metainfo fetched by ROMarr."""
+        from .indexers import torrent_is_private
+
+        self._submission.job_id = ""
+        self._submission.error = ""
+        private = torrent_is_private(torrent)
+        if private is None:
+            self._submission.error = "TorBox needs a valid torrent file."
+            return False
+        if private and not self.allows_private_torrents:
+            self._submission.error = "TorBox private tracker uploads are disabled."
+            return False
+        return self._submit({"file": ("romarr.torrent", torrent, "application/x-bittorrent")})
+
+    selects_collection_files = True
+
+    def add_magnet_selective(self, magnet: str, selected_file: str, *,
+                             owned_selections=()) -> bool:
+        """Send a collection magnet and fetch back only `selected_file`.
+
+        TorBox caches or downloads the whole torrent on its side; ROMarr then
+        downloads only the chosen file to the save path, so a MiNERVA row
+        costs one game of local disk and bandwidth, not the collection.
+        """
+        del owned_selections
+        self._submission.job_id = ""
+        self._submission.error = ""
+        wanted = self._selection_path(selected_file)
+        if not wanted:
+            self._submission.error = "the source did not provide a safe relative file path"
+            return False
+        if not str(magnet or "").lower().startswith("magnet:?"):
+            self._submission.error = "file selection requires a magnet link"
+            return False
+        return self._submit({"magnet": (None, magnet)}, select=wanted)
+
+    def _submit(self, files: dict, *, select: str = "") -> bool:
+        """Submit one multipart request and record only TorBox-confirmed jobs."""
         if not self.configured:
+            self._submission.error = "TorBox needs an API key and save path."
             return False
-        # createtorrent is a multipart form even when all it carries is a
-        # magnet; a urlencoded body is answered with a validation error.
-        body = self._post("/torrents/createtorrent", None,
-                          files={"magnet": (None, magnet_or_url)})
-        data = (body or {}).get("data") or {}
-        if not body or not body.get("success") or not data.get("torrent_id"):
-            log.warning("torbox rejected the magnet: %s",
-                        (body or {}).get("detail"))
+        data = {}
+        seed = self.SEED_MODES.get(getattr(self._config, "seed_mode", ""))
+        if seed:
+            data["seed"] = seed
+        if getattr(self._config, "cached_only", False):
+            data["add_only_if_cached"] = "true"
+        try:
+            response = self._session.post(
+                f"{self._config.base_url}/torrents/createtorrent",
+                data=data, files=files, headers=self._headers(),
+                timeout=self._request_timeout(), allow_redirects=False)
+        except requests.RequestException:
+            self._submission.error = "Could not reach TorBox to submit the torrent."
             return False
-        self._remember(data["torrent_id"])
-        self._added.job_id = str(data["torrent_id"])
+        status = response.status_code
+        try:
+            body = response.json()
+        except ValueError:
+            body = {}
+        if not isinstance(body, dict):
+            body = {}
+        if not 200 <= status < 300 or body.get("success") is not True:
+            code = body.get("error")
+            label = self.REFUSALS.get(code) if isinstance(code, str) else None
+            self._submission.error = label or f"TorBox rejected the torrent (HTTP {status})."
+            return False
+        result = body.get("data")
+        ident = self._id(result.get("torrent_id")) if isinstance(result, dict) else ""
+        if not ident:
+            self._submission.error = "TorBox confirmed the submission without a torrent ID."
+            return False
+        extra = {"staged_by_id": True}
+        if select:
+            extra["select"] = [select]
+        if not self._remember(ident, **extra):
+            self._submission.error = "TorBox accepted the torrent, but ROMarr could not save its job ID."
+            return False
+        self._submission.job_id = self._job_id(ident, extra)
         return True
 
-    def _finished(self) -> list[tuple[str, list, str, str]]:
-        body = self._get("/torrents/mylist") or {}
-        mine = {self._entry_id(e) for e in self._ours()}
+    def _failed_job_id(self, entry) -> str:
+        return self._job_id(self._entry_id(entry), entry)
+
+    def _job_id(self, ident: str, entry) -> str:
+        """Queue identity: one per selected file, since TorBox reuses the torrent id."""
+        key = self._selection_key(entry)
+        return f"torbox:{ident}:{key}" if key else f"torbox:{ident}"
+
+    def _owned_torrents(self):
+        """Yield only ledger-owned torrents, paging past a large account's newest jobs."""
+        mine: dict[str, list] = {}
+        for entry in self._ours():
+            mine.setdefault(self._entry_id(entry), []).append(entry)
+        if not mine:
+            return
+        limit = 1000
+        for offset in range(0, 4 * limit, limit):
+            body = self._get("/torrents/mylist", {"offset": offset, "limit": limit})
+            rows = body.get("data") if isinstance(body, dict) and body.get("success") is True else None
+            if not isinstance(rows, list):
+                return
+            for row in rows:
+                ident = self._id(row.get("id")) if isinstance(row, dict) else ""
+                if ident in mine:
+                    yield ident, row, mine.pop(ident)
+            if not mine or len(rows) < limit or self._probe_timed_out():
+                return
+
+    def _finished(self) -> list[_DebridJob]:
+        """Return complete and present torrents whose file IDs can all be resolved."""
         out = []
-        for torrent in body.get("data") or []:
-            if not isinstance(torrent, dict):
+        root = Path(self._config.save_path)
+        for ident, torrent, entries in self._owned_torrents():
+            if torrent.get("download_finished") is not True or torrent.get("download_present") is not True:
                 continue
-            ident = str(torrent.get("id"))
-            if ident not in mine:
+            all_files = torrent.get("files")
+            if not isinstance(all_files, list) or not all_files:
                 continue
-            # Finished is not the same as still here: `download_present` goes
-            # false when TorBox expires an old torrent off its storage, and
-            # asking for its links then returns nothing at all.
-            if not (torrent.get("download_finished")
-                    and torrent.get("download_present")):
-                continue
-            links = []
-            for entry in torrent.get("files") or []:
-                if not isinstance(entry, dict):
+            for entry in entries:
+                if isinstance(entry, dict) and entry.get("failed"):
                     continue
-                links.append((ident, entry.get("id"),
-                              entry.get("short_name") or entry.get("name") or ""))
-            out.append((torrent.get("name") or ident, links,
-                        torrent.get("hash") or "", ident))
+                files = all_files
+                key = self._selection_key(entry)
+                if key:
+                    files = [file for file in files if isinstance(file, dict)
+                             and self._selected(entry, str(file.get("name") or ""))]
+                    if not files:
+                        # Finished, and the collection does not hold the file:
+                        # it never will, so say so instead of waiting forever.
+                        self._fail_selection(ident, entry)
+                        continue
+                links = [(ident, self._id(file.get("id")), file.get("short_name") or file.get("name") or "")
+                         for file in files if isinstance(file, dict)]
+                if len(links) != len(files) or any(not link[1] for link in links):
+                    continue
+                name = str(torrent.get("name") or ident)
+                staged = f"torbox-{ident}-{key}" if key else f"torbox-{ident}"
+                folder = (staged if isinstance(entry, dict) and entry.get("staged_by_id")
+                          else self._job_folder_name(name, staged))
+                try:
+                    inside = (root / folder).resolve().is_relative_to(root.resolve())
+                except (OSError, RuntimeError):
+                    continue
+                if not inside:
+                    continue
+                info_hash = str(torrent.get("hash") or "").lower()
+                out.append(_DebridJob(name, links,
+                                      info_hash if re.fullmatch(r"[0-9a-f]{40}", info_hash) else "",
+                                      self._job_id(ident, entry), folder))
+        return out
+
+    def active_downloads(self) -> list[dict]:
+        """Keep a live or paused owned TorBox download from being retired as stalled."""
+        states = {"paused": "pausedDL", "queuedDL": "queuedDL", "stoppedDL": "stoppedDL",
+                  "metaDL": "checkingDL", "checkingResumeData": "checkingDL",
+                  "downloading": "downloading", "forcedDL": "forcedDL"}
+        out = []
+        if not self.configured:
+            return out
+        for ident, row, _ in self._owned_torrents():
+            state = states.get(str(row.get("download_state") or ""))
+            ready = row.get("download_finished") is True and row.get("download_present") is True
+            if state or ready:
+                out.append({"id": f"torbox:{ident}", "name": row.get("name") or ident,
+                            "hash": str(row.get("hash") or ""), "state": state or "completed",
+                            "progress": 1.0 if ready else 0.0,
+                            "dlspeed": row.get("download_speed") or 0,
+                            "num_seeds": row.get("seeds") or row.get("seeders") or 0})
         return out
 
     def _resolve(self, link) -> tuple[str, str]:
+        """Mint a short-lived CDN URL for the exact file, with ID zero preserved."""
         torrent_id, file_id, filename = link
         body = self._get("/torrents/requestdl", {
             "token": self._config.api_token,
             "torrent_id": torrent_id, "file_id": file_id,
         })
-        url = (body or {}).get("data")
-        if not body or not body.get("success") or not isinstance(url, str):
+        url = body.get("data") if isinstance(body, dict) and body.get("success") is True else None
+        if not isinstance(url, str) or not url.startswith("https://"):
             return "", ""
-        # TorBox names files by their full path inside the torrent; only the
-        # last component is a filename, and the rest is not ours to create.
-        leaf = os.path.basename(str(filename).replace("\\", "/"))
-        return leaf or _basename_of(url), url
+        leaf = os.path.basename(str(filename).replace("\\", "/")) or _basename_of(url)
+        if not leaf.strip(" ."):
+            return "", ""
+        return leaf, url
 
 
 class DebridLink(DebridClient):
@@ -2153,8 +3899,11 @@ class Offcloud(DebridClient):
         return True
 
     def _finished(self) -> list[tuple[str, list]]:
+        """List completed Offcloud downloads from our ledger."""
         out = []
         for entry in self._ours():
+            if self._probe_timed_out():
+                break
             ident = self._entry_id(entry)
             body = self._post("/cloud/status",
                               {**self._key(), "requestId": ident}) or {}
@@ -2210,8 +3959,11 @@ class PutIo(DebridClient):
         return True
 
     def _finished(self) -> list[tuple[str, list]]:
+        """List completed put.io transfers from our ledger."""
         out = []
         for entry in self._ours():
+            if self._probe_timed_out():
+                break
             ident = self._entry_id(entry)
             transfer = (self._get(f"/transfers/{ident}") or {}).get("transfer") or {}
             if str(transfer.get("status", "")).upper() != "COMPLETED":
@@ -2220,8 +3972,47 @@ class PutIo(DebridClient):
             if not file_id:
                 continue
             name = transfer.get("name") or str(ident)
-            out.append((name, self._files_under(file_id)))
+            files, complete = self._collect_files(file_id)
+            if not complete:
+                if self._probe_timed_out():
+                    break
+                continue
+            out.append((name, files))
         return out
+
+    def _collect_files(self, file_id) -> tuple[list, bool]:
+        """Collect all files under `file_id` together with traversal completeness."""
+        if self._probe_timed_out():
+            return [], False
+        listing = self._get("/files/list", {"parent_id": file_id})
+        if not isinstance(listing, dict):
+            return [], False
+        rows = listing.get("files")
+        if not rows:
+            # Either a single file, or a folder that is genuinely empty. Ask
+            # for the thing itself and let its own type say which -- returning
+            # an empty folder as a file produces a download that always fails.
+            resp = self._get(f"/files/{file_id}")
+            if not isinstance(resp, dict):
+                return [], False
+            item = resp.get("file") or {}
+            if not item.get("id") or item.get("file_type") == "FOLDER":
+                return [], True
+            return [(item.get("name") or "", item["id"])], True
+        out = []
+        for item in rows:
+            if self._probe_timed_out():
+                return [], False
+            if not isinstance(item, dict) or not item.get("id"):
+                continue
+            if item.get("file_type") == "FOLDER":
+                sub_files, sub_ok = self._collect_files(item["id"])
+                if not sub_ok:
+                    return [], False
+                out.extend(sub_files)
+            else:
+                out.append((item.get("name") or "", item["id"]))
+        return out, True
 
     def _files_under(self, file_id) -> list:
         """Every file below this id, folders walked.
@@ -2230,25 +4021,8 @@ class PutIo(DebridClient):
         is the folder it was put in -- `files/list` tells the two apart by the
         `file_type` of what it lists.
         """
-        listing = self._get("/files/list", {"parent_id": file_id}) or {}
-        rows = listing.get("files")
-        if not rows:
-            # Either a single file, or a folder that is genuinely empty. Ask
-            # for the thing itself and let its own type say which -- returning
-            # an empty folder as a file produces a download that always fails.
-            item = (self._get(f"/files/{file_id}") or {}).get("file") or {}
-            if not item.get("id") or item.get("file_type") == "FOLDER":
-                return []
-            return [(item.get("name") or "", item["id"])]
-        out = []
-        for item in rows:
-            if not isinstance(item, dict) or not item.get("id"):
-                continue
-            if item.get("file_type") == "FOLDER":
-                out.extend(self._files_under(item["id"]))
-            else:
-                out.append((item.get("name") or "", item["id"]))
-        return out
+        files, complete = self._collect_files(file_id)
+        return files if complete else []
 
     def _resolve(self, link) -> tuple[str, str]:
         filename, file_id = link
@@ -2353,13 +4127,18 @@ class Linksnappy(DebridClient):
         return None
 
     def _finished(self) -> list[tuple[str, list]]:
+        """List completed Linksnappy torrents from our ledger."""
         out = []
         for entry in self._ours():
+            if self._probe_timed_out():
+                break
             ident = self._entry_id(entry)
             status = self._call("/torrents/STATUS", {"tid": ident}) or {}
             if str(status.get("status", "")).upper() != "FINISHED":
                 continue
             files = self._call("/torrents/FILES", {"id": ident})
+            if files is None:
+                continue
             out.append((status.get("name") or ident, _linksnappy_files(files)))
         return out
 
@@ -2735,19 +4514,178 @@ class SiteConfig:
     max_active: int = 1
 
 
-_SITE_LOCKS = {}
-_SITE_LOCKS_LOCK = threading.Lock()
+#: One lock per ledger file, shared by every client object that points at it.
+#: Settings rebuild clients, so two instances can name the same directory; a
+#: per-instance lock would not stop them overwriting each other (#510).
+_LEDGER_LOCKS: dict[str, threading.Lock] = {}
+_LEDGER_LOCKS_GUARD = threading.Lock()
+#: Ledger rows a sweep has taken out to fetch, so an overlapping sweep does
+#: not fetch the same job again while the first is still downloading it.
+_LEDGER_IN_FLIGHT: set[tuple] = set()
 
 
-def _ledger_serialized(method):
-    @wraps(method)
-    def run(self, *args, **kwargs):
-        with self._ledger_lock:
-            return method(self, *args, **kwargs)
-    return run
+def _ledger_key(row: dict) -> tuple:
+    """A row's identity across re-reads: its id, or url+time for old ledgers."""
+    if row.get("id"):
+        return ("id", str(row["id"]))
+    return ("url", str(row.get("url") or ""), str(row.get("at") or ""))
 
 
-class SiteDownloader:
+class _LedgerClient:
+    """The on-disk job ledger shared by the Direct HTTP and ROM Hub lanes.
+
+    Every read-modify-write of the ledger happens under one lock per file.
+    A sweep takes its jobs out under the lock, fetches them outside it (a
+    fetch can take minutes), then re-reads and writes back only the rows it
+    touched, so a grab accepted during the fetch survives the write (#510).
+    """
+
+    LEDGER = ""
+    _LEDGER_LABEL = "download"
+
+    def _ledger_path(self) -> Path:
+        return Path(self._config.save_path) / self.LEDGER
+
+    def _ledger_lock(self) -> threading.Lock:
+        """The process-wide lock for this ledger file."""
+        try:
+            key = str(self._ledger_path().resolve())
+        except OSError:
+            key = str(self._ledger_path())
+        with _LEDGER_LOCKS_GUARD:
+            return _LEDGER_LOCKS.setdefault(key, threading.Lock())
+
+    def _read(self) -> list[dict]:
+        try:
+            rows = json.loads(self._ledger_path().read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return []
+        if not isinstance(rows, list):
+            return []
+        return [r for r in rows if isinstance(r, dict)]
+
+    def _write(self, rows: list[dict]) -> bool:
+        """Replace the ledger atomically. False (and a warning) if it failed."""
+        path = self._ledger_path()
+        partial = path.with_name(path.name + ".partial")
+        try:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            partial.write_text(json.dumps(rows, indent=1), encoding="utf-8")
+            partial.replace(path)
+        except OSError as err:
+            log.warning("could not record the %s download queue: %s",
+                        self._LEDGER_LABEL, err)
+            return False
+        return True
+
+    def _append_job(self, url: str, row: dict) -> bool:
+        """Record a job unless the same URL is already queued or done.
+
+        Returns False when the ledger could not be written, so the grab fails
+        where the operator can see it instead of leaving a queue row with no
+        job behind it (#510).
+        """
+        with self._ledger_lock():
+            rows = self._read()
+            if any(r.get("url") == url and r.get("state") in ("pending", "done")
+                   for r in rows):
+                # Already queued or already here: the caller got what it asked for.
+                return True
+            row.setdefault("id", uuid.uuid4().hex)
+            rows.append(row)
+            return self._write(rows)
+
+    def active_downloads(self) -> list[dict]:
+        """Jobs still waiting their turn or being fetched, as active downloads.
+
+        This lane fetches `max_active` files per sweep, one by default, so a
+        job can wait hours behind others with nothing wrong. Without this the
+        stalled-download sweep saw a queued job as neither active nor
+        complete, called it stalled three hours after the grab, and
+        blocklisted a release that had simply not been reached yet.
+        """
+        return [{"name": str(r.get("name") or ""), "state": "queued",
+                 "worker_active": True, "progress": 0.0}
+                for r in self._read() if r.get("state") == "pending"]
+
+    def _merge(self, updates: dict[tuple, dict]) -> list[dict]:
+        """Apply `updates` to the current ledger by row identity, under the lock."""
+        with self._ledger_lock():
+            rows = self._read()
+            changed = False
+            for row in rows:
+                new = updates.get(_ledger_key(row))
+                if new is not None:
+                    row.update(new)
+                    changed = True
+            if changed:
+                self._write(rows)
+            return rows
+
+    def completed(self, *, fetch=True) -> list[dict]:
+        """Fetch what is pending, then report everything already here.
+
+        Reports rather than pops: the importer sweeps repeatedly and decides
+        for itself what it has already taken, exactly as it does with a
+        torrent that stays in qBittorrent after finishing.
+        """
+        if not self.configured:
+            return []
+        picked: list[dict] = []
+        with self._ledger_lock():
+            rows = self._read()
+            if fetch:
+                for row in rows:
+                    if len(picked) >= self._config.max_active:
+                        break
+                    key = _ledger_key(row)
+                    if row.get("state") != "pending" or key in _LEDGER_IN_FLIGHT:
+                        continue
+                    _LEDGER_IN_FLIGHT.add(key)
+                    picked.append(dict(row))
+        if picked:
+            updates: dict[tuple, dict] = {}
+            try:
+                for job in picked:
+                    self._run(job)
+                    updates[_ledger_key(job)] = {
+                        k: job[k] for k in ("state", "detail", "file") if k in job}
+            finally:
+                try:
+                    rows = self._merge(updates)
+                finally:
+                    with self._ledger_lock():
+                        for job in picked:
+                            _LEDGER_IN_FLIGHT.discard(_ledger_key(job))
+        out = []
+        vanished: dict[tuple, dict] = {}
+        for row in rows:
+            if row.get("state") != "done" or not row.get("file"):
+                continue
+            path = Path(row["file"])
+            if not path.exists():
+                # Done, but the staged file is gone before import: say so on
+                # the row rather than letting it drop out of reporting (#225).
+                log.warning("%s: staged file for %r disappeared before import",
+                            getattr(self, "name", "download"), row.get("name") or path.name)
+                vanished[_ledger_key(row)] = {
+                    "state": "failed",
+                    "detail": "the downloaded file disappeared before it was imported"}
+                continue
+            out.append({
+                "name": row.get("name") or path.name,
+                "content_path": str(path),
+                "save_path": str(path.parent),
+                "state": "done",
+            })
+        if vanished and fetch:
+            # Only the import sweep persists this; a queue preview
+            # (fetch=False) never writes the ledger.
+            self._merge(vanished)
+        return out
+
+
+class SiteDownloader(_LedgerClient):
     """A ROM site as a download client.
 
     Shaped like every other client here -- configured / reachable / add /
@@ -2844,27 +4782,16 @@ class SiteDownloader:
             return False, f"browser support is missing: {err}"
         return browser.availability(self._config.base_url)
 
-    # -- the ledger --------------------------------------------------------
-
-    def _ledger_path(self) -> Path:
-        return Path(self._config.save_path) / self.LEDGER
-
-    def _read(self) -> list[dict]:
-        try:
-            rows = json.loads(self._ledger_path().read_text(encoding="utf-8"))
-        except FileNotFoundError:
-            return []
-        if not isinstance(rows, list) or any(not isinstance(r, dict) for r in rows):
-            raise ValueError("invalid site-download ledger; preserve and repair it")
-        return rows
-
-    def _write(self, rows: list[dict]) -> None:
-        write_json(self._ledger_path(), rows)
+    _LEDGER_LABEL = "site"
 
     # -- the client interface ----------------------------------------------
 
-    @_ledger_serialized
-    def add(self, url: str, *, save_path: str | None = None, name: str = "") -> bool:
+    #: `hosters.HosterRoute` passes the original file-host link with a job, so
+    #: an expiring download URL (1fichier: five minutes) is renewed at fetch time.
+    TAKES_SOURCE = True
+
+    def add(self, url: str, *, save_path: str | None = None, name: str = "",
+            source: str = "") -> bool:
         """Record a job. The bytes are fetched by the next `completed` sweep.
 
         Refusals that can be decided without touching the network are decided
@@ -2887,14 +4814,9 @@ class SiteDownloader:
             log.warning("site downloader was handed a %s link, not an HTTP one",
                         url.split(":", 1)[0] or "blank")
             return False
-        rows = self._read()
-        if any(r.get("url") == url and r.get("state") in ("pending", "done")
-               for r in rows):
-            # Already queued or already here. Both mean the caller got what
-            # it asked for, so both are a success.
-            return True
-        rows.append({
+        return self._append_job(url, {
             "url": url,
+            "source": str(source or ""),
             "name": name,
             "save_path": save_path or self._config.save_path,
             "state": "pending",
@@ -2902,49 +4824,26 @@ class SiteDownloader:
             "file": "",
             "at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
         })
-        self._write(rows)
-        return True
-
-    @_ledger_serialized
-    def completed(self) -> list[dict]:
-        """Fetch what is pending, then report everything already here.
-
-        Reports rather than pops: the importer sweeps repeatedly and decides
-        for itself what it has already taken, exactly as it does with a
-        torrent that stays in qBittorrent after finishing.
-        """
-        if not self.configured:
-            return []
-        rows = self._read()
-        fetched = 0
-        for row in rows:
-            if row.get("state") != "pending":
-                continue
-            if fetched >= self._config.max_active:
-                break
-            fetched += 1
-            self._run(row)
-        if fetched:
-            self._write(rows)
-        out = []
-        for row in rows:
-            if row.get("state") != "done" or not row.get("file"):
-                continue
-            path = Path(row["file"])
-            if not path.exists():
-                continue
-            out.append({
-                "name": row.get("name") or path.name,
-                "content_path": str(path),
-                "save_path": str(path.parent),
-                "state": "done",
-            })
-        return out
 
     def _run(self, row: dict) -> None:
         """Fetch one job, in place, recording why if it did not work."""
         url = row.get("url", "")
-        target = Path(row.get("save_path") or self._config.save_path) / hashlib.sha256(str(url).encode()).hexdigest()[:24]
+        if row.get("source"):
+            # Unlocked at grab time, but this job may have waited longer than
+            # the host's download URL lives; ask the account again now.
+            from .hosters import fresh_link
+            url = fresh_link(row["source"]) or url
+        host = SitePolicy._host(url)
+        if host in self._forbidden:
+            row.update(state="failed",
+                       detail="this site answered 403 earlier in this session")
+            return
+        allowed, why = self._policy.allowed(url)
+        if not allowed:
+            row.update(state="failed", detail=why)
+            log.warning("refusing %s: %s", host, why)
+            return
+        target = Path(row.get("save_path") or self._config.save_path)
         try:
             if self.protocol == "direct" and str(url).startswith("romarr-ia://"):
                 saved = self._archive_bundle_fetch(url, target, row.get("name") or "")
@@ -2969,88 +4868,84 @@ class SiteDownloader:
             return
         row.update(state="done", detail="", file=str(saved))
 
-    def _archive_bundle_fetch(self, url: str, target: Path, name: str) -> Path:
-        """Fetch a validated Archive.org disc set into one importable directory."""
-        import shutil
-        from pathlib import PurePosixPath
-        from .internetarchive import archive_download_url, decode_bundle_url
+    @staticmethod
+    def _is_archive_org_host(url: str) -> bool:
+        host = (urlparse(url).hostname or "").lower().rstrip(".")
+        return host == "archive.org" or host.endswith(".archive.org")
 
-        bundle = decode_bundle_url(url)
-        budget = Budget()
-        identifier = bundle["identifier"]
-        files = bundle["files"]
-        with directory_fd(target, create=True):
-            pass
-        digest = hashlib.sha256(url.encode("utf-8")).hexdigest()[:12]
-        label = re.sub(r"[^A-Za-z0-9._-]+", "_", str(name or "ROM")).strip("._-")[:48]
-        label = label or "ROM"
-        final = target / f"{label} [IA {digest}]"
-
-        def complete(path: Path) -> bool:
-            if not path.is_dir():
-                return False
-            for member in files:
-                saved = path.joinpath(*PurePosixPath(member["name"]).parts)
-                if not saved.is_file():
-                    return False
-                if member["size"] and saved.stat().st_size != member["size"]:
-                    return False
-            return True
-
-        if complete(final):
-            return final
-        suffix = 2
-        while final.exists():
-            final = target / f"{label} [IA {digest}-{suffix}]"
-            if complete(final):
-                return final
-            suffix += 1
-
-        stage = target / f".{final.name}.{secrets.token_hex(6)}.partial"
-        stage.mkdir(parents=True, exist_ok=False)
+    @staticmethod
+    def _archive_org_session():
         try:
-            for member in files:
-                source = archive_download_url(identifier, member["name"])
-                allowed, why = self._policy.allowed(source)
-                if not allowed:
-                    raise RuntimeError(f"Internet Archive download refused: {why}")
-                host = SitePolicy._host(source)
-                if host in self._forbidden:
-                    raise RuntimeError("Internet Archive answered 403 earlier in this session")
-                saved = self._direct_fetch(source, stage, budget=budget)
-                destination = stage.joinpath(*PurePosixPath(member["name"]).parts)
-                destination.parent.mkdir(parents=True, exist_ok=True)
-                if saved != destination:
-                    if destination.exists():
-                        raise RuntimeError("duplicate file in Internet Archive download set")
-                    saved.replace(destination)
-                if member["size"] and destination.stat().st_size != member["size"]:
-                    raise RuntimeError(
-                        f"Internet Archive file size mismatch for {member['name']}")
-            stage.replace(final)
-            return final
+            from . import hub
+            from .ia_session import get_session
+            return get_session(hub.HOME)
         except Exception:
-            shutil.rmtree(stage, ignore_errors=True)
-            raise
+            return None
 
-    def _direct_fetch(self, url: str, target: Path, *, budget=None) -> Path:
+    def _get_with_archive_auth(self, url: str, base_headers: dict[str, str],
+                               ia_cookie: str):
+        """Follow redirects while attaching Archive.org cookies ONLY to archive.org hosts."""
+        current = url
+        for _ in range(8):
+            hdrs = dict(base_headers)
+            if ia_cookie and self._is_archive_org_host(current):
+                hdrs["Cookie"] = ia_cookie
+            resp = self._session.get(
+                current, stream=True, timeout=self._config.timeout,
+                headers=hdrs, allow_redirects=False,
+            )
+            if resp.status_code in (301, 302, 303, 307, 308) and resp.headers.get("Location"):
+                nxt = urljoin(current, resp.headers["Location"])
+                resp.close()
+                current = nxt
+                continue
+            return resp
+        return self._session.get(
+            current, stream=True, timeout=self._config.timeout,
+            headers=base_headers,
+        )
+
+    def _direct_fetch(self, url: str, target: Path) -> Path:
         """A plain GET, streamed to disk, with the manners turned on.
 
         Retries only what a server asked to have retried -- 429 and 503 carry
         Retry-After and mean "later". Everything else that is not a 200 is
         reported as it stands; in particular a 403 stops this host for the
         rest of the session rather than being tried again with a different
-        hat on.
+        hat on. For archive.org / *.archive.org URLs, attaches the saved
+        Archive.org login cookie (never sent to other hosts) and explains a
+        401 clearly when no Archive.org login is configured.
         """
-        with directory_fd(target, create=True):
-            pass
+        target.mkdir(parents=True, exist_ok=True)
+        is_ia = self._is_archive_org_host(url)
+        ia_sess = self._archive_org_session() if is_ia else None
+        ia_cookie = (ia_sess.header() or "") if ia_sess is not None else ""
+        renewed_ia = False
         attempts = 3
         for attempt in range(attempts):
             self._policy.wait(url)
-            response = self._session.get(
-                url, stream=True, timeout=self._config.timeout,
-                headers={"User-Agent": self._config.user_agent})
+            base_headers = {"User-Agent": self._config.user_agent}
+            if is_ia and ia_cookie:
+                response = self._get_with_archive_auth(url, base_headers, ia_cookie)
+            else:
+                response = self._session.get(
+                    url, stream=True, timeout=self._config.timeout,
+                    headers=base_headers)
             status = response.status_code
+            if status == 401 and is_ia:
+                response.close()
+                if ia_sess is not None and ia_cookie and not renewed_ia:
+                    renewed_ia = True
+                    ia_sess.renew_after_failure()
+                    ia_cookie = ia_sess.header() or ""
+                    if ia_cookie:
+                        continue
+                if ia_cookie:
+                    raise RuntimeError(
+                        "Archive.org returned 401 Unauthorized; check or re-save "
+                        "your Archive.org login (ROM Hub -> Archive.org card)")
+                raise RuntimeError(
+                    "this item needs an Archive.org login (ROM Hub -> Archive.org card)")
             if status == SITE_FORBIDDEN:
                 response.close()
                 self._forbidden.add(SitePolicy._host(url))
@@ -3425,6 +5320,137 @@ class HubDownloader:
                     for row in self._read() if row.get("state") == "failed"]
 
 
+@dataclass
+class HubConfig:
+    """Configuration for the ROM Hub download lane."""
+    save_path: str
+    base_url: str = ""          # carried for the status row like every client
+    #: How many plugin fetches to run per sweep. One, for the same reason the
+    #: site lane runs one: a plugin fetch is a subprocess talking to a network
+    #: the operator allowlisted, not a firehose.
+    max_active: int = 1
+
+
+class HubDownloader(_LedgerClient):
+    """ROM Hub plugins as a download client.
+
+    The lane that makes an enabled plugin part of acquisition instead of a
+    CLI curiosity: search results from the hub protocol carry a `hub://`
+    URL, `add` records the job in a ledger beside the downloads, and the
+    sweep asks the plugin for its gated FetchPlan and streams the files
+    through the Hub's own downloader. From here on the file is like any
+    other finished download: the import sweep matches it to its queue row
+    by name and runs it through DAT verification and naming.
+
+    The Hub's `import` verb uploads straight to the library server, which
+    is exactly the pipeline this lane must NOT take -- ROMarr owns import.
+    So this fetches only, into staging, and lets the normal path do the rest.
+    """
+
+    #: Jobs are labelled with the release title for the same reason the site
+    #: lane labels them: the import sweep matches a finished download to its
+    #: queue row by that title.
+    TAKES_NAME = True
+
+    LEDGER = ".romarr-hub.json"
+
+    protocol = "hub"
+
+    def __init__(self, config: HubConfig, fetch=None):
+        self._config = config
+        #: Injectable for tests; live use goes through hub.fetch, which owns
+        #: the PluginProcess lifecycle and the sandbox policy.
+        self._fetch = fetch
+        self.detail = ""
+        self.path_mappings: list | tuple = ()
+
+    @property
+    def name(self) -> str:
+        return "ROM Hub"
+
+    @property
+    def configured(self) -> bool:
+        return bool(self._config.save_path)
+
+    def reachable(self) -> bool:
+        from . import hub
+        if not self.configured:
+            self.detail = "no download directory set"
+            return False
+        if not hub.available():
+            self.detail = "ROM Hub is not installed in this container"
+            return False
+        plugins = hub.searchable_plugins()
+        if not plugins:
+            self.detail = ("ROM Hub is installed but no enabled plugin "
+                           "declares search")
+            return False
+        try:
+            Path(self._config.save_path).mkdir(parents=True, exist_ok=True)
+        except OSError as err:
+            self.detail = f"download directory is not writable: {err.strerror}"
+            return False
+        self.detail = f"{len(plugins)} searchable plugin(s): " \
+                      + ", ".join(plugins)
+        return True
+
+    _LEDGER_LABEL = "hub"
+
+    def add(self, url: str, *, save_path: str | None = None,
+            name: str = "") -> bool:
+        """Record a hub job. The plugin fetch happens in the next sweep."""
+        if not self.configured:
+            return False
+        if not str(url or "").startswith("hub://"):
+            log.warning("hub downloader was handed a %s link, not a hub:// one",
+                        str(url).split(":", 1)[0] or "blank")
+            return False
+        from . import hub
+        try:
+            hub.decode_result(url)
+        except ValueError as err:
+            log.warning("refusing an undecodable hub release: %s", err)
+            return False
+        return self._append_job(url, {
+            "url": url,
+            "name": name,
+            "save_path": save_path or self._config.save_path,
+            "state": "pending",
+            "detail": "",
+            "file": "",
+            "at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+        })
+
+    def _run(self, row: dict) -> None:
+        """Fetch one hub job through its plugin, recording why if it failed."""
+        from . import hub
+        try:
+            result = hub.decode_result(row.get("url", ""))
+        except ValueError as err:
+            row.update(state="failed", detail=str(err))
+            return
+        target = Path(row.get("save_path") or self._config.save_path)
+        try:
+            if self._fetch is not None:
+                outcome = self._fetch(result, target)
+            else:
+                outcome = hub.fetch(result, target)
+        except Exception as err:  # pragma: no cover -- hub.fetch catches
+            outcome = {"ok": False, "error": f"{type(err).__name__}: {err}",
+                       "files": []}
+        if not outcome.get("ok") or not outcome.get("files"):
+            row.update(state="failed",
+                       detail=str(outcome.get("error") or "no files fetched"))
+            return
+        # A multi-file plan (a disc set) is reported by its directory, which
+        # is what the import sweep already understands from qBittorrent; a
+        # single file is reported by the file itself.
+        files = outcome["files"]
+        row.update(state="done", detail="",
+                   file=str(Path(files[0]) if len(files) == 1
+                            else Path(files[0]).parent))
+
+
 def hand_off(client, url: str, *, name: str = "") -> bool:
     """Give a client a release, telling the ones that can use it its title.
 
@@ -3439,59 +5465,181 @@ def hand_off(client, url: str, *, name: str = "") -> bool:
 
 
 def hand_off_with_id(client, url: str, *, name: str = "") -> tuple[bool, str]:
-    """Hand off a release and return its download-client id when available."""
+    """`hand_off`, plus the client's own id for the job when it reports one.
+
+    Clients that cannot report an id return an empty string, and the importer
+    then matches by infohash or by title. qBittorrent returns its job tag.
+    """
     ok = hand_off(client, url, name=name)
     return ok, (getattr(client, "last_job_id", "") or "") if ok else ""
 
 
-def matching_queue_items(queue, download: dict, *, client_id: str = "") -> list:
-    """Match within a client, refusing conflicting comparable identities.
+def torrent_queue_hash(download_id: str, release_id: str) -> str:
+    """Prefer the recorded client job ID, falling back to a legacy magnet hash."""
+    if download_id:
+        identity = download_id.lower()
+        return identity if re.fullmatch(r"[0-9a-f]{40}|[0-9a-f]{64}", identity) else ""
+    if release_id.startswith("btih:"):
+        from .retained_collection import magnet_hash
 
-    All active requests for one transfer must be completed by one import.
-    Legacy rows without a client ID or download ID retain the title fallback.
-    """
+        return magnet_hash(f"magnet:?xt=urn:{release_id}")
+    return ""
+
+
+def active_torrent_queue_hash(item, client_id: str) -> str:
+    """Return the active queue item's concrete hash on this configured client."""
+    if isinstance(item, dict):
+        owner, state = item.get("download_client"), item.get("state")
+        download_id, release_id = item.get("download_id"), item.get("release_id")
+    else:
+        owner, state = item.download_client, item.state
+        download_id, release_id = item.download_id, item.release_id
+    if not client_id or owner != client_id or state in ("imported", "failed"):
+        return ""
+    return torrent_queue_hash(download_id or "", release_id or "")
+
+
+def matching_queue_items(queue, download: dict, *, client_id: str = "") -> list:
+    """Find every request attached to a completed download identity."""
     from .profiles import normalise_infohash
     found = normalise_infohash(download.get("hash"))
     job = str(download.get("id") or "").strip()
     exact, fallback = [], []
     for item in queue:
-        if client_id and item.download_client_id and item.download_client_id != client_id:
+        owner = str(getattr(item, "download_client", "") or "")
+        if client_id and owner and owner != client_id:
             continue
-        identity = str(item.release_id).lower()
+        identity = str(getattr(item, "release_id", "") or "").lower()
         row_hash = normalise_infohash(identity[5:]) if identity.startswith("btih:") else ""
-        if job and item.download_id and item.download_id != job:
+        row_id = str(getattr(item, "download_id", "") or "")
+        if job and row_id and row_id != job:
             continue
         if found and row_hash and row_hash != found:
             continue
-        if (found and row_hash == found) or (job and item.download_id == job):
+        if (found and row_hash == found) or (job and row_id == job):
             exact.append(item)
-        elif download.get("name") and item.release == download["name"]:
+        elif download.get("name") and getattr(item, "release", None) == download["name"]:
             fallback.append(item)
     return sorted(exact or fallback,
-                  key=lambda item: item.state in ("imported", "import-failed", "failed"))
+                  key=lambda item: getattr(item, "state", "") in
+                  ("imported", "import-failed", "failed"))
 
 
-def match_queue_item(queue, download: dict, *, client_id: str = ""):
-    """The first active match, for callers only needing one queue row."""
-    matches = matching_queue_items(queue, download, client_id=client_id)
-    return matches[0] if matches else None
+def match_queue_item(queue, download: dict, *,
+                     client_id: str = "", client_protocol: str = ""):
+    """The queue row a finished download belongs to, or None.
+
+    Prefer the recorded infohash, client job id, or qBittorrent tag. Legacy
+    rows without a comparable identity can still match an exact release
+    title, but file size never establishes identity.
+    """
+    reporting_client = download.get("_romarr_client")
+    reporting_id = str(
+        client_id
+        or getattr(reporting_client, "romarr_id", "")
+        or getattr(reporting_client, "config_id", "")
+        or download.get("_romarr_client_id")
+        or ""
+    ).strip()
+    reporting_protocol = str(
+        client_protocol
+        or getattr(reporting_client, "protocol", "")
+        or ""
+    ).strip().lower()
+    if download.get("_romarr_exact_torrent_owner"):
+        found = str(download.get("hash") or "").lower()
+        exact = [item for item in queue if found and active_torrent_queue_hash(item, reporting_id) == found]
+        return exact[0] if len(exact) == 1 else None
+
+    def client_matches(item) -> bool:
+        """Return True when `item` is compatible with the reporting client and protocol."""
+        release_id = str(getattr(item, "release_id", "") or "")
+        download_id = str(getattr(item, "download_id", "") or "")
+        download_client = str(getattr(item, "download_client", "") or "").strip()
+        if download_client and reporting_id and download_client != reporting_id:
+            return False
+        if ((_torrent_tag(download_id) or release_id.startswith("btih:"))
+                and reporting_protocol and reporting_protocol != "torrent"):
+            return False
+        return True
+
+    tags = {part.strip() for part in str(download.get("tags") or "").split(",")
+            if part.strip()}
+    tag_matches = [item for item in queue
+                   if _torrent_tag(getattr(item, "download_id", ""))
+                   and _torrent_tag(item.download_id) in tags
+                   and client_matches(item)]
+    if tag_matches:
+        exact_tags = [item for item in tag_matches
+                      if reporting_id and str(getattr(item, "download_client", "") or "").strip() == reporting_id]
+        chosen_tags = exact_tags or tag_matches
+        return chosen_tags[0] if len(chosen_tags) == 1 else None
+
+    found = str(download.get("hash") or "").strip().lower()
+    job = str(download.get("id") or "").strip()
+    if found or job:
+        compatible = [item for item in queue if client_matches(item)]
+        exact = [item for item in compatible
+                 if reporting_id and str(getattr(item, "download_client", "") or "").strip() == reporting_id]
+        legacy = [item for item in compatible
+                  if not (reporting_id and str(getattr(item, "download_client", "") or "").strip() == reporting_id)]
+        # The job id first: several games picked out of one collection torrent
+        # share its hash, and only the job id tells them apart.
+        for pool in (exact, legacy):
+            for item in pool:
+                if job and item.download_id == job:
+                    return item
+        for pool in (exact, legacy):
+            for item in pool:
+                if found and item.release_id == f"btih:{found}":
+                    return item
+
+    def identity_conflicts(item):
+        """Return True when the reporting client or recorded job identity conflicts with `item`."""
+        release_id = str(getattr(item, "release_id", "") or "")
+        download_id = str(getattr(item, "download_id", "") or "")
+        download_client = str(getattr(item, "download_client", "") or "").strip()
+        if download_client and reporting_id and download_client != reporting_id:
+            return True
+        if ((_torrent_tag(download_id) or release_id.startswith("btih:"))
+                and reporting_protocol and reporting_protocol != "torrent"):
+            return True
+        if _torrent_tag(download_id):
+            return bool(tags)  # A matching tag would already have matched.
+        if found and release_id.startswith("btih:"):
+            return True  # An equal hash would already have matched above.
+        return bool(job and download_id)
+
+    name = download.get("name", "")
+    title_candidates = [item for item in queue
+                        if item.release == name and not identity_conflicts(item)]
+    grabbed_matches = [item for item in title_candidates if item.state == "grabbed"]
+    if grabbed_matches:
+        return grabbed_matches[0] if len(grabbed_matches) == 1 else None
+    review_matches = [item for item in title_candidates
+                      if item.state in ("import-review", "import-failed")]
+    return review_matches[0] if len(review_matches) == 1 else None
 
 
-def _client_platforms(value) -> tuple[str, ...]:
-    """The platform slugs a client is scoped to, normalized for comparison."""
-    if value is None:
-        return ()
-    if isinstance(value, (list, tuple, set)):
-        parts = value
-    else:
-        parts = re.split(r"[,\s]+", str(value))
-    return tuple(dict.fromkeys(
-        str(part).strip().lower() for part in parts if str(part).strip()))
+def accepts_unverified_torrent(client) -> bool:
+    """A paste can carry private tracker metadata even without a private flag."""
+    from .clients import QBittorrent
+
+    if isinstance(client, TorBox):
+        # This is a stored, operator-controlled opt-in, not a claim in the
+        # request or in the unverified magnet/URL.
+        return client.allows_private_torrents
+    # Only client adapters for operator-managed torrent clients. Opaque
+    # adapters, including ones that can delegate to another service, do not
+    # become trusted simply because no cloud adapter was recognized.
+    return isinstance(client, (
+        QBittorrent, Transmission, Deluge, Rtorrent, SynologyDownloadStation,
+        UTorrent, Aria2, Flood, FreeboxDownload, Hadouken, Porla, Blackhole,
+    ))
 
 
-def pick_client(protocol: str, clients: list, *,
-                platform_slug: str = "") -> object | None:
-    """A configured client that speaks this protocol and can take this platform.
+def pick_client(protocol: str, clients: list) -> object | None:
+    """The first configured, reachable client that speaks this protocol.
 
     Configured is checked before reachable so an unconfigured client is simply
     skipped rather than producing a connection error on every request.
@@ -3505,24 +5653,16 @@ def pick_client(protocol: str, clients: list, *,
     that only know the protocol.
     """
     wanted = (protocol or "torrent").lower()
-    platform = str(platform_slug or "").strip().lower()
-    candidates = [client for client in clients
-                  if getattr(client, "protocol", "") == wanted
-                  and getattr(client, "configured", True)]
+    if wanted == "hoster":
+        from .hosters import HosterRoute
 
-    def eligible(client) -> bool:
-        allowed = getattr(client, "platforms", ())
-        return not (platform and allowed and platform not in allowed)
-
-    def targeted(client) -> bool:
-        return bool(platform and platform in getattr(client, "platforms", ()))
-
-    for client in candidates:
-        if targeted(client):
-            return client
-    for client in candidates:
-        if eligible(client):
-            return client
+        return HosterRoute.for_clients(clients)
+    for client in clients:
+        if getattr(client, "protocol", "") != wanted:
+            continue
+        if not getattr(client, "configured", True):
+            continue
+        return client
     return None
 
 
@@ -3552,6 +5692,21 @@ _COMMON = [
                "e.g. switch, ps2). Leave empty to accept every platform."),
 ]
 
+# Per-client remote-to-local path translation for setups where multiple
+# external clients (e.g. qBittorrent and SABnzbd in separate containers)
+# download to different folders or report the same container path (/downloads).
+_PATH_MAPPING_FIELDS = [
+    FIELD("remote_path", "Remote Path (optional)",
+          help="Path prefix this download client reports (e.g. /downloads or "
+               "/data/torrents). Set with Local Path when this client sees a "
+               "different folder than ROMarr, or when multiple clients report "
+               "the same container path."),
+    FIELD("local_path", "Local Path (optional)",
+          help="Matching path as ROMarr sees it (e.g. /downloads/qbt or "
+               "/downloads/sab). Takes priority over global Remote path "
+               "mappings for downloads from this client."),
+]
+
 
 def _debrid_fields(token_help: str, save_default: str,
                    token_label: str = "API Token") -> list:
@@ -3575,6 +5730,36 @@ def _debrid_fields(token_help: str, save_default: str,
                    "it. Only what ROMarr itself sent is ever touched."),
     ]
 
+def _mdm_fields(default_name: str, save_default: str, *,
+                category_default: str = "romarr",
+                extra: list | None = None) -> list:
+    """Shared form schema for Mister Download Manager companion clients."""
+    fields = [
+        FIELD("name", "Name", default=default_name),
+        FIELD("enable", "Enable", "bool", True),
+        FIELD("mode", "Mode", "select", "cli",
+              options=[("cli", "Local MDM CLI (Standalone)"),
+                       ("remote", "Remote MDM Daemon / Desktop (HTTPS)")],
+              help="Local CLI runs misterdownloadmanager-cli directly; "
+                   "Remote talks to `misterdownloadmanager --headless` or Desktop."),
+        FIELD("save_path", "Save Path", default=save_default,
+              help="Where finished files land; the importer reads here."),
+        FIELD("cli_path", "MDM CLI Binary (optional)",
+              help="Blank uses the managed MDM binary or misterdownloadmanager-cli on PATH."),
+        FIELD("remote_url", "Remote MDM URL",
+              help="Only for Remote mode, e.g. https://127.0.0.1:8463"),
+        FIELD("api_token", "Remote API Token", "secret",
+              help="Bearer token shown by MDM Remote Access (Remote mode only)."),
+        FIELD("verify_tls", "Verify TLS Certificate", "bool", False,
+              help="Leave unchecked for MDM's self-signed HTTPS certificate."),
+        FIELD("category", "Category", default=category_default,
+              help="Optional MDM category in Remote mode (programs, compressed, other)."),
+    ]
+    if extra:
+        fields.extend(extra)
+    return fields
+
+
 CLIENT_TYPES = {
     "qbittorrent": {
         "label": "qBittorrent",
@@ -3589,9 +5774,12 @@ CLIENT_TYPES = {
                   help="qBittorrent API-key auth requires qBittorrent 5.2.0 or WebAPI 2.14.1+. API key takes precedence only in automatic mode when one is configured."),
             FIELD("username", "Username"),
             FIELD("password", "Password", "secret"),
-            FIELD("api_key", "API Key", "secret"),
+            FIELD("api_key", "API Key", "secret", clearable=True,
+                  help="qBittorrent 5.2+ (Tools > Options > WebUI). Used "
+                       "instead of the username and password when set; "
+                       "empty the field to remove a saved key."),
             FIELD("category", "Category", default="romarr"),
-        ],
+        ] + _PATH_MAPPING_FIELDS,
     },
     "transmission": {
         "label": "Transmission",
@@ -3601,7 +5789,8 @@ CLIENT_TYPES = {
             FIELD("username", "Username"),
             FIELD("password", "Password", "secret"),
             FIELD("category", "Label", default="romarr"),
-        ],
+            FIELD("save_path", "Download directory"),
+        ] + _PATH_MAPPING_FIELDS,
     },
     "deluge": {
         "label": "Deluge",
@@ -3612,7 +5801,8 @@ CLIENT_TYPES = {
                   help="The WebUI password, not the daemon's. Default: deluge"),
             FIELD("category", "Label", default="romarr",
                   help="Needs the Label plugin; ignored when it is not enabled"),
-        ],
+            FIELD("save_path", "Download directory"),
+        ] + _PATH_MAPPING_FIELDS,
     },
     "rtorrent": {
         "label": "rTorrent",
@@ -3625,7 +5815,7 @@ CLIENT_TYPES = {
             FIELD("password", "Password", "secret"),
             FIELD("rpc_path", "RPC Path", default="/RPC2"),
             FIELD("category", "Label", default="romarr"),
-        ],
+        ] + _PATH_MAPPING_FIELDS,
     },
     "synology": {
         "label": "Synology Download Station",
@@ -3634,7 +5824,7 @@ CLIENT_TYPES = {
         "fields": _COMMON + [
             FIELD("username", "Username"),
             FIELD("password", "Password", "secret"),
-        ],
+        ] + _PATH_MAPPING_FIELDS,
     },
     "vuze": {
         "label": "Vuze",
@@ -3647,7 +5837,7 @@ CLIENT_TYPES = {
                   help="Needs Vuze's Transmission RPC plugin, which is not "
                        "installed by default. Vuze itself is no longer "
                        "developed -- BiglyBT is the fork that is."),
-        ],
+        ] + _PATH_MAPPING_FIELDS,
     },
     "biglybt": {
         "label": "BiglyBT",
@@ -3659,7 +5849,7 @@ CLIENT_TYPES = {
             FIELD("category", "Label", default="romarr",
                   help="Needs BiglyBT's Transmission RPC plugin, which is "
                        "not installed by default."),
-        ],
+        ] + _PATH_MAPPING_FIELDS,
     },
     "utorrent": {
         "label": "uTorrent / BitTorrent",
@@ -3673,7 +5863,7 @@ CLIENT_TYPES = {
                        "the label is applied afterwards using the magnet's "
                        "own infohash. A release grabbed as a .torrent link "
                        "has no hash to use and lands unlabelled."),
-        ],
+        ] + _PATH_MAPPING_FIELDS,
     },
     "aria2": {
         "label": "Aria2",
@@ -3686,7 +5876,7 @@ CLIENT_TYPES = {
             FIELD("save_path", "Download Directory",
                   help="Passed as aria2's `dir`. Leave blank to use the "
                        "daemon's own default."),
-        ],
+        ] + _PATH_MAPPING_FIELDS,
     },
     "flood": {
         "label": "Flood",
@@ -3700,7 +5890,7 @@ CLIENT_TYPES = {
             FIELD("save_path", "Destination",
                   help="Where Flood tells its client to put the download. "
                        "Blank uses the client's default."),
-        ],
+        ] + _PATH_MAPPING_FIELDS,
     },
     "freebox": {
         "label": "Freebox Download",
@@ -3719,7 +5909,7 @@ CLIENT_TYPES = {
             FIELD("category", "Subfolder", default="romarr",
                   help="The box has no labels, so a category is a subfolder "
                        "of the destination"),
-        ],
+        ] + _PATH_MAPPING_FIELDS,
     },
     "hadouken": {
         "label": "Hadouken",
@@ -3729,7 +5919,7 @@ CLIENT_TYPES = {
             FIELD("username", "Username"),
             FIELD("password", "Password", "secret"),
             FIELD("category", "Label", default="romarr"),
-        ],
+        ] + _PATH_MAPPING_FIELDS,
     },
     "porla": {
         "label": "porla",
@@ -3741,7 +5931,7 @@ CLIENT_TYPES = {
             FIELD("save_path", "Save Path",
                   help="Blank uses porla's own default or the preset's"),
             FIELD("category", "Category", default="romarr"),
-        ],
+        ] + _PATH_MAPPING_FIELDS,
     },
     "realdebrid": {
         "label": "Real-Debrid",
@@ -3773,9 +5963,17 @@ CLIENT_TYPES = {
         "protocol": "torrent",
         "default_port": 0,
         "fields": _debrid_fields(
-            "From torbox.app/settings. Download links last three hours, so "
-            "ROMarr asks for one per file as it fetches it.",
-            "/downloads/torbox"),
+            "From torbox.app/settings. Accepts magnets and torrent files fetched through Prowlarr.",
+            "/downloads/torbox", token_label="API Key") + [
+            FIELD("cached_only", "Cached torrents only", "bool", False,
+                  help="Ask TorBox to reject torrents that are not already cached."),
+            FIELD("seed_mode", "Seeding", "select", "",
+                  options=[("", "TorBox account default"), ("auto", "Automatic"),
+                           ("seed", "Seed"), ("never", "Do not seed")],
+                  help="Optional override of the TorBox account's seeding setting."),
+            FIELD("allow_private", "Allow private tracker torrents", "bool", False,
+                  help="Send private tracker metadata to TorBox only if your tracker permits it."),
+        ],
     },
     "debridlink": {
         "label": "Debrid-Link",
@@ -3828,7 +6026,7 @@ CLIENT_TYPES = {
         "fields": _COMMON + [
             FIELD("api_key", "API Key", "secret"),
             FIELD("category", "Category", default="romarr"),
-        ],
+        ] + _PATH_MAPPING_FIELDS,
     },
     "nzbget": {
         "label": "NZBGet",
@@ -3838,7 +6036,7 @@ CLIENT_TYPES = {
             FIELD("username", "Username", default="nzbget"),
             FIELD("password", "Password", "secret"),
             FIELD("category", "Category", default="romarr"),
-        ],
+        ] + _PATH_MAPPING_FIELDS,
     },
     "nzbvortex": {
         "label": "NZBVortex",
@@ -3855,7 +6053,7 @@ CLIENT_TYPES = {
                   help="NZBVortex serves HTTPS with a certificate it made "
                        "for itself, so this is off by default. Turn it on if "
                        "you have put a real certificate in front of it."),
-        ],
+        ] + _PATH_MAPPING_FIELDS,
     },
     # The two blackholes. No API, no connection, no driver: a folder ROMarr
     # writes into and a folder it reads out of. They are how somebody uses a
@@ -3967,6 +6165,43 @@ CLIENT_TYPES = {
             FIELD("delay", "Seconds between requests", "int", 5),
         ],
     },
+    "mdm_torrent": {
+        "label": "Standalone BitTorrent (MDM)",
+        "protocol": "torrent",
+        "default_port": 0,
+        "fields": _mdm_fields("Standalone BitTorrent (MDM)", "/downloads/torrents"),
+    },
+    "mdm_http": {
+        "label": "Standalone Direct HTTP (MDM)",
+        "protocol": "direct",
+        "default_port": 0,
+        "fields": _mdm_fields(
+            "Standalone Direct HTTP (MDM)", "/downloads/sites", category_default="",
+            extra=[FIELD("connections", "Connections", "int", 8,
+                         help="Parallel HTTP range connections (1 to 128).")],
+        ),
+    },
+    "builtin_nzb": {
+        "label": "Standalone Usenet (NNTP)",
+        "protocol": "usenet",
+        "default_port": 563,
+        "fields": [
+            FIELD("name", "Name", default="Standalone Usenet (NNTP)"),
+            FIELD("enable", "Enable", "bool", True),
+            FIELD("host", "NNTP Host", default="",
+                  help="Usenet news server hostname (e.g. news.example.com)."),
+            FIELD("port", "NNTP Port", "int", 563),
+            FIELD("use_ssl", "Use SSL / TLS", "bool", True),
+            FIELD("verify_tls", "Verify TLS Certificate", "bool", True),
+            FIELD("username", "Username"),
+            FIELD("password", "Password", "secret"),
+            FIELD("connections", "Connections", "int", 8,
+                  help="Concurrent NNTP connections (1 to 32)."),
+            FIELD("save_path", "Save Path", default="/downloads/usenet",
+                  help="Where decoded Usenet downloads land; the importer reads here."),
+            FIELD("category", "Category", default="romarr"),
+        ],
+    },
 }
 
 SECRET_PLACEHOLDER = "********"
@@ -3992,12 +6227,16 @@ def base_url_for(cfg: dict) -> str:
     return f"{base}/{url_base}" if url_base else base
 
 
-def build_client(cfg: dict):
+def build_client(cfg: dict, *, data_dir: str = ""):
     """Turn a stored configuration into a live client, or None if unknown."""
     kind = str(cfg.get("type") or "").lower()
     spec = CLIENT_TYPES.get(kind)
     if spec is None:
         return None
+    builder = _MODULE_BUILDERS.get(kind)
+    if builder is not None:
+        # Clients kept in their own dl_*.py module build and stamp themselves.
+        return builder(cfg, data_dir=data_dir)
     url = base_url_for(cfg)
     category = cfg.get("category") or "romarr"
 
@@ -4005,17 +6244,17 @@ def build_client(cfg: dict):
         from .clients import QBittorrent, QbitConfig
         client = QBittorrent(QbitConfig(
             base_url=url, username=cfg.get("username", ""),
-            password=cfg.get("password", ""),
-            api_key=cfg.get("api_key", ""),
-            auth_mode=cfg.get("auth_mode", ""),
-            category=category))
+            password=cfg.get("password", ""), category=category,
+            api_key=cfg.get("api_key", "")))
     elif kind == "transmission":
         client = Transmission(TransmissionConfig(
             base_url=url, username=cfg.get("username", ""),
-            password=cfg.get("password", ""), category=category))
+            password=cfg.get("password", ""), category=category,
+            save_path=cfg.get("save_path", "")))
     elif kind == "deluge":
         client = Deluge(DelugeConfig(
-            base_url=url, password=cfg.get("password", ""), category=category))
+            base_url=url, password=cfg.get("password", ""), category=category,
+            save_path=cfg.get("save_path", "")))
     elif kind == "rtorrent":
         # Credentials ride in the URL because that is where XML-RPC over
         # basic auth expects them.
@@ -4071,6 +6310,13 @@ def build_client(cfg: dict):
         client = Porla(PorlaConfig(
             base_url=url, api_token=cfg.get("api_token", ""),
             save_path=cfg.get("save_path", ""), category=category))
+    elif kind == "torbox":
+        client = TorBox(TorBoxConfig(
+            api_token=cfg.get("api_token", ""),
+            save_path=cfg.get("save_path", ""),
+            cached_only=cfg.get("cached_only") is True,
+            seed_mode=str(cfg.get("seed_mode") or ""),
+            allow_private=cfg.get("allow_private") is True))
     elif kind in DEBRID_CLIENTS:
         # Every debrid service takes the same configuration and differs only
         # in the class that reads it, so they are built from a table rather
@@ -4123,6 +6369,46 @@ def build_client(cfg: dict):
             base_url=endpoint,
             remote_download_dir=cfg.get("remote_download_dir", ""),
             delay=float(cfg.get("delay") or SITE_DELAY)))
+    elif kind == "mdm_torrent":
+        client = MdmTorrentClient(MdmTorrentConfig(
+            mode=str(cfg.get("mode") or "cli"),
+            save_path=cfg.get("save_path", ""),
+            cli_path=cfg.get("cli_path", ""),
+            remote_url=cfg.get("remote_url", ""),
+            api_token=cfg.get("api_token", ""),
+            verify_tls=bool(cfg.get("verify_tls", False)),
+            category=cfg.get("category", "romarr"),
+            data_dir=data_dir,
+        ))
+    elif kind == "mdm_http":
+        raw_conns = cfg.get("connections")
+        conns = int(raw_conns) if raw_conns not in (None, "") else 8
+        client = MdmDirectClient(MdmDirectConfig(
+            mode=str(cfg.get("mode") or "cli"),
+            save_path=cfg.get("save_path", ""),
+            connections=conns,
+            cli_path=cfg.get("cli_path", ""),
+            remote_url=cfg.get("remote_url", ""),
+            api_token=cfg.get("api_token", ""),
+            verify_tls=bool(cfg.get("verify_tls", False)),
+            category=cfg.get("category", ""),
+            data_dir=data_dir,
+        ))
+    elif kind == "builtin_nzb":
+        raw_port = cfg.get("port")
+        raw_conns = cfg.get("connections")
+        use_ssl = bool(cfg.get("use_ssl", True))
+        client = BuiltinNzbClient(BuiltinNzbConfig(
+            host=cfg.get("host", ""),
+            port=int(raw_port) if raw_port not in (None, "") else (563 if use_ssl else 119),
+            use_ssl=use_ssl,
+            verify_tls=bool(cfg.get("verify_tls", True)),
+            username=cfg.get("username", ""),
+            password=cfg.get("password", ""),
+            connections=int(raw_conns) if raw_conns not in (None, "") else 8,
+            save_path=cfg.get("save_path", ""),
+            category=cfg.get("category", "romarr"),
+        ))
     else:
         return None
 
@@ -4130,7 +6416,10 @@ def build_client(cfg: dict):
     client.config_id = cfg.get("id")
     client.display_name = cfg.get("name") or spec["label"]
     client.enabled = bool(cfg.get("enable", True))
-    client.platforms = _client_platforms(cfg.get("platforms"))
+    remote_path = str(cfg.get("remote_path") or "").strip()
+    local_path = str(cfg.get("local_path") or "").strip()
+    if remote_path and local_path:
+        client.romarr_path_mapping = {"remote": remote_path, "local": local_path}
     return client
 
 
@@ -4158,6 +6447,59 @@ def merge_secrets(new: dict, old: dict | None) -> dict:
         if field["type"] != "secret":
             continue
         name = field["name"]
+        # A clearable secret takes an emptied field as "remove it"; only the
+        # placeholder or an omitted key keeps what is stored.
+        if field.get("clearable") and new.get(name) == "":
+            continue
         if new.get(name) in (SECRET_PLACEHOLDER, "", None):
             new[name] = old.get(name, "")
     return new
+
+
+def _stamp_client(client, cfg: dict, label: str):
+    """Apply the standard build_client identity and path mapping to a client."""
+    client.config_id = cfg.get("id")
+    client.display_name = cfg.get("name") or label
+    client.enabled = bool(cfg.get("enable", True))
+    remote_path = str(cfg.get("remote_path") or "").strip()
+    local_path = str(cfg.get("local_path") or "").strip()
+    if remote_path and local_path:
+        client.romarr_path_mapping = {"remote": remote_path, "local": local_path}
+    return client
+
+
+def _torrent_rows_active(rows: list[dict], state_fn) -> list[dict]:
+    """Shape normalized torrent rows for the stall check."""
+    return [{"hash": row["hash"], "id": row["hash"], "name": row["name"],
+             "progress": row["fraction"], "dlspeed": row["speed"],
+             "num_seeds": row["seeds"], "state": state_fn(row)}
+            for row in rows]
+
+
+def _torrent_rows_progress(rows: list[dict], state_fn) -> dict[str, dict]:
+    """Shape normalized torrent rows for the queue page."""
+    return {row["hash"]: {"progress": round(row["fraction"] * 100, 1),
+                          "eta": row["eta"], "speed": row["speed"],
+                          "dl_state": state_fn(row)}
+            for row in rows}
+
+
+# --------------------------------------------------- clients in own modules --
+#
+# Newer clients live in their own `dl_<kind>.py` module, each exporting its
+# CLIENT_TYPES rows and a `build(cfg, data_dir=...)`. They are imported here,
+# after everything they import from this module exists, so `CLIENT_TYPES`,
+# `build_client`, `redact` and `merge_secrets` see them like any other row.
+from . import (  # noqa: E402
+    dl_easydebrid, dl_highway, dl_megadebrid, dl_qnap, dl_rqbit, dl_tribler,
+)
+
+_MODULE_BUILDERS: dict = {}
+for _module in (dl_tribler, dl_rqbit, dl_qnap,
+                dl_easydebrid, dl_highway, dl_megadebrid):
+    for _kind, _spec in _module.CLIENT_TYPES.items():
+        if _kind in CLIENT_TYPES:
+            raise RuntimeError(f"download client kind {_kind!r} is defined twice")
+        CLIENT_TYPES[_kind] = _spec
+        _MODULE_BUILDERS[_kind] = _module.build
+del _module, _kind, _spec

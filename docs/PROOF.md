@@ -1,7 +1,17 @@
-# Proof
+# Validation records
 
-Every marketing sentence in the README, with the evidence behind it. Last
-full pass: **2026-08-10**, against the maintainer's production install
+## October 2026 update
+
+The backend suite passed **2,504 tests** at commit `29996e7`, with four skips and one deselection. [Docker validation](https://github.com/snapetech-org/ROMarrNG/actions/runs/40122556390) passed tests, standard-image smoke/builds, and browser-image smoke/builds.
+
+[The native Windows run](https://github.com/snapetech-org/ROMarrNG/actions/runs/40122556333) built the self-contained ZIP and unsigned MSIX, then launched the packaged `ROMarrNG.exe` with external Python and Git removed from PATH. It verified the native window, embedded sign-in and Setup Guide, protected API, bundled ROM Hub catalogue and real plugin installation, and settings after a backend restart. Its artifacts contain the screenshot, JSON proof, build provenance and checksums. The source helper also passed on Python 3.11 and 3.13.
+
+The active production site was updated and inspected through its normal sign-in. The Setup Guide and plugin page rendered against the existing configuration. This does not establish that every external service or game works on every system. Microsoft Store certification and physical Xbox testing remain separate checks.
+
+## Historical integration checks
+
+The following older records describe the environment and scope tested then.
+Their counts and screenshots are dated. Historical full pass: **2026-08-10**, against the maintainer's production install
 (166,578-game RomM library, ten live indexers, qBittorrent + SABnzbd), at
 commit `a56a72f`. Regenerate the screenshots any time with
 [docs/screenshots.py](screenshots.py) pointed at your own install.
@@ -66,7 +76,7 @@ Proxmox container on the maintainer's cluster, not read.
 
 | Claim | How it is proven | Evidence |
 |---|---|---|
-| Historical upstream image smoke check (2026-08-12; not a ROMarrNG release) | The then-published `ghcr.io/blizzhacker/romarr:latest` image pulled on a real Docker host, started, and answered `/api/health` 200 and `/api/v1/system/status` 401 unauthenticated / 200 with a key | This records the original upstream image only. It does not verify the maintained `ghcr.io/snapetech-org/romarrng` image; current fork publication is gated by [the Docker workflow](../.github/workflows/docker.yml). The historical multi-arch manifest carried three platforms; the armv7 leg is in ["what is NOT proven"](#what-is-not-proven-in-the-same-breath) below |
+| Historical upstream image smoke check (2026-08-12; not a ROMarrNG release) | The then-published `ghcr.io/snapetech-org/romarrng:latest` image pulled on a real Docker host, started, and answered `/api/health` 200 and `/api/v1/system/status` 401 unauthenticated / 200 with a key | This records the original upstream image only. It does not verify the maintained `ghcr.io/snapetech-org/romarrng` image; current fork publication is gated by [the Docker workflow](../.github/workflows/docker.yml). The historical multi-arch manifest carried three platforms; the armv7 leg is in ["what is NOT proven"](#what-is-not-proven-in-the-same-breath) below |
 | The documented commands are the ones that were run | Every command in [INSTALL.md](INSTALL.md) executed verbatim — only the published port differs so it does not fight the RomM stack on that host — including the compose fail-fast error, the first-run claim, the API-key lookup, the backup, the upgrade and the rollback | The compose refusal message in the docs is the string compose actually printed. `POST /api/v1/setup` returned 200 then 409. A pin to `sha-6dc32c7` and back to `latest` both came up healthy with the state file intact |
 | An unreadable state file cannot silently reset an install | The failure was reproduced first: a root-owned `romarr.json` under `PUID=1000` came back with a **new API key, zero history, defaults for every setting, and an unauthenticated `POST /api/v1/setup` answering 200**. Both guards then verified against a rebuilt image | `docker/entrypoint.sh`, `romarr/store.py`, [`tests/test_docker_install.py`](../tests/test_docker_install.py), `test_a_state_file_that_cannot_be_read_stops_the_service` in [`tests/test_store.py`](../tests/test_store.py). Four cases run: clean start, root-owned state (now preserved), non-root container with unreadable state (exit 1, file untouched), corrupt JSON (still starts) |
 | `${VAR:-?ERROR}` was not the validation it was documented as | `docker compose config` resolves it to the literal string `?ERROR`. The file whose stated purpose was env-var validation was setting the Prowlarr API key to that string and connecting with it | Measured with `docker compose config` on the same host; the correct `${VAR:?msg}` form was then verified to stop the run with the message the docs quote |

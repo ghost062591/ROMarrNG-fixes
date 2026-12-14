@@ -1,0 +1,17 @@
+# yaml-language-server: $schema=https://aka.ms/winget-manifest.installer.1.28.0.schema.json
+
+PackageIdentifier: Snapetech.ROMarrNG
+PackageVersion: 0.15.0
+InstallerType: zip
+NestedInstallerType: portable
+NestedInstallerFiles:
+- RelativeFilePath: ROMarrNG-0.15.0-win-x64\ROMarrNG.exe
+  PortableCommandAlias: romarrng
+MinimumOSVersion: 10.0.17763.0
+ReleaseDate: 2026-12-13
+Installers:
+- Architecture: x64
+  InstallerUrl: https://github.com/snapetech-org/ROMarrNG/releases/download/v0.15.0/ROMarrNG-0.15.0-win-x64.zip
+  InstallerSha256: 0000000000000000000000000000000000000000000000000000000000000000
+ManifestType: installer
+ManifestVersion: 1.28.0

@@ -46,6 +46,24 @@ def normalise(title: str) -> str:
     return _NOISE.sub(" ", text).strip()
 
 
+def _relative_library_path(value: str, root: str | Path | None = None) -> str:
+    text = str(value or "").replace(chr(92), "/")
+    path = Path(text)
+    if root is not None:
+        base = Path(root).resolve()
+        if not path.is_absolute():
+            path = base / path
+        try:
+            return path.resolve(strict=False).relative_to(base).as_posix()
+        except ValueError:
+            return path.as_posix()
+    return path.as_posix()
+
+
+def _library_path_key(value: str, root: str | Path | None = None) -> str:
+    return _relative_library_path(value, root).casefold()
+
+
 @dataclass
 class Entry:
     """One file, as netplay needs to see it."""
@@ -55,6 +73,7 @@ class Entry:
     platform: str = ""
     verified: bool = False
     path: str = ""
+    physical_sha1: str = ""
 
 
 class HashIndex:
@@ -64,6 +83,7 @@ class HashIndex:
         self.path = Path(path)
         self._lock = threading.RLock()
         self._by_sha1: dict[str, Entry] = {}
+        self._by_physical: dict[str, Entry] = {}
         #: (platform, normalised title) -> sha1. A game can legitimately have
         #: several dumps; the first verified one wins, because that is the one
         #: worth offering a stranger.
@@ -75,14 +95,25 @@ class HashIndex:
     # -- building ------------------------------------------------------------
 
     def add(self, sha1: str, name: str, platform: str = "",
-            verified: bool = False, path: str = "") -> Entry | None:
+            verified: bool = False, path: str = "",
+            physical_sha1: str | None = None) -> Entry | None:
+        """Preserve a dump's physical alias unless new evidence is supplied."""
         sha1 = str(sha1 or "").lower()
         if not sha1:
             return None
-        entry = Entry(sha1=sha1, name=name, platform=platform,
-                      verified=bool(verified), path=path)
         with self._lock:
+            previous = self._by_sha1.get(sha1)
+            physical = physical_sha1
+            if physical is None:
+                physical = previous.physical_sha1 if previous else ""
+            entry = Entry(sha1=sha1, name=name, platform=platform,
+                          verified=bool(verified), path=path,
+                          physical_sha1=str(physical or "").lower())
+            if previous and self._by_physical.get(previous.physical_sha1) is previous:
+                self._by_physical.pop(previous.physical_sha1, None)
             self._by_sha1[sha1] = entry
+            if entry.physical_sha1:
+                self._by_physical[entry.physical_sha1] = entry
             if path:
                 self._by_path[str(path)] = sha1
             key = (str(platform or "").lower(), normalise(name))
@@ -95,6 +126,64 @@ class HashIndex:
                     self._by_game[key] = sha1
         return entry
 
+    def move_paths(self, moves: dict[str, str], *,
+                   root: str | Path | None = None,
+                   physical_hashes: dict[str, str] | None = None) -> int:
+        """Update saved paths and optional physical aliases after a file changes.
+
+        Older entries may contain absolute import paths while audit paths and
+        rename journals are library-relative. Store the portable relative form.
+        """
+        normalized = {_library_path_key(source, root): target
+                      for source, target in moves.items()}
+        aliases = {_library_path_key(source, root): sha1
+                   for source, sha1 in (physical_hashes or {}).items()}
+        changed = 0
+        with self._lock:
+            for entry in self._by_sha1.values():
+                key = _library_path_key(entry.path, root)
+                target = normalized.get(key)
+                if target:
+                    entry.path = _relative_library_path(target, root)
+                    if key in aliases:
+                        if self._by_physical.get(entry.physical_sha1) is entry:
+                            self._by_physical.pop(entry.physical_sha1, None)
+                        entry.physical_sha1 = aliases[key]
+                        if entry.physical_sha1:
+                            self._by_physical[entry.physical_sha1] = entry
+                    changed += 1
+        if changed:
+            self.save()
+        return changed
+
+    def remove_paths(self, paths: set[str], *, root: str | Path) -> None:
+        """Forget indexed files that no longer belong to the playable library."""
+        if not paths:
+            return
+        keys = {os.path.normcase(_relative_library_path(path, root)) for path in paths}
+        with self._lock:
+            removed = {sha: entry for sha, entry in self._by_sha1.items()
+                       if os.path.normcase(_relative_library_path(entry.path, root)) in keys}
+            if not removed:
+                return
+            for sha in removed:
+                del self._by_sha1[sha]
+            aliases = {entry.physical_sha1 for entry in removed.values()} - {""}
+            games = {game for game, sha in self._by_game.items() if sha in removed}
+            for alias in aliases:
+                self._by_physical.pop(alias, None)
+            for game in games:
+                del self._by_game[game]
+            for sha, entry in self._by_sha1.items():
+                if entry.physical_sha1 in aliases:
+                    self._by_physical[entry.physical_sha1] = entry
+                game = (entry.platform.lower(), normalise(entry.name))
+                if game in games:
+                    prior = self._by_game.get(game)
+                    if prior is None or (entry.verified and not self._by_sha1[prior].verified):
+                        self._by_game[game] = sha
+            self.save()
+
     def clear_platform(self, platform: str) -> int:
         """Forget one platform, so re-auditing it replaces rather than adds."""
         slug = str(platform or "").lower()
@@ -103,6 +192,8 @@ class HashIndex:
                     if e.platform.lower() == slug]
             for sha1 in gone:
                 del self._by_sha1[sha1]
+            self._by_physical = {sha: entry for sha, entry in self._by_physical.items()
+                                 if entry.platform.lower() != slug}
             self._by_game = {k: v for k, v in self._by_game.items()
                              if k[0] != slug}
             self._by_path = {p: s for p, s in self._by_path.items()
@@ -126,8 +217,10 @@ class HashIndex:
         return None
 
     def by_sha1(self, sha1: str) -> Entry | None:
+        """Find canonical or physical SHA1 evidence without duplicating catalogue rows."""
         with self._lock:
-            return self._by_sha1.get(str(sha1 or "").lower())
+            key = str(sha1 or "").lower()
+            return self._by_sha1.get(key) or self._by_physical.get(key)
 
     def for_game(self, name: str, platform: str = "") -> Entry | None:
         """The dump to offer for a shelf entry, matched on a normalised title.
@@ -177,22 +270,25 @@ class HashIndex:
             return
         with self._lock:
             self._by_sha1.clear()
+            self._by_physical.clear()
             self._by_game.clear()
             self._by_path.clear()
         for item in raw.get("entries", []):
             if isinstance(item, dict):
                 self.add(item.get("sha1", ""), item.get("name", ""),
                          item.get("platform", ""), item.get("verified", False),
-                         item.get("path", ""))
+                         item.get("path", ""), item.get("physical_sha1", ""))
 
-    def save(self) -> None:
+    def save(self, *, strict: bool = False) -> None:
         with self._lock:
             payload = {"entries": [asdict(e) for e in self._by_sha1.values()]}
-        tmp = self.path.with_suffix(self.path.suffix + ".tmp")
-        try:
-            self.path.parent.mkdir(parents=True, exist_ok=True)
-            tmp.write_text(json.dumps(payload), encoding="utf-8")
-            os.replace(tmp, self.path)
-        except OSError as err:
-            log.warning("could not write the hash index to %s: %s",
-                        self.path, err)
+            tmp = self.path.with_suffix(self.path.suffix + ".tmp")
+            try:
+                self.path.parent.mkdir(parents=True, exist_ok=True)
+                tmp.write_text(json.dumps(payload), encoding="utf-8")
+                os.replace(tmp, self.path)
+            except OSError as err:
+                if strict:
+                    raise
+                log.warning("could not write the hash index to %s: %s",
+                            self.path, err)

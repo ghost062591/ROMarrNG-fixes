@@ -1,0 +1,414 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- Copyright 2026 Move Weight -->
+<component type="desktop-application">
+  <id>org.snapetech.ROMarrNG</id>
+  <name>ROMarrNG</name>
+  <summary>Request, find and organize your game library</summary>
+  <developer id="org.snapetech">
+    <name>Snapetech</name>
+  </developer>
+  <metadata_license>CC0-1.0</metadata_license>
+  <project_license>MIT</project_license>
+  <launchable type="desktop-id">org.snapetech.ROMarrNG.desktop</launchable>
+
+  <description>
+    <p>
+      ROMarr is the *arr for games. Ask for a title and ROMarr searches the
+      indexers you configure, hands the best release to your download client,
+      checks what arrived and files it into your game library, laid out the
+      way your emulator frontend expects.
+    </p>
+    <p>
+      Releases are ranked for games rather than video: region, revision and
+      verified dumps count, prototypes, hacks and cross-console mismatches are
+      rejected, and every score shows its reasoning so a wrong pick is one
+      click to correct.
+    </p>
+    <ul>
+      <li>Works with Prowlarr, qBittorrent, SABnzbd and NZBGet you already run</li>
+      <li>Files into RomM, Gaseous, Retrom, or a plain folder tree for ES-DE, EmuDeck, RetroDECK, RetroArch and LaunchBox</li>
+      <li>Verifies archives against No-Intro and Redump DATs and audits your existing library</li>
+      <li>Runs locally: the server listens on this computer only and keeps its data in your home folder</li>
+    </ul>
+    <p>
+      ROMarr does not include any games or BIOS files. Use it with content you
+      have the right to download.
+    </p>
+  </description>
+
+  <screenshots>
+    <screenshot type="default">
+      <caption>Your library, grouped by platform</caption>
+      <image>https://raw.githubusercontent.com/snapetech-org/ROMarrNG/main/docs/img/library.png</image>
+    </screenshot>
+    <screenshot>
+      <caption>Interactive search with the reasoning behind every score</caption>
+      <image>https://raw.githubusercontent.com/snapetech-org/ROMarrNG/main/docs/img/interactive-search.png</image>
+    </screenshot>
+    <screenshot>
+      <caption>Collections and lists</caption>
+      <image>https://raw.githubusercontent.com/snapetech-org/ROMarrNG/main/docs/img/collections.png</image>
+    </screenshot>
+    <screenshot>
+      <caption>Library statistics</caption>
+      <image>https://raw.githubusercontent.com/snapetech-org/ROMarrNG/main/docs/img/stats.png</image>
+    </screenshot>
+  </screenshots>
+
+  <url type="homepage">https://github.com/snapetech-org/ROMarrNG</url>
+  <url type="bugtracker">https://github.com/snapetech-org/ROMarrNG/issues</url>
+  <url type="help">https://github.com/snapetech-org/ROMarrNG/blob/main/docs/GETTING-STARTED.md</url>
+  <url type="vcs-browser">https://github.com/snapetech-org/ROMarrNG</url>
+
+  <branding>
+    <color type="primary" scheme_preference="light">#d5e6fa</color>
+    <color type="primary" scheme_preference="dark">#102239</color>
+  </branding>
+
+  <content_rating type="oars-1.1"/>
+
+  <requires>
+    <display_length compare="ge">768</display_length>
+  </requires>
+  <supports>
+    <control>pointing</control>
+    <control>keyboard</control>
+    <control>touch</control>
+  </supports>
+
+  <categories>
+    <category>Game</category>
+  </categories>
+  <keywords>
+    <keyword>roms</keyword>
+    <keyword>emulation</keyword>
+    <keyword>retro</keyword>
+    <keyword>steam deck</keyword>
+  </keywords>
+
+  <releases>
+    <release version="0.15.0" date="2026-12-13">
+      <url type="details">https://github.com/snapetech-org/ROMarrNG/releases/tag/v0.15.0</url>
+      <description>
+        <ul>
+          <li>User accounts &amp; scoped roles: Admin, member, and request-only roles across trusted ForwardAuth and verified OIDC sessions, revocable personal API keys, and owner request approval.</li>
+          <li>LAN discovery &amp; QR pairing: Opt-out _romarr._tcp mDNS server advertisement and address-only QR pairing codes in Settings for Android and desktop clients.</li>
+          <li>RetroAchievements hash verification: Compute per-system RetroAchievements hashes (verified against rcheevos reference vectors) to identify achievement-compatible dumps and prefer them in 1G1R collections.</li>
+          <li>Steam, RetroArch &amp; Pegasus exports: Export non-Steam shortcuts (shortcuts.vdf) with SteamGridDB artwork, RetroArch .lpl playlists, and Pegasus metadata.pegasus.txt.</li>
+          <li>Send to devices (built-in target plugins): Hub → Send to devices with safe, idempotent, path-confined sync and ZIP bundles for emulators, frontends, and hardware targets (Attract-Mode, MAME, MiSTer, Analogue Pocket, Handheld Sync).</li>
+          <li>43 new built-in connection plugins: Media server rescans (Plex, Jellyfin, Emby, Kodi, Navidrome/Subsonic, Komga, Kavita), chat apps (Matrix, Teams, Google Chat, Mattermost, Rocket.Chat, Zulip, Webex, Feishu/Lark, DingTalk, WeCom), push/mail, home automation (Home Assistant, MQTT, openHAB, Domoticz, ioBroker, Hubitat), monitoring/logging, and IFTTT.</li>
+          <li>New download clients: Tribler, rqbit, QNAP Download Station, EasyDebrid, High-Way, and Mega-Debrid.</li>
+          <li>More package channels &amp; community translations: AUR, Nix, Scoop, Chocolatey, and Cosmos Cloud packaging definitions with CI verification, plus Hosted Weblate integration and translation coverage reporting.</li>
+        </ul>
+      </description>
+    </release>
+    <release version="1.24.5" date="2026-12-09">
+      <url type="details">https://github.com/BlizzHacker/romarr/releases/tag/v1.24.5</url>
+      <description>
+        <ul>
+          <li>Android app: confirmations work again. Actions that ask "are you sure?" now show their dialog in the Android app instead of doing nothing, and alerts, prompts and file pickers work too. Thanks to the user who reported it.</li>
+          <li>Safer plugin updates. System → Update shows ROM Hub plugin updates only where this install can apply them, and Update Plugins installs only the revisions ROMarr verified. If an offer changed since the check, your installed plugins stay as they are and ROMarr asks you to check again (thanks @TenchiMisaki).</li>
+        </ul>
+      </description>
+    </release>
+    <release version="1.24.4" date="2026-12-09">
+      <url type="details">https://github.com/BlizzHacker/romarr/releases/tag/v1.24.4</url>
+      <description>
+        <ul>
+          <li>Release validation. Update tests now run correctly from a tagged checkout. This patch carries forward the Apple clients and Igir improvements from 1.24.3 through the full package and store pipeline.</li>
+          <li>iPhone, iPad and Mac clients. Native clients for an existing ROMarr server add saved connections, native dialogs and downloads. GitHub Actions builds and tests the Apple apps. Signed Apple store distribution is not configured for ROMarrNG.</li>
+          <li>Faster repeat Igir runs. Igir can reuse its hash cache across dry runs and incremental imports. Set ROMARR_IGIR_TIMEOUT for larger jobs or ROMARR_IGIR_CACHE to move or disable the cache.</li>
+          <li>Health page backups. Back up settings now sends the request and reports the outcome directly in the Health header.</li>
+          <li>Store delivery. Stable releases run the existing Google Play Alpha and Microsoft Store publishing jobs. A scheduled check reports access and submission problems.</li>
+          <li>Optional RecompLauncher Bridge 1.1.0. The Wanted push works on ROMarr 1.24.2 and later. Its opt-in watcher syncs saved, favorite and installed recomps. See the plugin release.</li>
+        </ul>
+      </description>
+    </release>
+    <release version="1.24.2" date="2026-12-08">
+      <url type="details">https://github.com/BlizzHacker/romarr/releases/tag/v1.24.2</url>
+      <description>
+        <ul>
+          <li>ROM Hub upgrades refresh untouched default settings and preserve choices operators changed.</li>
+          <li>RecompLauncher 1.0.1 adds PC recompilation metadata, with a snapshot fallback when its live catalog is unavailable.</li>
+          <li>Hasheous 0.2.2 recognizes machine names without manufacturer prefixes, including Nintendo 64 entries.</li>
+          <li>Download Clients, Hosters, Indexers, and Usenet 0.1.1 restore working listings.</li>
+          <li>The optional plugin catalogs link to the published tags and omit three documentation-only entries.</li>
+        </ul>
+      </description>
+    </release>
+    <release version="1.24.1" date="2026-12-08">
+      <url type="details">https://github.com/BlizzHacker/romarr/releases/tag/v1.24.1</url>
+      <description>
+        <ul>
+          <li>Saved plugin sources follow plugins that moved off GitHub to the ROM Hub forges. Check Now and Update All verify the new history before moving anything (thanks @TenchiMisaki, #514).</li>
+          <li>A plugin saved with a bare name such as main never jumps ahead during that move. It stays on the commit it runs today, and the update result says it now tracks a fixed commit.</li>
+          <li>The Helm chart is published to oci://ghcr.io/blizzhacker/charts/romarr with every release.</li>
+          <li>The release supply-chain check waits for the image signature instead of racing it.</li>
+        </ul>
+      </description>
+    </release>
+    <release version="1.24.0" date="2026-12-08">
+      <url type="details">https://github.com/BlizzHacker/romarr/releases/tag/v1.24.0</url>
+      <description>
+        <ul>
+          <li>A cartridge download that doesn't match a loaded DAT is no longer imported silently. It is refused, or marked unverified in History and the queue, and the import_require_verified setting controls which.</li>
+          <li>A grab that lands while a sweep is running is no longer lost from the queue.</li>
+          <li>Collections and Library Doctor keep cartridges apart when they differ only inside a parenthetical, such as "4 Games on One Game Pak (Nicktoons)" and "(Racing)".</li>
+          <li>An owned revision now counts as present in 1G1R plans, so "Request missing" no longer queues an older dump.</li>
+          <li>English No-Intro dumps tagged En-US or En-GB are kept instead of being dropped as UNUSED.</li>
+          <li>Exact No-Intro re-release names that carry another console as provenance, such as (Switch) or (Wii U Virtual Console), can now be grabbed without an override.</li>
+        </ul>
+      </description>
+    </release>
+    <release version="1.22.2" date="2026-12-07">
+      <url type="details">https://github.com/BlizzHacker/romarr/releases/tag/v1.22.2</url>
+      <description>
+        <ul>
+          <li>Redesigned System -&gt; Update Page (#454) — Thanks to @TenchiMisaki for the full System -&gt; Update redesign, including channel release browsing, PR inspection, safer plugin update confirmation guards, and rate-limit cooldown messaging.</li>
+          <li>Backlog Roulette, Library Doctor &amp; Revision Upgrades Web UI (#440) — Wired the new library management tools directly into the web interface.</li>
+        </ul>
+      </description>
+    </release>
+    <release version="1.22.0" date="2026-12-06">
+      <url type="details">https://github.com/BlizzHacker/romarr/releases/tag/v1.22.0</url>
+      <description>
+        <ul>
+          <li>Native Jellyfin / JellyEmu Library Backend (#433): First-class jellyemu backend alongside RomM, Gaseous, Retrom, Folder, RetroBat, and Gameyfin. Connects via Jellyfin API key (X-Emby-Token), auto-detects the JellyEmu plugin (/Plugins), maps JellyEmu platforms/covers/metadata, triggers targeted or global Jellyfin library scans on import, and deep-links straight to /jellyemu/play/{itemId}.</li>
+          <li>Play-Status Backlog Tracker, Backlog Roulette &amp; PC Intelligence (#434): Track per-game play status (unplayed, wanted, owned, playing, completed, shelved), ratings (0-10), and notes (GET/POST /api/v1/backlog); spin Backlog Roulette (GET /api/v1/backlog/roulette) across your live library; and get zero-key ProtonDB &amp; PCGamingWiki links (GET /api/v1/pc-intel).</li>
+          <li>Revision &amp; Quality Upgrade Engine (#437): Deterministic No-Intro/Redump tier ranking (bad-dump → demo → prototype → beta → unlicensed → retail) and revision comparison (Rev 1 → Rev 2, Rev A → Rev B, v1.0 → v1.1) via GET /api/v1/upgrades/revisions and GET /api/v1/upgrades/compare.</li>
+          <li>Library Doctor — Read-Only Health &amp; Storage Analyzer (#437): GET /api/v1/doctor/scan produces a transparent 0-100 health score and detects broken .cue sets (missing .bin/.wav tracks), 0-byte corrupt files, multi-region duplicate waste (preserving multi-disc (Disc 1)/(Disc 2) sets!), and uncompressed optical discs with estimated lossless CHD / RVZ GB savings.</li>
+          <li>Codebase Size Audit &amp; Evolution Roadmap (#436): Published docs/ARCHITECTURE-EVOLUTION.md documenting our exact footprint, 56+ plugin live health verification report, and 4-phase zero-breakage modularization pathway (v1.22 → v2.0).</li>
+        </ul>
+      </description>
+    </release>
+    <release version="1.21.7" date="2026-12-06">
+      <url type="details">https://github.com/BlizzHacker/romarr/releases/tag/v1.21.7</url>
+      <description>
+        <ul>
+          <li>RomM-Friendly Setup Guide + 1-Click Self-Hosted Forge Setup (#425): Warmly introduces RomM in Step 1 (romm.app, official Quick-Start Guide, Argosy, Grout, Playnite) and adds opt-in 1-click buttons in Step 4 (POST /api/v1/hub/starter-pack and POST /api/v1/hub/catalog/preset) to connect git.romarr.app and self-hosted plugin catalogs while keeping ROMarr 100% standalone.</li>
+          <li>Hub Starter Bar Fix (#428 / #429): Removed dropped/unofficial slugs (repacks, nointro-archive, vimm-net) from the default starter bar and defensively filtered entries against the live loaded GET /api/v1/hub/catalogue so broken Install buttons (HTTP 500) can no longer appear.</li>
+          <li>Dockhand &amp; Portainer v2 Template (#432): Added validated packaging/portainer/portainer-template.json for 1-click deployment in Dockhand and Portainer.</li>
+          <li>Release Pipeline Hardening (#430): Skips PR release rehearsal cleanly on forks/repos without a published stable release (thanks @TenchiMisaki!).</li>
+          <li>Test Cleanup (#427): Removed trailing blank lines in plugin tests (thanks @TenchiMisaki!).</li>
+        </ul>
+      </description>
+    </release>
+    <release version="1.21.6" date="2026-12-06">
+      <url type="details">https://github.com/BlizzHacker/romarr/releases/tag/v1.21.6</url>
+      <description>
+        <ul>
+          <li>Separate all ROM Hub plugins and downloaders out of ROMarr's container image and startup preinstalls; source official clean plugins from git.romarr.app and opt-in community/downloader catalogs from git.moveweight.com and git.blizzhackers.net.</li>
+          <li>Send one digest notification per failure category during a completed-import pass instead of flooding providers, while keeping full per-file History records (#416).</li>
+          <li>Keep size-only DAT collisions as unknown rather than false bad-dump verdicts; require conflicting checksum evidence (#417).</li>
+          <li>Add the Decompression folder field to Media Management settings and link to it from Tasks (#418).</li>
+          <li>Add an optional Usenet or torrent protocol preference to global and per-platform release profiles (#419).</li>
+          <li>Accept No-Intro VIC-20, Atari 7800, and Game Gear extensions plus verified DAT-matched suffixes during manual import (#420).</li>
+          <li>Add pagination to Manual Import (GET /api/v1/manualimport) and the web UI beyond the 2,000-file first page (#421).</li>
+          <li>Discover and verify all generated CUE/BIN tracks during batch decompression while tolerating CUE line-ending differences (#422).</li>
+        </ul>
+      </description>
+    </release>
+    <release version="1.21.5" date="2026-12-05">
+      <url type="details">https://github.com/BlizzHacker/romarr/releases/tag/v1.21.5</url>
+      <description>
+        <ul>
+          <li>Verify multi-file ROM sets in ZIP, ZIP64, ZIPX, 7z, and single-volume RAR4/RAR5 archives without unpacking them. Audit CUE/BIN and GDI tracks, M3U playlists, and complete Arcade and Neo Geo chip sets against the DAT.</li>
+          <li>Filter collection plans by status, put missing ROMs first, and page through large sets. Use a completed audit to identify renamed single-ROM 7z and RAR archives in the planner.</li>
+          <li>Follow source sync progress from a plugin's settings and see the result for each source. Enabled plugins that declare sync run when settings are saved or when you select Sync now.</li>
+          <li>Keep healthy plugins visible when a plugin's files are missing. Repair damaged installations from the Plugins page.</li>
+          <li>Reuse GitHub release metadata across update checks and respect rate limits and permission errors.</li>
+          <li>Use Igir with cross-spawn 7.1.1 in both Docker editions.</li>
+        </ul>
+      </description>
+    </release>
+    <release version="1.21.4" date="2026-12-05">
+      <url type="details">https://github.com/BlizzHacker/romarr/releases/tag/v1.21.4</url>
+      <description>
+        <ul>
+          <li>Verify multi-file ROM sets inside ZIP, ZIP64, ZIPX, 7z, and single-volume RAR4/RAR5 archives without unpacking them.</li>
+          <li>Check CUE/BIN and GDI tracks, nested M3U playlists, and complete Arcade and Neo Geo chip sets against the DAT. Missing or incomplete sets stay unknown.</li>
+          <li>Verify NES ROMs against either Headered or Headerless DATs. Use a completed audit to identify renamed single-ROM 7z and RAR archives in Plan a set.</li>
+          <li>Preview safe renames for verified single-ROM ZIP, ZIP64, ZIPX, and 7z archives while preserving the original bytes.</li>
+          <li>Open browser-assisted results from The ROM Depot and other plugins directly in Try it using your browser session.</li>
+        </ul>
+      </description>
+    </release>
+    <release version="1.21.3" date="2026-12-04">
+      <url type="details">https://github.com/BlizzHacker/romarr/releases/tag/v1.21.3</url>
+      <description>
+        <ul>
+          <li>Fix false Health warnings on writable NFS and other mounted library or download folders.</li>
+          <li>Use a temporary-file check that can distinguish permission refusals from other filesystem errors. Keep stalled storage checks within the Health report deadline.</li>
+          <li>Remove unused pip, ensurepip, setuptools, and wheel from the runtime container images.</li>
+          <li>Move, hide, or restore the AI Chat button without covering notifications.</li>
+        </ul>
+      </description>
+    </release>
+    <release version="1.21.2" date="2026-12-03">
+      <url type="details">https://github.com/BlizzHacker/romarr/releases/tag/v1.21.2</url>
+      <description>
+        <ul>
+          <li>Upload NZB bytes to SABnzbd via mode=addfile (#391): SABnzbd.add() now fetches the NZB in ROMarr (32 MiB limit, verified &lt;nzb, never logging the keyed Prowlarr/indexer URL) and uploads it directly with mode=addfile, falling back to mode=addurl only when ROMarr cannot fetch a valid NZB. Fixes Usenet grabs hanging on Prowlarr redirects when SABnzbd runs in a separate container or VPN without access to Prowlarr or the upstream indexer.</li>
+          <li>Container &amp; dependency security updates:</li>
+          <li>Upgraded Alpine base packages (busybox, ssl_client &gt;= 1.37.0-r32, libssl3, libcrypto3 &gt;= 3.5.10-r0) and Debian browser image packages (libzstd1).</li>
+          <li>Upgraded Python dependencies (urllib3&gt;=2.8.0, setuptools&gt;=78.1.1, msgpack&gt;=1.2.3) resolving all 13 open Trivy code-scanning alerts.</li>
+        </ul>
+      </description>
+    </release>
+    <release version="1.21.1" date="2026-12-03">
+      <url type="details">https://github.com/BlizzHacker/romarr/releases/tag/v1.21.1</url>
+      <description>
+        <ul>
+          <li>Folder library platform overrides (#387): Folder libraries now honor global and per-library platform_folders overrides (e.g. Nintendo NES -&gt; nes), invalidate library cache immediately when updated in Settings, and preserve unknown custom folder names so game detail pages open cleanly without duplicate imports.</li>
+          <li>Direct HTTP singleton guard (#386): Prevent duplicate Direct HTTP download clients when clicking 1-Click Enable; existing disabled Direct HTTP / ROM Hub clients are cleanly re-enabled instead of failing.</li>
+          <li>Per-client download path mappings &amp; clearer import diagnostics (#388): External download clients (qBittorrent, SABnzbd, NZBGet, Transmission, Deluge, rTorrent, Aria2, etc.) now support per-client Remote Path and Local Path overrides (taking priority over global Remote Path Mappings) for multi-client container setups where two clients report the same path (e.g. /downloads). Missing download paths now record a clear, non-blocklisting diagnostic in Queue &amp; History.</li>
+          <li>LXC channel detection &amp; switching (#377): Detect the installed release channel and support switching channels directly on Proxmox LXC installs.</li>
+          <li>Bug fixes &amp; security (#383): Resolved issues #378–#382 and updated fast-xml-parser (&gt;= 5.12.1) for Dependabot #3 / Scorecard #86.</li>
+        </ul>
+      </description>
+    </release>
+    <release version="1.21.0" date="2026-12-02">
+      <url type="details">https://github.com/BlizzHacker/romarr/releases/tag/v1.21.0</url>
+      <description>
+        <ul>
+          <li>Universal 1-Click Emulator Auto-Install &amp; Presets: 33 system profiles with per-system emulator selector dropdowns, 4 quality presets (\Recommended\, \Performance\, \High-Res (4K)\, \Handheld\), editable BIOS/Saves/Emulators directories, Auto-Find Emulators &amp; BIOS folder scanner, and universal \.zip\/\.7z\/\.tar\/Forgejo/winget/Flatpak auto-install directly on every emulator card.</li>
+          <li>100% Organized Emulator Hub (2,090 / 2,090): Organized across 10 canonical system families (Nintendo, Classic Computers, Tools &amp; Compatibility, PlayStation, Multi-System &amp; Frontends, Sega, Atari, Arcade &amp; Neo Geo, Mobile &amp; Handheld, Xbox) with GitHub GraphQL-verified device &amp; build filters, plus Darner (Xbox Series X|S, Codeberg).</li>
+          <li>Unified PC Storefront Engine: Pluggable auth, library sync, install, and launch for GOG (\gogdl\), Epic Games (\legendary\), Steam, Battle.net, EA, Ubisoft, and Amazon Games with inline UI sign-in and clickable \Play\ / \Install\ game cards.</li>
+          <li>Local Execution Agent &amp; Server Runners: Local Windows/desktop execution agent + server-side Linux Wine / Proton (\umu-launcher\ + DXVK/VKD3D recipes) and Proxmox VE Windows Gaming VM controller UI tab.</li>
+          <li>Clean Tabbed Emulators UI: Separated into \Emulators\, \Systems &amp; Presets\, \PC Storefronts\, and \Server Runners (Wine &amp; Proxmox VM)\.</li>
+        </ul>
+      </description>
+    </release>
+    <release version="1.20.0" date="2026-12-01">
+      <url type="details">https://github.com/BlizzHacker/romarr/releases/tag/v1.20.0</url>
+      <description>
+        <ul>
+          <li>Format planning and verified round-trip ROM conversion with safe cleanup and playlist updates.</li>
+          <li>Game version identity, explained recovery for offline/removed libraries, and improved mobile layout.</li>
+          <li>Redesigned System Update page with clearer channel controls and status reporting.</li>
+          <li>Health page, health report API, and redacted support bundle export.</li>
+          <li>Clear Manual Import scan errors and Blocklist Unblock recovery into Activity or Wanted.</li>
+        </ul>
+      </description>
+    </release>
+    <release version="1.19.0" date="2026-11-30">
+      <url type="details">https://github.com/BlizzHacker/romarr/releases/tag/v1.19.0</url>
+      <description>
+        <ul>
+          <li>A game that matches several library entries now opens. The page shows every version, recommends one and says why, and lets you pick the default.</li>
+          <li>Warnings flag save files, hacks matched to the wrong game, and duplicates across libraries.</li>
+          <li>Docker images are signed with cosign and carry build provenance. Releases include an SBOM.</li>
+          <li>One tag now drives the whole release: Google Play, the Microsoft Store, winget and the Homebrew tap publish from CI after one approval.</li>
+        </ul>
+      </description>
+    </release>
+    <release version="1.17.0" date="2026-11-29">
+      <url type="details">https://github.com/BlizzHacker/romarr/releases/tag/v1.17.0</url>
+      <description>
+        <ul>
+          <li>An optional Discord bot searches the library, takes requests and posts activity to a channel.</li>
+          <li>The hash-verified renamer can select all, select none, or a shift-clicked range.</li>
+          <li>Adds NEC PC-88 and PC-98.</li>
+          <li>A friend's shelf lists the whole library, with one name per platform.</li>
+        </ul>
+      </description>
+    </release>
+    <release version="1.16.1" date="2026-11-28">
+      <url type="details">https://github.com/BlizzHacker/romarr/releases/tag/v1.16.1</url>
+      <description>
+        <ul>
+          <li>Library scans run only when files change, on request, or every six hours.</li>
+          <li>The Plugins page shows whether each plugin is official, from an added catalogue, or installed by hand.</li>
+          <li>Collections and the renamer match single-cartridge ZIPs and keep the archive intact.</li>
+          <li>Friends can browse and import from complete RomM libraries.</li>
+        </ul>
+      </description>
+    </release>
+    <release version="1.16.0" date="2026-11-28">
+      <url type="details">https://github.com/BlizzHacker/romarr/releases/tag/v1.16.0</url>
+      <description>
+        <ul>
+          <li>Download a game directly from a confirmed ROMarr friend who grants fetch access.</li>
+          <li>Friend downloads verify the dump against the DAT before importing, then update Wanted and History.</li>
+          <li>Preview a platform recovery before queueing it, and fetch a matching dump from the Netplay comparison.</li>
+          <li>Legacy ROM Hub download clients that share a staging ledger are merged, keeping queued downloads.</li>
+        </ul>
+      </description>
+    </release>
+    <release version="1.15.0" date="2026-11-27">
+      <url type="details">https://github.com/BlizzHacker/romarr/releases/tag/v1.15.0</url>
+      <description>
+        <ul>
+          <li>Expanded curated standalone emulators from 26 to 60 and bundled catalog from 1,220 to 2,089 verified open-source emulators (2,439 total with 350 libretro cores).</li>
+          <li>Automatically removes retired failed downloads from the Activity queue once logged to History and returned to Wanted (configurable via auto_clear_failed_queue).</li>
+        </ul>
+      </description>
+    </release>
+    <release version="1.14.2" date="2026-11-27">
+      <url type="details">https://github.com/BlizzHacker/romarr/releases/tag/v1.14.2</url>
+      <description>
+        <ul>
+          <li>Configurable max queue size (50 to 50,000, default 500) under Settings with live queue counter.</li>
+          <li>Failed queue entries are trimmed before active downloads, and lowering the limit never drops active downloads.</li>
+        </ul>
+      </description>
+    </release>
+    <release version="1.14.1" date="2026-11-27">
+      <url type="details">https://github.com/BlizzHacker/romarr/releases/tag/v1.14.1</url>
+      <description>
+        <ul>
+          <li>Simple/Advanced UX modes, Quick Launch (Cmd+K), wallpapers/textures, and floating AI chat dock.</li>
+          <li>Collection Preview Plan now matches renamed ROM ZIPs by footer size/CRC without unpacking.</li>
+          <li>Owned Game Library and Device Libraries in Lists, plus Giveaway Calendar and store reconnect fixes.</li>
+          <li>FitGirl and DODI Repacks plugin with RSS sync, Switch NSZ/XCZ compression, and Hydra source guide.</li>
+          <li>Docker FUSE mounts fixed for numeric PUID/PGID runs, plus native NAS packages for Synology, QNAP and Asustor.</li>
+        </ul>
+      </description>
+    </release>
+    <release version="1.13.2" date="2026-11-23">
+      <url type="details">https://github.com/BlizzHacker/romarr/releases/tag/v1.13.2</url>
+      <description>
+        <ul>
+          <li>Rapidgator and 1fichier premium accounts, and MultiUp links split into their mirrors.</li>
+          <li>1fichier links are renewed just before they are fetched, so expiring links no longer fail.</li>
+          <li>Verified imports are identified by their hashes with ScreenScraper and other providers.</li>
+          <li>Optional external Arcade Punks plugin support: member NZB, torrent and file-host links route to the right client.</li>
+          <li>Collections without a platform no longer finish at 100% having done nothing.</li>
+        </ul>
+      </description>
+    </release>
+    <release version="1.12.0" date="2026-11-22">
+      <url type="details">https://github.com/BlizzHacker/romarr/releases/tag/v1.12.0</url>
+      <description>
+        <ul>
+          <li>Hydra Launcher download sources, with console platforms and file-host routing.</li>
+          <li>The Mister Download Manager plugin, plus Archive.org and four free-content source plugins installed by default.</li>
+          <li>A built-in chat agent for Ollama, OpenAI-compatible endpoints and Anthropic.</li>
+          <li>Larger text and buttons, and notices you can dismiss.</li>
+          <li>Queued ROM Hub downloads are no longer blocklisted as stalled.</li>
+        </ul>
+      </description>
+    </release>
+    <release version="1.11.4" date="2026-11-18">
+      <url type="details">https://github.com/BlizzHacker/romarr/releases/tag/v1.11.4</url>
+      <description>
+        <ul>
+          <li>Split RAR releases (.part1.rar, .r00, .001) now import in the Docker image.</li>
+          <li>An import only counts once the file is really inside the library folder.</li>
+          <li>Clearer messages when ROMarr will not reuse an existing collection torrent.</li>
+          <li>Includes the 1.11.3 security fix for the library relay.</li>
+        </ul>
+      </description>
+    </release>
+    <release version="1.10.0" date="2026-11-15">
+      <url type="details">https://github.com/BlizzHacker/romarr/releases/tag/v1.10.0</url>
+      <description>
+        <ul>
+          <li>Reports and Help: review a suspicious library file, keep scanner evidence with its SHA-256, quarantine or restore it</li>
+          <li>Library audits verify ordinary ZIPs against the ROMs inside while arcade sets keep container verification</li>
+          <li>Indexer Retry-After cooldowns, configurable timeouts and responsive tables</li>
+        </ul>
+      </description>
+    </release>
+  </releases>
+</component>

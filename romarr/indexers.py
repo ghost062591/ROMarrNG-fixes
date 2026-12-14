@@ -17,14 +17,21 @@ Two things here are load-bearing and easy to get wrong:
 
 from __future__ import annotations
 
+import html
 import logging
+import math
+import time
+from email.utils import parsedate_to_datetime
 import re
-from html import unescape
 from dataclasses import dataclass
-from urllib.parse import quote, quote_plus, urlencode
+from threading import Lock
+from urllib.parse import (
+    parse_qsl, unquote_plus, urlencode, urljoin, urlsplit, urlunsplit,
+)
 
 import requests
 
+from .release_guards import is_nzb_link, published_iso
 from .selection import CONSOLE_CATEGORIES, PC_GAME_CATEGORIES, Release
 from .internetarchive import InternetArchiveIndexer
 
@@ -49,6 +56,206 @@ def _safe_diagnostic_detail(value: object, api_key: str = "") -> str:
 
 # Newznab category ids sent with every search. Console + PC games only.
 SEARCH_CATEGORIES = (1000, 4050)
+# Asked for separately, never folded into SEARCH_CATEGORIES: general trackers
+# file ROMs under Other (8000) and PC games under plain PC (4000, with 4020),
+# and in one combined query those categories' films, albums and apps would
+# use up each indexer's result limit before the games did.
+OTHER_SEARCH_CATEGORIES = (8000, 4000)
+
+# A .torrent metainfo file is small compared with the ROMs it describes. Keep
+# the local proxy bounded so a broken or hostile indexer cannot fill RAM.
+MAX_TORRENT_BYTES = 32 * 1024 * 1024
+MAX_BENCODE_TOKENS = 500_000
+MAX_BENCODE_DEPTH = 64
+
+
+class IndexerBackoff(requests.RequestException):
+    """A shared indexer asked this client to pause further requests."""
+
+    def __init__(self, retry_after: int):
+        """Expose a safe retry delay without retaining credential-bearing URLs."""
+        self.retry_after = retry_after
+        super().__init__(f"indexer rate limited; retry in {retry_after} seconds")
+
+
+def indexer_timeout(cfg: dict) -> int:
+    """Validate a saved or unsaved indexer's request timeout in seconds."""
+    value = cfg.get("timeout", 60)
+    if isinstance(value, bool) or not re.fullmatch(r"[0-9]+", str(value)):
+        raise ValueError("indexer timeout must be an integer from 1 to 300 seconds")
+    value = int(value)
+    if not 1 <= value <= 300:
+        raise ValueError("indexer timeout must be an integer from 1 to 300 seconds")
+    return value
+
+
+class _IndexerRequests:
+    """Non-blocking HTTP 429 cooldown shared by one client's concurrent calls."""
+
+    def __init__(self):
+        """Keep deadlines monotonic and state updates atomic."""
+        self._lock = Lock()
+        self._until = 0.0
+        self._failures = 0
+        self._generation = 0
+
+    @staticmethod
+    def _delay(response, failures: int) -> float:
+        """Read Retry-After without trusting unbounded or malformed headers."""
+        header = str((getattr(response, "headers", {}) or {}).get("Retry-After", ""))
+        if len(header) <= 128:
+            try:
+                delay = (int(header) if re.fullmatch(r"[0-9]+", header)
+                         else parsedate_to_datetime(header).timestamp() - time.time())
+                if math.isfinite(delay) and delay > 0:
+                    # Respect a server's longer explicit pause, bounded to a day.
+                    return min(float(delay), 86400.0)
+            except (ValueError, TypeError, OverflowError, AttributeError):
+                pass
+        return float(min(30 * (2 ** min(failures - 1, 5)), 900))
+
+    def get(self, session, url: str, **kwargs):
+        """Fail fast during cooldown; never sleep or expose a keyed URL."""
+        with self._lock:
+            remaining = self._until - time.monotonic()
+            if remaining > 0:
+                raise IndexerBackoff(max(1, math.ceil(remaining)))
+            generation = self._generation
+        response = session.get(url, **kwargs)
+        if getattr(response, "status_code", None) == 429:
+            with self._lock:
+                self._failures += 1
+                self._generation += 1
+                delay = self._delay(response, self._failures)
+                self._until = max(self._until, time.monotonic() + delay)
+                remaining = max(1, math.ceil(self._until - time.monotonic()))
+            _close_response(response)
+            raise IndexerBackoff(remaining)
+        with self._lock:
+            # An older successful request cannot undo a newer rate-limit signal.
+            if generation == self._generation and getattr(response, "ok", False):
+                self._failures = 0
+        return response
+
+
+class ProwlarrDownloadError(ValueError):
+    """A Prowlarr torrent could not be fetched safely."""
+
+
+def _close_response(response) -> None:
+    close = getattr(response, "close", None)
+    if callable(close):
+        try:
+            close()
+        except Exception:
+            pass
+
+
+def _read_bencoded_string(data: bytes, pos: int) -> tuple[bytes, int]:
+    colon = data.find(b":", pos)
+    if colon < 0:
+        raise ValueError("missing string length")
+    length_text = data[pos:colon]
+    if (not length_text or not length_text.isdigit()
+            or (len(length_text) > 1 and length_text.startswith(b"0"))):
+        raise ValueError("invalid string length")
+    length = int(length_text)
+    end = colon + 1 + length
+    if end > len(data):
+        raise ValueError("string runs past end")
+    return data[colon + 1:end], end
+
+
+def _skip_bencoded(data: bytes, pos: int, *, depth: int,
+                   budget: list[int]) -> int:
+    """Validate and skip one bencode value without building a ROM-sized tree."""
+    if depth > MAX_BENCODE_DEPTH:
+        raise ValueError("bencode nesting is too deep")
+    budget[0] -= 1
+    if budget[0] < 0 or pos >= len(data):
+        raise ValueError("bencode is too large or incomplete")
+    marker = data[pos]
+    if 48 <= marker <= 57:
+        _, end = _read_bencoded_string(data, pos)
+        return end
+    if marker == ord("i"):
+        end = data.find(b"e", pos + 1)
+        if end < 0:
+            raise ValueError("unterminated integer")
+        value = data[pos + 1:end]
+        digits = value[1:] if value.startswith(b"-") else value
+        if (not digits or not digits.isdigit()
+                or value.startswith(b"+")
+                or (len(digits) > 1 and digits.startswith(b"0"))
+                or value == b"-0"):
+            raise ValueError("invalid integer")
+        return end + 1
+    if marker in (ord("l"), ord("d")):
+        is_dict = marker == ord("d")
+        pos += 1
+        while pos < len(data) and data[pos] != ord("e"):
+            if is_dict:
+                budget[0] -= 1
+                if budget[0] < 0:
+                    raise ValueError("bencode has too many values")
+                _, pos = _read_bencoded_string(data, pos)
+                if pos >= len(data) or data[pos] == ord("e"):
+                    raise ValueError("dictionary has no value")
+            pos = _skip_bencoded(data, pos, depth=depth + 1,
+                                 budget=budget)
+        if pos >= len(data):
+            raise ValueError("unterminated collection")
+        return pos + 1
+    raise ValueError("invalid bencode marker")
+
+
+def _is_torrent_payload(data: bytes) -> bool:
+    """Require a complete bencoded dictionary with a dictionary-valued info."""
+    if not isinstance(data, bytes) or len(data) < 8 or data[:1] != b"d":
+        return False
+    pos = 1
+    found_info = False
+    budget = [MAX_BENCODE_TOKENS]
+    try:
+        while pos < len(data) and data[pos] != ord("e"):
+            budget[0] -= 1
+            if budget[0] < 0:
+                return False
+            key, pos = _read_bencoded_string(data, pos)
+            if key == b"info":
+                if pos >= len(data) or data[pos] != ord("d"):
+                    return False
+                found_info = True
+            pos = _skip_bencoded(data, pos, depth=1, budget=budget)
+        return found_info and pos == len(data) - 1 and data[pos:] == b"e"
+    except (ValueError, OverflowError):
+        return False
+
+
+def torrent_is_private(data: bytes) -> bool | None:
+    """Read the metainfo's private flag, or None for invalid or ambiguous input."""
+    if not isinstance(data, bytes) or len(data) > MAX_TORRENT_BYTES or not _is_torrent_payload(data):
+        return None
+    pos = 1
+    private = None
+    budget = [MAX_BENCODE_TOKENS]
+    while pos < len(data) - 1:
+        key, pos = _read_bencoded_string(data, pos)
+        if key != b"info":
+            pos = _skip_bencoded(data, pos, depth=1, budget=budget)
+            continue
+        if private is not None:
+            return None
+        private = False
+        pos += 1  # The validated info value is a dictionary.
+        while data[pos] != ord("e"):
+            key, pos = _read_bencoded_string(data, pos)
+            end = _skip_bencoded(data, pos, depth=2, budget=budget)
+            if key == b"private" and data[pos:end] != b"i0e":
+                private = True
+            pos = end
+        pos += 1
+    return private
 
 
 # Trackers merged into a rebuilt magnet. An infoHash alone is enough only if
@@ -131,21 +338,47 @@ def _download_link(row: dict, *, private: bool = False) -> str:
     return http("magnetUrl", "guid")
 
 
+def parse_prowlarr_indexer_ids(raw) -> tuple[int, ...]:
+    """Parse optional Prowlarr indexer IDs from a CSV string or sequence of ints."""
+    if raw is None:
+        return ()
+    if isinstance(raw, str):
+        tokens = [t.strip() for t in re.split(r"[,\s]+", raw.strip()) if t.strip()]
+    elif isinstance(raw, (list, tuple, set)):
+        tokens = [str(t).strip() for t in raw if str(t).strip()]
+    else:
+        raise ValueError("indexer_ids must be a comma-separated string or list of positive integers")
+    ids: list[int] = []
+    for tok in tokens:
+        if not re.fullmatch(r"\d+", tok):
+            raise ValueError(f"invalid Prowlarr indexer ID: {tok!r}")
+        val = int(tok)
+        if val <= 0:
+            raise ValueError(f"Prowlarr indexer ID must be positive: {val}")
+        if val not in ids:
+            ids.append(val)
+    return tuple(ids)
+
+
 @dataclass(frozen=True)
 class ProwlarrConfig:
     base_url: str
     api_key: str
     timeout: int = 60
+    indexer_ids: tuple[int, ...] = ()
 
 
 class Prowlarr:
     """Minimal Prowlarr client: search, and grab server-side."""
 
     def __init__(self, config: ProwlarrConfig, session: requests.Session | None = None):
+        """Initialize Prowlarr client with optional shared HTTP session."""
         self._config = config
+        self._owns_session = session is None
         self._session = session or requests.Session()
-        # indexerId -> is-private, resolved lazily and cached. See _private_ids.
+        self._requests = _IndexerRequests()
         self._privacy: dict[int, bool] | None = None
+        self._privacy_lock = Lock()
 
     def _url(self, path: str, **params) -> str:
         base = self._config.base_url.rstrip("/")
@@ -159,41 +392,219 @@ class Prowlarr:
         two decisions downstream need it per result -- whether a zero seeder
         count is fatal, and whether a magnet may be rebuilt from an infohash.
 
-        Fetched once and cached for the life of the client. A failure is not
-        fatal: an empty map means every result is treated as public, which is
-        the behaviour that existed before this and is the safe direction to be
-        wrong in -- it can refuse a usable private release, but it cannot
-        invent a public magnet for one.
+        Successful lookups are cached for the life of the client. A failure
+        treats results as public for this search and leaves the cache cold
+        so the next search can retry.
         """
-        if self._privacy is not None:
-            return self._privacy
-        privacy: dict[int, bool] = {}
-        try:
-            url = f"{self._config.base_url.rstrip('/')}/api/v1/indexer"
-            response = self._session.get(
-                url, headers={"X-Api-Key": self._config.api_key},
-                timeout=self._config.timeout)
-            response.raise_for_status()
-            for row in response.json():
-                if isinstance(row, dict) and row.get("id") is not None:
-                    privacy[int(row["id"])] = str(row.get("privacy", "")).lower() == "private"
-        except (requests.RequestException, ValueError) as err:
-            log.warning("could not read indexer privacy from prowlarr: %s",
-                        err.__class__.__name__)
-        self._privacy = privacy
-        return privacy
+        with self._privacy_lock:
+            if self._privacy is not None:
+                return self._privacy
+            privacy: dict[int, bool] = {}
+            try:
+                url = f"{self._config.base_url.rstrip('/')}/api/v1/indexer"
+                response = self._requests.get(self._session,
+                    url, headers={"X-Api-Key": self._config.api_key},
+                    timeout=self._config.timeout)
+                response.raise_for_status()
+                for row in response.json():
+                    if isinstance(row, dict) and row.get("id") is not None:
+                        privacy[int(row["id"])] = str(row.get("privacy", "")).lower() == "private"
+            except (requests.RequestException, ValueError) as err:
+                log.warning("could not read indexer privacy from prowlarr: %s",
+                            err.__class__.__name__)
+                return {}
+            self._privacy = privacy
+            return privacy
 
     def search(self, term: str, *, limit: int = 100) -> list[Release]:
-        """Search every configured indexer for a game."""
-        url = self._url("search", query=term, categories=list(SEARCH_CATEGORIES),
-                        type="search", limit=limit)
-        response = self._session.get(
+        """Search every configured indexer for a game.
+
+        Two queries: the game categories, then Other on its own. The second
+        is best-effort -- a failure there never costs the game results -- and
+        what it finds is only kept by the scorer when the title proves it is
+        a ROM (selection.other_has_rom_evidence).
+        """
+        if not self._config.base_url:
+            return []
+        # One after the other, deliberately. Run concurrently (tried in #259)
+        # the two fan-outs queue behind each other inside Prowlarr, which
+        # limits requests per indexer: the Other query then hit the 60s
+        # timeout and its results were lost, for little time saved (82s
+        # against 93s on a 54-indexer install). In sequence each takes ~30s.
+        rows = self._search_rows(term, SEARCH_CATEGORIES, limit)
+        try:
+            other = self._search_rows(term, OTHER_SEARCH_CATEGORIES, limit)
+        except Exception as err:  # noqa: BLE001 - best effort; never costs the game results
+            log.warning("prowlarr Other-category search failed: %s", err.__class__.__name__)
+            other = []
+        seen = {str(r.get("guid") or r.get("downloadUrl") or r.get("title")) for r in rows}
+        rows += [r for r in other
+                 if str(r.get("guid") or r.get("downloadUrl") or r.get("title")) not in seen]
+        privacy = self._private_ids()
+        return [self._to_release(row, privacy) for row in rows]
+
+    def _search_rows(self, term: str, categories, limit: int) -> list[dict]:
+        indexer_ids = list(self._config.indexer_ids) if self._config.indexer_ids else None
+        url = self._url("search", query=term, categories=list(categories),
+                        indexerIds=indexer_ids, type="search", limit=limit)
+        response = self._requests.get(self._session,
             url, headers={"X-Api-Key": self._config.api_key},
             timeout=self._config.timeout,
         )
         response.raise_for_status()
-        privacy = self._private_ids()
-        return [self._to_release(row, privacy) for row in response.json()]
+        body = response.json()
+        return body if isinstance(body, list) else []
+
+    def is_prowlarr_download_url(self, url: str) -> bool:
+        """Whether a result URL points back to this configured Prowlarr host.
+
+        Only URLs on this explicitly configured origin are eligible for local
+        fetching. A result cannot make ROMarr request an arbitrary LAN target.
+        """
+        try:
+            target = urlsplit(str(url))
+            base = urlsplit(self._config.base_url)
+            if (target.username is not None or target.password is not None
+                    or base.username is not None or base.password is not None
+                    or target.scheme.lower() not in ("http", "https")
+                    or base.scheme.lower() not in ("http", "https")
+                    or not target.hostname or not base.hostname):
+                return False
+            target_port = target.port or (443 if target.scheme.lower() == "https" else 80)
+            base_port = base.port or (443 if base.scheme.lower() == "https" else 80)
+            return (target.scheme.lower() == base.scheme.lower()
+                    and target.hostname.lower() == base.hostname.lower()
+                    and target_port == base_port)
+        except (TypeError, ValueError):
+            return False
+
+    @staticmethod
+    def _without_api_key(url: str) -> str:
+        parts = urlsplit(url)
+        query = [(key, value) for key, value in
+                 parse_qsl(parts.query, keep_blank_values=True)
+                 if key.lower() != "apikey"]
+        return urlunsplit((parts.scheme, parts.netloc, parts.path,
+                           urlencode(query, doseq=True), ""))
+
+    @classmethod
+    def _terminal_magnet(cls, url: str) -> str | None:
+        """Return a clean, identifiable magnet URI, or None for other values."""
+        if len(url) > 8192:
+            return None
+        try:
+            parts = urlsplit(url)
+            if (parts.scheme.lower() != "magnet" or parts.netloc
+                    or parts.path):
+                return None
+            topics = [value for key, value in
+                      parse_qsl(parts.query, keep_blank_values=True)
+                      if key.lower() == "xt"]
+        except ValueError:
+            return None
+        for topic in topics:
+            lowered = topic.lower()
+            if lowered.startswith("urn:btih:"):
+                digest = topic[len("urn:btih:"):]
+                if re.fullmatch(r"(?:[a-f0-9]{40}|[a-z2-7]{32})",
+                                digest.lower()):
+                    return cls._without_api_key_from_magnet(url)
+            elif lowered.startswith("urn:btmh:1220"):
+                digest = topic[len("urn:btmh:1220"):]
+                if re.fullmatch(r"[a-f0-9]{64}", digest.lower()):
+                    return cls._without_api_key_from_magnet(url)
+        return None
+
+    @staticmethod
+    def _without_api_key_from_magnet(url: str) -> str:
+        """Remove credentials while retaining the magnet's original encoding."""
+        parts = urlsplit(url)
+        query = "&".join(
+            field for field in parts.query.split("&")
+            if unquote_plus(field.partition("=")[0]).lower() != "apikey")
+        return urlunsplit((parts.scheme, parts.netloc, parts.path, query, ""))
+
+    def fetch_torrent(self, download_url: str) -> bytes | str:
+        """Fetch a Prowlarr torrent or magnet without exposing its URL to remote clients.
+
+        Redirects stay on the configured Prowlarr origin. In particular, a
+        redirect cannot send the API key to an indexer or another host.
+        """
+        if not self.is_prowlarr_download_url(download_url):
+            raise ProwlarrDownloadError(
+                "Prowlarr returned a download outside its configured host")
+        current = download_url
+        for _ in range(6):
+            if not self.is_prowlarr_download_url(current):
+                raise ProwlarrDownloadError(
+                    "Prowlarr redirected the download outside its configured host")
+            try:
+                response = self._session.get(
+                    self._without_api_key(current),
+                    headers={"X-Api-Key": self._config.api_key},
+                    timeout=self._config.timeout, stream=True,
+                    allow_redirects=False)
+            except requests.RequestException as err:
+                raise ProwlarrDownloadError(
+                    "could not fetch the torrent from Prowlarr") from err
+            if response.status_code in (301, 302, 303, 307, 308):
+                location = (getattr(response, "headers", {}) or {}).get("Location", "")
+                if not location:
+                    _close_response(response)
+                    raise ProwlarrDownloadError(
+                        "Prowlarr redirected the download without a location")
+                magnet = self._terminal_magnet(location)
+                _close_response(response)
+                if magnet is not None:
+                    return magnet
+                current = urljoin(current, location)
+                continue
+            if not response.ok:
+                _close_response(response)
+                raise ProwlarrDownloadError(
+                    f"Prowlarr torrent request failed with HTTP {response.status_code}")
+            length = (getattr(response, "headers", {}) or {}).get("Content-Length")
+            if length:
+                try:
+                    declared_size = int(length)
+                except (TypeError, ValueError):
+                    _close_response(response)
+                    raise ProwlarrDownloadError(
+                        "Prowlarr returned an invalid torrent size")
+                if declared_size < 0:
+                    _close_response(response)
+                    raise ProwlarrDownloadError(
+                        "Prowlarr returned an invalid torrent size")
+                if declared_size > MAX_TORRENT_BYTES:
+                    _close_response(response)
+                    raise ProwlarrDownloadError(
+                        "Prowlarr torrent exceeds the 32 MiB safety limit")
+            chunks = []
+            total = 0
+            try:
+                for chunk in response.iter_content(chunk_size=64 * 1024):
+                    if not chunk:
+                        continue
+                    total += len(chunk)
+                    if total > MAX_TORRENT_BYTES:
+                        raise ProwlarrDownloadError(
+                            "Prowlarr torrent exceeds the 32 MiB safety limit")
+                    chunks.append(chunk)
+            except ProwlarrDownloadError:
+                _close_response(response)
+                raise
+            except Exception as err:
+                _close_response(response)
+                raise ProwlarrDownloadError(
+                    "could not read the torrent response from Prowlarr") from err
+            payload = b"".join(chunks)
+            _close_response(response)
+            if not _is_torrent_payload(payload):
+                raise ProwlarrDownloadError(
+                    "Prowlarr did not return a valid torrent file")
+            return payload
+        raise ProwlarrDownloadError(
+            "Prowlarr returned too many redirects for the torrent")
 
     @staticmethod
     def _to_release(row: dict, privacy: dict[int, bool] | None = None) -> Release:
@@ -218,7 +629,9 @@ class Prowlarr:
             info_url = ""
 
         return Release(
-            title=row.get("title") or "",
+            # Indexers HTML-escape titles more often than they should, and
+            # "Ratchet &amp; Clank" matches nothing anybody asked for.
+            title=html.unescape(row.get("title") or ""),
             size=int(row.get("size") or 0),
             seeders=int(row.get("seeders") or 0),
             categories=tuple(
@@ -229,6 +642,7 @@ class Prowlarr:
             indexer=row.get("indexer") or "",
             private=private,
             info_url=info_url,
+            published=published_iso(row.get("publishDate")),
         )
 
     def indexers(self) -> list[dict]:
@@ -239,7 +653,7 @@ class Prowlarr:
         tell which had won.
         """
         url = f"{self._config.base_url.rstrip('/')}/api/v1/indexer"
-        response = self._session.get(url, headers={"X-Api-Key": self._config.api_key},
+        response = self._requests.get(self._session, url, headers={"X-Api-Key": self._config.api_key},
                                      timeout=self._config.timeout)
         response.raise_for_status()
         out = []
@@ -249,6 +663,7 @@ class Prowlarr:
             cats = [c.get("name", "") for c in (row.get("capabilities") or {})
                     .get("categories", []) if isinstance(c, dict)]
             out.append({
+                "id": row.get("id"),
                 "name": row.get("name", ""),
                 "protocol": row.get("protocol", ""),
                 "enable": bool(row.get("enable", False)),
@@ -420,8 +835,11 @@ class Torznab:
     _ATTR_SUFFIX = "attr"
 
     def __init__(self, config: TorznabConfig, session: requests.Session | None = None):
+        """Initialize Torznab client with optional shared HTTP session."""
         self._config = config
+        self._owns_session = session is None
         self._session = session or requests.Session()
+        self._requests = _IndexerRequests()
 
     @property
     def name(self) -> str:
@@ -430,7 +848,7 @@ class Torznab:
     def _get(self, **params) -> str:
         base = self._config.base_url.rstrip("/")
         query = urlencode({**params, "apikey": self._config.api_key}, doseq=True)
-        response = self._session.get(f"{base}?{query}", timeout=self._config.timeout)
+        response = self._requests.get(self._session, f"{base}?{query}", timeout=self._config.timeout)
         response.raise_for_status()
         return response.text
 
@@ -503,9 +921,11 @@ class Torznab:
         # An enclosure url is the conventional place for the .torrent or .nzb;
         # <link> is the fallback and is sometimes a details page.
         enclosure = ""
+        enclosure_type = ""
         for child in item:
             if child.tag.split("}")[-1] == "enclosure" and child.get("url"):
                 enclosure = child.get("url")
+                enclosure_type = child.get("type") or ""
                 break
 
         row = {
@@ -524,16 +944,26 @@ class Torznab:
             guid = text("guid") or ""
             info_url = guid if guid.startswith(("http://", "https://")) else ""
 
+        # The protocol is read from the raw link, before _download_link can
+        # rewrite it: an NZB in a Torznab feed belongs to the Usenet client.
+        protocol = self._config.protocol
+        if is_nzb_link(row["downloadUrl"], enclosure_type):
+            protocol = "usenet"
+
         return Release(
-            title=row["title"],
+            title=html.unescape(row["title"]),
             size=as_int(attr("size")) or as_int(text("size")),
             seeders=as_int(attr("seeders")),
             categories=categories,
-            download_url=_download_link(row, private=self._config.private),
-            protocol=self._config.protocol,
+            # A Usenet release is fetched from its NZB; _download_link prefers
+            # a magnet, which a Usenet client cannot use.
+            download_url=(row["downloadUrl"] if protocol == "usenet"
+                          else _download_link(row, private=self._config.private)),
+            protocol=protocol,
             indexer=self._config.name,
             private=self._config.private,
             info_url=info_url,
+            published=published_iso(attr("usenetdate") or text("pubDate")),
         )
 
 
@@ -567,15 +997,18 @@ class TorrentRss:
 
     def __init__(self, config: TorrentRssConfig,
                  session: requests.Session | None = None):
+        """Initialize TorrentRss feed client with optional shared HTTP session."""
         self._config = config
+        self._owns_session = session is None
         self._session = session or requests.Session()
+        self._requests = _IndexerRequests()
 
     @property
     def name(self) -> str:
         return self._config.name
 
     def _body(self) -> str:
-        response = self._session.get(self._config.url,
+        response = self._requests.get(self._session, self._config.url,
                                      timeout=self._config.timeout)
         response.raise_for_status()
         return response.text
@@ -622,13 +1055,14 @@ class TorrentRss:
             if not title or not link:
                 continue
             out.append(Release(
-                title=title, size=size,
+                title=html.unescape(title), size=size,
                 # See the class docstring: a feed publishes no seeder count,
                 # and 0 on a public tracker means "dead".
                 seeders=1,
                 categories=(SEARCH_CATEGORIES[0],),
                 download_url=link, protocol="torrent",
                 indexer=self.name, private=True,
+                published=published_iso(item.findtext("pubDate")),
             ))
         return out
 
@@ -655,8 +1089,11 @@ class TorrentPotato:
 
     def __init__(self, config: TorrentPotatoConfig,
                  session: requests.Session | None = None):
+        """Initialize TorrentPotato client with optional shared HTTP session."""
         self._config = config
+        self._owns_session = session is None
         self._session = session or requests.Session()
+        self._requests = _IndexerRequests()
 
     @property
     def name(self) -> str:
@@ -665,7 +1102,7 @@ class TorrentPotato:
     def _get(self, **params) -> dict:
         query = urlencode({**params, "user": self._config.user,
                            "passkey": self._config.passkey})
-        response = self._session.get(
+        response = self._requests.get(self._session,
             f"{self._config.url.rstrip('/')}?{query}",
             timeout=self._config.timeout)
         response.raise_for_status()
@@ -736,6 +1173,7 @@ def build_indexer(cfg: dict):
     if spec is None:
         return None
     name = cfg.get("name") or spec["label"]
+    timeout = indexer_timeout(cfg)
 
     if driver == "internetarchive":
         return InternetArchiveIndexer(name=name)
@@ -744,13 +1182,19 @@ def build_indexer(cfg: dict):
     if driver == "rss":
         return TorrentRss(TorrentRssConfig(
             url=cfg["url"], name=name,
-            private=bool(cfg.get("private", True))))
+            private=bool(cfg.get("private", True)), timeout=timeout))
+    if driver == "hydra":
+        from .hydra import HydraSource, HydraSourceConfig
+
+        return HydraSource(HydraSourceConfig(
+            url=cfg["url"], name=name,
+            categories=tuple(indexer_categories(cfg)), timeout=timeout))
     if driver == "potato":
         return TorrentPotato(TorrentPotatoConfig(
             url=cfg["url"], name=name,
             user=str(cfg.get("user") or ""),
             passkey=str(cfg.get("passkey") or ""),
-            private=bool(cfg.get("private", True))))
+            private=bool(cfg.get("private", True)), timeout=timeout))
 
     categories = tuple(indexer_categories(cfg)) or SEARCH_CATEGORIES
     return Torznab(TorznabConfig(
@@ -759,7 +1203,7 @@ def build_indexer(cfg: dict):
         name=name,
         categories=categories,
         protocol=spec["protocol"] if spec["protocol"] != "any" else "torrent",
-        private=bool(cfg.get("private", False)),
+        private=bool(cfg.get("private", False)), timeout=timeout,
     ))
 
 
@@ -792,11 +1236,16 @@ INDEXER_FIELD = lambda name, label, kind="text", default="", **kw: {  # noqa: E7
     "name": name, "label": label, "type": kind, "default": default, **kw
 }
 
+_TIMEOUT_FIELD = INDEXER_FIELD(
+    "timeout", "Request timeout (seconds)", "int", 60,
+    help="Per-indexer HTTP timeout, from 1 to 300 seconds")
+
 # 1000-1999 is console, 4050-4069 is PC games. Anything else is not a game and
 # would only add noise to the ranking.
 DEFAULT_GAME_CATEGORIES = "1000,1010,1020,1030,1040,1050,1060,1070,1080,4050"
 
 _INDEXER_COMMON = [
+    _TIMEOUT_FIELD,
     INDEXER_FIELD("name", "Name"),
     INDEXER_FIELD("enable", "Enable", "bool", True),
     INDEXER_FIELD("url", "URL", help="Base URL, e.g. https://indexer.example/api"),
@@ -844,10 +1293,18 @@ INDEXER_TYPES = {
         "managed": True,
         "help": "Aggregates every tracker you configure in it. Recommended.",
         "fields": [
+            _TIMEOUT_FIELD,
             INDEXER_FIELD("name", "Name", default="Prowlarr"),
             INDEXER_FIELD("enable", "Enable", "bool", True),
             INDEXER_FIELD("url", "URL", default="http://localhost:9696"),
             INDEXER_FIELD("api_key", "API Key", "secret"),
+            INDEXER_FIELD(
+                "indexer_ids",
+                "Prowlarr Indexer IDs (optional)",
+                default="",
+                help="Comma-separated Prowlarr indexer IDs to search (e.g. 3, 7). "
+                     "Leave empty to search all Prowlarr indexers. Click Test to list available IDs.",
+            ),
         ],
     },
     "internetarchive": {
@@ -923,12 +1380,36 @@ INDEXER_TYPES = {
         "help": "A plain RSS feed of torrents. No query interface, so ROMarr "
                 "filters it here.",
         "fields": [
+            _TIMEOUT_FIELD,
             INDEXER_FIELD("name", "Name", default="Torrent RSS"),
             INDEXER_FIELD("enable", "Enable", "bool", True),
             INDEXER_FIELD("url", "Feed URL",
                           help="The RSS URL, including any passkey it needs"),
             INDEXER_FIELD("priority", "Priority", "int", 25),
             INDEXER_FIELD("private", "Private tracker", "bool", True),
+        ],
+    },
+    "hydra": {
+        "label": "Hydra Launcher source",
+        "protocol": "any",
+        "driver": "hydra",
+        "help": "A public list of games and download links made for Hydra "
+                "Launcher; no account or API key. Paste its .json address and "
+                "press Test: it says what the list holds and which download "
+                "client each kind of link goes to (magnets to a torrent "
+                "client, file links to Direct HTTP or Mister Download Manager, "
+                "file-host links to Real-Debrid or AllDebrid).",
+        "fields": [
+            INDEXER_FIELD("name", "Name", default="Hydra source"),
+            INDEXER_FIELD("enable", "Enable", "bool", True),
+            INDEXER_FIELD("url", "Source URL",
+                          help="The address of the source's .json file, for example "
+                               "one listed on library.hydra.wiki"),
+            {**_TIMEOUT_FIELD, "advanced": True},
+            INDEXER_FIELD("categories", "Categories", default="", advanced=True,
+                          help="Leave empty: rows with a platform are filed as console "
+                               "(1000), rows without as PC (4050)"),
+            INDEXER_FIELD("priority", "Priority", "int", 25, advanced=True),
         ],
     },
     "torrentpotato": {
@@ -938,6 +1419,7 @@ INDEXER_TYPES = {
         "help": "The TorrentPotato JSON API, exposed by a few private "
                 "trackers directly.",
         "fields": [
+            _TIMEOUT_FIELD,
             INDEXER_FIELD("name", "Name", default="TorrentPotato"),
             INDEXER_FIELD("enable", "Enable", "bool", True),
             INDEXER_FIELD("url", "URL"),
@@ -985,3 +1467,25 @@ def redact_indexer(cfg: dict) -> dict:
         k: (SECRET_PLACEHOLDER if k in secrets and v else v)
         for k, v in cfg.items()
     }
+
+
+def merge_indexer_secrets(new: dict, old: dict | None) -> dict:
+    """Keep the stored credential when an indexer form sends the placeholder.
+
+    The mirror of downloaders.merge_secrets, against INDEXER_TYPES: an edit
+    form shows `********` for the API key, and saving or testing that verbatim
+    would send eight asterisks to Prowlarr/Jackett as the credential -- a 401
+    reported as "Rejected the API key" for a key that was never wrong. The
+    downloaders version cannot cover this: it reads CLIENT_TYPES, whose specs
+    know nothing of indexer types, so for a `prowlarr` body it merged no
+    fields at all and the placeholder was stored as the real key.
+
+    Union of every indexer secret name (same reasoning as redact_indexer),
+    so a field carried over from a previous type is kept too.
+    """
+    if not old:
+        return new
+    for name in secret_field_names():
+        if new.get(name) in (SECRET_PLACEHOLDER, "", None):
+            new[name] = old.get(name, "")
+    return new

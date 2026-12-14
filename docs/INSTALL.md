@@ -1,11 +1,8 @@
 # Installing ROMarr
 
-Everything needed to go from nothing to a working install, without reading
-source. If a step here needs knowledge that is not on this page, that is a bug
-in this page — please open an issue.
+Use the [README quick start](../README.md#docker-compose-quick-start) for a small folder-based install, or choose a method below. After it starts, follow [Getting started](GETTING-STARTED.md) and the in-app **Settings → Setup Guide**.
 
-Written to the same standard as [PROOF.md](PROOF.md): where this says something
-works, it was run. Where it has never been run, it says so.
+ROMarr can import files you already have with only a destination folder. Searching and downloading new files also needs a usable source and a matching download client. RomM and other library servers are optional.
 
 ## Contents
 
@@ -15,6 +12,10 @@ works, it was run. Where it has never been run, it says so.
 - [Proxmox LXC](#proxmox-lxc)
 - [Home Assistant](#home-assistant)
 - [From source](#from-source)
+- [Windows app](#windows-app)
+- [macOS, Linux & SteamOS Standalone Launcher (Non-Server Users)](#macos-linux--steamos-standalone-launcher-non-server-users)
+- [Raspberry Pi, Retro Punks Arcade & Handheld Setups](#raspberry-pi-retro-punks-arcade--handheld-setups)
+- [Windows source install](#windows-source-install)
 - [First run: claiming the install](#first-run-claiming-the-install)
 - [The rule that catches everyone](#the-rule-that-catches-everyone)
 - [Configuration reference](#configuration-reference)
@@ -29,46 +30,15 @@ works, it was run. Where it has never been run, it says so.
 
 ## What ROMarr needs
 
-ROMarr organizes and enriches games you already own, and can help you discover
-titles missing from a collection. It can also automate acquiring and filing a
-release. Indexers and download clients are optional unless you want that
-acquisition workflow:
+ROMarr can start before any external service is configured.
 
-| | What it does | Required? |
-|---|---|---|
-| **An indexer** — Prowlarr, a Torznab/Newznab URL, or a torrent RSS feed | Finds releases | Only to search for releases. |
-| **A download client** — any of the [26 below](#download-clients), plus a plain-HTTP and a headless-browser lane for ROM sites | Fetches the release | Only to grab releases. A result without a compatible client cannot be downloaded. |
-| **A game library** — RomM, Gaseous, Retrom, or a directory | Lists and organizes existing games; receives imports | Optional for local collection browsing. A plain folder needs only a path. |
+| Goal | Requirements |
+|---|---|
+| Import an existing ROM | Source files ROMarr can read and a destination folder it can write |
+| Search and download | A search source, a client matching its protocol, and a destination |
+| Verify or compare a set | A DAT covering the selected system and access to your local files |
 
-Everything else — DAT verification, import lists, streaming hosts, the browser
-players, plugins — is optional and off until configured.
-
-Start with the capability you want: a local folder is enough to browse a
-collection, an enabled indexer is needed to search releases, and a compatible
-download client is needed to grab them. The existing **System → Get Started**
-page asks which task and systems to focus on, then links to the relevant next
-step. It offers optional follow-ups for DAT checks
-(**Collections**), import lists (**Wanted → Lists**), plugins (**ROM Hub →
-Plugins**), and player/streaming status (**System → Platforms / Status**). Their
-configuration is covered under [optional integrations](#optional-integrations).
-
-Keep those add-ons for later, if they fit your setup:
-
-- **DAT verification and full-set tracking:** optional confidence and
-  collection tools under **System → Collections**; see the
-  [DAT configuration](#configuration-reference) and
-  [SeerrNG preservation catalog](SEERRNG-INTEGRATION.md).
-- **Import lists:** optional scheduled sources for Wanted, at
-  **Wanted → Lists**.
-- **Plugins:** optional ROM acquisition sources under **ROM Hub → Plugins**;
-  review the code and only install plugins you trust.
-- **Streaming hosts and browser players:** optional playback integrations
-  surfaced under **System → Platforms / Status** and described in the
-  [optional integration settings](#optional-integrations).
-
-**ROMarr starts and serves its UI with none of the three reachable.** The
-Settings pages name what is missing. A first run is never a blank failure, so
-it is fine to start it before the rest of the stack is ready.
+A folder destination works on its own. You can instead connect RomM, Gaseous, Retrom or another supported library backend. DATs, plugins, lists, notifications and players can be added later. [Plugin availability and setup](PLUGINS.md).
 
 ### What it needs from you
 
@@ -228,22 +198,43 @@ If you run the container with `--user`, rootless Docker, Podman userns, or
 Kubernetes `runAsUser`, PUID/PGID are ignored and logged as ignored — there is
 nothing to drop to and no authority to chown with.
 
+### GameVault
+
+To file PC games into [GameVault](https://gamevau.lt), see [GameVault](GAMEVAULT.md).
+
+### Kubernetes (Helm)
+
+A chart lives in [`packaging/helm/romarr`](../packaging/helm/romarr/README.md):
+one pod with a `Recreate` strategy, a Service on port 6868, a claim for
+`/config` that survives `helm uninstall`, and optional claims for the library
+and the completed-downloads folder.
+
+```sh
+helm install romarr ./packaging/helm/romarr \
+  --set persistence.library.enabled=true \
+  --set persistence.library.existingClaim=games
+```
+
+### Running behind Gluetun (`network_mode: "service:gluetun"`)
+
+When routing ROMarr through a Gluetun VPN container, keep three rules in mind to avoid **"The connection was reset"** (`ERR_CONNECTION_RESET`) in your browser:
+
+1. **Publish the port on the `gluetun` service, not on `romarr`.** Inside a shared network namespace, Gluetun owns the ports. To expose ROMarr on a custom port (for example `7878` or `8686`), either map `- "8686:6868"` on `gluetun` (keeping ROMarr on `6868` internally) or set `ROMARR_PORT: 8686` (or `WEBUI_PORT: 8686` / `PORT: 8686`) on `romarr` and map `- "8686:8686"` on `gluetun`.
+2. **Allow your LAN subnet through Gluetun's firewall.** Set `FIREWALL_OUTBOUND_SUBNETS=192.168.0.0/16,10.0.0.0/8,172.16.0.0/12` (matching your home LAN) on the `gluetun` container so Gluetun does not drop or reset return packets to your browser or localRomM/Prowlarr instances.
+3. **Keep `ROMARR_HOST=0.0.0.0` (the default).** Binding `127.0.0.1` inside a container prevents Docker and Gluetun from forwarding browser connections to ROMarr.
+
 ### Which tag to use
 
 | Tag | What it is |
 |---|---|
-| `latest`, `main`, `master`, `stable` | The same latest versioned stable release. |
-| `0.14` | The latest patch release in the `v0.14.x` series. |
-| `0.14.0` | Exactly the commit tagged `v0.14.0`. |
-| `sha-<commit>` | One specific commit. Every build publishes one. |
+| `latest` | The newest published Stable release. |
+| `nightly` | The most recent successful main-branch build. |
+| `1.7.0` | The build for release `v1.7.0`. Pin a version when you want to choose when updates happen. |
+| `1.7`, `1` | Moving aliases for the newest published release in that minor/major series. |
+| `sha-<commit>` | A specific build, useful when comparing or rolling back. |
+| `browser`, `<version>-browser` | Ubuntu 26.04 edition (Python 3.14) with the Playwright client for browser downloads; it still needs a browser host. |
 
-The rolling aliases move together when a new versioned release is published.
-Main-branch builds get a `sha-` tag and do not replace the stable aliases.
-
-Pinning `0.8.0` means you stop receiving fixes until the next release. For a
-service that reaches out to your indexers, a rolling stable alias is the
-recommended default; use a `sha-` tag when you need to sit on a known-good
-build, and see [Rolling back](#rolling-back).
+Check the [latest release](https://github.com/snapetech-org/ROMarrNG/releases) before choosing a fixed version. The version string alone may not identify a main-branch build; use its image digest/revision when reporting a problem. [Rollback instructions](#rolling-back).
 
 Images support `linux/amd64` and `linux/arm64`, with native build, startup,
 and sandboxed acquisition checks for both. ARMv7 is unsupported: its plugin
@@ -321,7 +312,10 @@ Hub data while stopped, preserving credentials and current state.
 
 ## Home Assistant
 
-*Settings → Add-ons → Add-on Store → ⋮ → Repositories*, add
+In Home Assistant, go to **Settings → Apps → ROMarr** and select **Update** when available.
+
+
+*Settings → Apps → Install app → ⋮ → Repositories*, add
 `https://github.com/snapetech-org/ROMarrNG`, install **ROMarr**.
 
 It runs the same image Docker users run — ROMarr reads Home Assistant's
@@ -337,39 +331,183 @@ them.
 
 ---
 
+## TrueNAS SCALE Apps
+
+The ROMarr TrueNAS templates set `ROMARR_INSTALL_METHOD=truenas` to show
+TrueNAS update guidance. Set it in the app's environment when creating your own
+configuration. Check for an update in **Apps → Installed → ROMarr**.
+For a custom app pinned to an image tag, update the image setting in its TrueNAS
+configuration. Deployments that only mount TrueNAS storage use the update
+instructions for their own installation method.
+
 ---
 
 ## From source
 
-Python 3.12 or newer for the locked runtime, including ROM Hub.
-Linux is required for confined plugins and transactional filesystem imports.
-The host kernel must support Landlock ABI 3 or newer and provide a finite tmpfs for the ROM Hub
-plugin scratch directory. The supplied Docker Compose file mounts `/tmp` as a
-256 MiB tmpfs; elsewhere ROMarr can use a tmpfs such as `/dev/shm`.
+Python 3.11 or newer and Git are required. These commands use a Linux/macOS shell and keep the app's state inside the checkout:
 
 ```bash
-git clone https://github.com/snapetech-org/ROMarrNG.git && cd ROMarrNG
-python -m venv .venv && . .venv/bin/activate
-pip install --require-hashes -r requirements-build.lock
-pip install --no-build-isolation --require-hashes -r requirements.lock
-cp .env.example .env          # edit it
-set -a; . ./.env; set +a      # nothing loads .env for you -- no dotenv dependency
+git clone https://github.com/snapetech-org/ROMarrNG.git
+cd romarr
+python3 -m venv .venv
+. .venv/bin/activate
+python -m pip install -r requirements.txt
+mkdir -p config roms downloads
+export ROMARR_DATA="$PWD/config/romarr.json"
+export ROM_HUB_HOME="$PWD/config/rom-hub"
+export LIBRARY_KIND=folder
+export LIBRARY_PATH="$PWD/roms"
 python -m romarr
 ```
 
-State goes to `/opt/romarr/romarr.json` unless you set `ROMARR_DATA`. On a
-laptop you almost certainly want to.
+Open <http://localhost:6868>. This runs in the foreground; Ctrl+C stops it. Keep the same environment variables when starting it again. To run unattended, configure your operating system's service manager with those paths and the virtual-environment interpreter.
 
-Folder-library scan generations, resumable checkpoints, durable jobs,
-selection previews and the acquisition outbox live in `romarr-catalog.sqlite3`
-beside that state file. Set `ROMARR_CATALOG_DATA` to move it. Keep it on local
-storage with reliable SQLite locking; the database uses rollback journaling
-and full synchronous commits.
+ZIP handling is built in. Install `bsdtar` for supported `.7z` and `.rar` archives (`libarchive-tools` on Debian/Ubuntu, `libarchive` on Alpine/Arch, or `brew install libarchive` on macOS). GNU/BusyBox tar is not a substitute. For RAR releases split into volumes (`.part01.rar`, `.rar` + `.r00`, or `.001`), also install `unar` (`apt install unar`) or 7-Zip with RAR support (the official `7zz` from [its releases](https://github.com/ip7z/7zip/releases); Alpine's and Debian's `7zip` packages leave RAR out), on `PATH`. bsdtar reads one volume at a time, so it cannot join them. ROMarr uses 7-Zip or unar for every `.rar` when one is installed; the browser image ships `unar`. ROM Hub is optional and has [separate installation instructions](PLUGINS.md#add-rom-hub-to-a-source-or-lxc-installation).
 
-Install `bsdtar` (`libarchive-tools` on Debian/Ubuntu, `libarchive` on Alpine
-and Arch, `brew install libarchive` on macOS) or every disc-platform import
-fails on a format it cannot open — the PlayStation, PS2 and Wii sets ship
-almost entirely as `.7z`, and busybox/GNU `tar` is not a substitute.
+`.env.example` documents additional environment options. Python does not automatically load a `.env` file; source it or supply an environment file through your service manager. Configure connections in the UI after first startup.
+
+## Optional Bonjour/mDNS LAN advertising
+
+Source installs can opt into announcing the server as `_romarr._tcp.local.`
+on one LAN interface. It is off by default. With the same Python environment
+that runs ROMarr:
+
+```sh
+python -m pip install -r requirements-mdns.txt
+```
+
+Set `ROMARR_MDNS=1` and `ROMARR_MDNS_ADDRESS` to the server's **actual private
+LAN IPv4 address**. The HTTP listener must bind that address or all IPv4
+interfaces; loopback-only and private-access mode do not advertise. Claim the
+install and keep ROMarr authentication enabled before advertising. Use only a
+LAN you trust. Use HTTPS where possible, and verify the server's identity
+before entering credentials: mDNS records are discovery hints, not proof of
+identity. If ROMarr was configured to use native HTTPS but falls back to HTTP,
+advertising is refused.
+
+The record contains one LAN address, the actual listener port, scheme and
+root path. It contains no account, library details, pairing code or API key.
+It creates no additional HTTP route and does not change firewall, router,
+authentication or proxy settings. Clients on the same multicast segment
+can see the record; VLANs, isolated Wi-Fi and Docker bridge networks may
+block it. Do not forward or reflect it beyond the intended network.
+
+The stock image and native bundles do not install the optional **server**
+dependency. In the Windows desktop app, open **Connections**, then **Find on LAN**
+to ask Windows for local ROMarr advertisements. Pick an address you recognize
+and choose **Use address** to fill the address field, then choose **Connect to
+server** separately. Discovery neither connects nor signs in, and does not
+override certificate checks. When an HTTPS service uses a DNS-name certificate,
+enter its verified hostname manually rather than using the discovered IP.
+Use the same manual path if network policy prevents discovery.
+
+On Android, open **ROMarr menu → Find LAN servers** to look for HTTPS ROMarr
+servers on the same Wi-Fi. Choose a result, verify the displayed address, and
+save it under a new profile name. Connect through **Servers…** separately.
+If the certificate names a hostname instead of the advertised IP, enter the
+verified hostname manually. Android discovery and address review were tested
+on a physical Galaxy S24 FE. The Windows address-suggestion flow has fixture
+coverage.
+
+## Windows app
+
+![ROMarr Windows Desktop App showing Cartridge menu and Emulator Hub](img/editions/romarr-windows-edition.png)
+
+Download the portable **Windows 10/11 x64** app. The package contains the native Windows window, embedded WebView2 interface, Python backend, ROM Hub and Git. No Python, PowerShell, Docker, .NET or separate browser installation is required to use it.
+
+1. Open [ROMarr releases](https://github.com/snapetech-org/ROMarrNG/releases/latest) and download **`ROMarrNG-0.15.0-win-x64.zip`** (choose the matching version on later releases).
+2. Extract the **whole ZIP** to a folder you own. Keep `ROMarrNG.exe`, `backend`, `browser` and `git` together. Do not open the EXE from inside the ZIP.
+3. Double-click **ROMarrNG.exe**. Choose your data folder and ROM library folder, then click **Start ROMarrNG**.
+4. Set your ROMarr password in the embedded interface. Follow **Settings -> Setup Guide**. Choose **I already have ROMs** to start with an existing collection.
+5. Add your connections and plugins when needed. The **Cartridge** menu offers optional player downloads for Windows, Xbox, and Android (Argosy Launcher); none are required for ROMarr, but they provide seamless frontends to play your library across desktop, console, and handheld screens.
+
+The app listens on `127.0.0.1:6868` by default. Its native window has folder pickers, Start/Stop, a port setting, data/log access and help links. Closing it stops the backend it started. It does not run as a Windows service or start automatically with Windows.
+
+The default data folder is `%LOCALAPPDATA%\ROMarr`; the desktop preferences file is `%LOCALAPPDATA%\ROMarr\desktop.json`. The default ROM folder is `%USERPROFILE%\Games\ROMs`. Select another drive before starting if that is where your collection belongs. Changing the data folder selects a separate installation's settings; it does not move existing data.
+
+To update, close ROMarr, extract the new release into a fresh application folder and open its `ROMarrNG.exe` with your existing data and library paths. Keep those data/library folders. Back up the data folder before an update. Fixed WebView2 is included and updates with the application package.
+
+Windows checks build the actual app and run it with external Python and Git removed from `PATH`. They check the native window, embedded sign-in/setup guide, API protection, bundled plugin installation and settings after restart. Check the release's linked run and proof for its exact results; real hardware and every external integration need their own field reports.
+
+The **unsigned MSIX** is for development and Store preparation. It is not a certified Microsoft Store release or a normal unsigned installation option. [Build and Store submission details](../desktop/windows/BUILDING.md).
+
+## macOS, Linux & SteamOS Standalone Launcher (Non-Server Users)
+
+For desktop users who want to run ROMarr on their Mac, Linux PC, or Steam Deck without managing Docker containers or manual virtual environments:
+
+The standalone launcher (`scripts/start-desktop.sh`) automatically bootstraps an isolated virtual environment, configures loopback listeners, sets up your platform's native ROM directories, launches the backend, and opens your browser.
+
+```bash
+git clone https://github.com/snapetech-org/ROMarrNG.git
+cd romarr
+chmod +x ./scripts/start-desktop.sh
+./scripts/start-desktop.sh
+```
+
+### SteamOS / Steam Deck
+- On Steam Deck (Desktop Mode), open Konsole and run `./scripts/start-desktop.sh`.
+- It detects SteamOS automatically and maps default storage to `/run/media/mmcblk0p1/Emulation/roms` (MicroSD EmuDeck location) or `~/Emulation/roms` (internal storage).
+- You can add ROMarr as a Non-Steam Game in Steam to launch it directly from Gaming Mode!
+
+### macOS (Apple Silicon / Intel)
+- Defaults configuration to `~/Library/Application Support/ROMarr` and ROMs to `~/Games/ROMs`.
+- Uses system `open` to display the UI immediately.
+
+---
+
+## Raspberry Pi, Retro Punks Arcade & Handheld Setups
+
+ROMarr connects directly to dedicated living room cabinets, Raspberry Pi micro-consoles, and mobile handhelds through the **Supportive Library Shell & Device Fleet** (`/api/v1/hub/fleet`):
+
+| Platform / Setup | Typical ROM Path | Protocol / Sync Method |
+|---|---|---|
+| **SteamOS / Steam Deck** | `~/Emulation/roms/{platform}` | Local loopback / EmuDeck ES-DE gamelist.xml |
+| **Arcade Punks / Batocera (x86 & Pi)** | `/userdata/roms/{platform}` | Network SMB (`\\batocera\share\roms`) / SSH rsync |
+| **Raspberry Pi RetroPie** | `/home/pi/RetroPie/roms/{platform}` | SMB (`\\retropie\roms`) / SSH |
+| **Snapdragon / Adreno Handhelds** (Odin 2, Retroid Pocket 4/5, Ayaneo) | `/storage/emulated/0/ROMs/{platform}` | Android MTP / MicroSD / RomM Argosy companion |
+| **muOS / NextUI Handhelds** (Anbernic, Miyoo, TrimUI) | `/mnt/mmc/ROMS/{platform}` | Grout sync protocol / SSH |
+| **Cross-Platform Handhelds** | Cloud / WebDAV | RetroArch WebDAV cloud saves & states |
+
+In ROMarr, navigate to **Library Shell & Device Fleet** -> **Device Fleet** to audit existing scraped images, run Igir 1G1R deduplication against verified No-Intro/Redump DATs, and push updated `gamelist.xml` files.
+
+| Device Fleet Sync Planner | Handheld & Console Profiles |
+|---|---|
+| ![Device Fleet non-destructive 1G1R sync planner](img/device-fleet.png) | ![Device Fleet cards for ES-DE, RetroPie, Batocera, Steam Deck, and Android handhelds](img/portal-fleet.png) |
+
+---
+
+## Windows source install
+
+This is the advanced source route. For normal use, choose the [Windows app](#windows-app) above. The source checkout includes a foreground PowerShell helper and requires Python 3.11+ and Git. Docker Desktop is another option if you already use it.
+
+1. Install Python **3.11 or newer** and Git. Confirm `py -3 --version` and `git --version` work in PowerShell.
+2. Clone the repository into a folder where you want the checkout and virtual environment to live.
+3. Run the launcher. The example keeps state and ROMs on `D:`; choose existing locations appropriate for your PC.
+
+```powershell
+git clone https://github.com/snapetech-org/ROMarrNG.git
+cd romarr
+powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\start-windows.ps1 -DataDirectory D:\ROMarr\config -LibraryPath D:\Games\roms -OpenBrowser
+```
+
+The first launch creates `.venv-windows` in the checkout and installs the requirements. Later launches reuse it unless requirements change or you pass `-UpdateDependencies`. ROMarr listens on **127.0.0.1:6868** by default; open <http://127.0.0.1:6868> if a browser does not open. Keep that terminal running; **Ctrl+C** stops the app.
+
+| Option | Purpose |
+|---|---|
+| `-DataDirectory` | State/settings directory; defaults to `%LOCALAPPDATA%\ROMarr` |
+| `-LibraryPath` | Initial folder-library path; defaults to `roms` below the data directory |
+| `-VenvDirectory` | Store the Python environment somewhere other than `.venv-windows` |
+| `-PythonPath` | Select a particular Python executable |
+| `-Port` | Use another local port |
+| `-CheckOnly` | Prepare and check the environment without starting the server |
+| `-OpenBrowser` | Open the local UI when launching |
+| `-UpdateDependencies` | Refresh Python dependencies |
+
+Use the same data directory for later launches. After setup, change the saved library destination under **Settings → Media Management/Libraries**; passing a different startup path does not silently replace a saved setting. The launcher prints where the state file lives.
+
+ZIP imports need no extra archive program. `.7z`/`.rar` imports require a working `bsdtar` executable on `PATH`, and split RAR sets also need 7-Zip (checked on `PATH` and in `C:\Program Files\7-Zip` / `C:\Program Files (x86)\7-Zip`); test one small archive before importing a collection. Optional ROM Hub installation and Windows confinement limits are documented in the [plugin guide](PLUGINS.md).
+
+The Windows CI smoke job is provided to check startup, authentication and state persistence on Windows; consult its result for the revision you use. It does not prove every external client, archive tool or filesystem share works on your PC. Use **Manual Import** for an existing library, and check one imported file before adding a whole collection.
 
 ---
 
@@ -378,10 +516,11 @@ almost entirely as `.7z`, and busybox/GNU `tar` is not a substitute.
 ROMarr requires a credential. There is no open mode you can fall into by
 forgetting to configure something.
 
-A fresh install is **unclaimed**. The first visit to the web UI asks you to set
-a password; that is the whole of first-run setup. Once set, the install is
-claimed, that screen becomes a normal sign-in, and the password survives
-restarts. Your browser then holds an HMAC-signed, `HttpOnly`, `SameSite=Strict`
+A fresh install is **unclaimed**. The first visit asks you to set a password.
+Once set, the install is claimed and later visits use the sign-in screen.
+The password survives restarts. New installs then offer **Setup Guide**, where
+you can choose existing-ROM import or automatic acquisition. Reopen it under
+**Settings → Setup Guide** (`/#setup`) whenever needed. Your browser then holds an HMAC-signed, `HttpOnly`, `SameSite=Strict`
 session cookie, so the credential is never kept in the page.
 
 `POST /api/v1/setup` is open only while unclaimed and answers `409` afterwards
@@ -436,9 +575,8 @@ This is deliberate — a decision you saved in the UI must not be silently undon
 by a restart — but it means:
 
 ```bash
-# edit QBITTORRENT_URL in docker-compose.yml
-docker compose up -d
-# ...and nothing changes. No error. No warning.
+# For an established install, edit the connection in the web UI:
+# Settings -> Download Clients -> your qBittorrent connection
 ```
 
 Measured, not assumed: with a state file already written, starting the
@@ -457,8 +595,8 @@ environment at any time:
 `ROMARR_PORT`, `ROMARR_HOST`, `ROMARR_DATA`, `ROMARR_PASSWORD`, `ROMARR_API_KEY`,
 `ROMARR_AUTH` and the SSO set, `ROMARR_SSL_CERT` / `ROMARR_SSL_KEY`,
 `ROMARR_PLAYERS`, `ROMARR_JSDOS_URL`, `ROMARR_EMULARITY_URL`, `LOG_LEVEL`,
-`DAT_PATH`, `SWITCH_KEYS_PATH`, `TITLED_NAMES`, `TITLED_REGION`,
-the `MOONLIGHT_*` and `WOLF_*` set, `STREAM_SERVER_URL`,
+`DAT_PATH`, the `MOONLIGHT_*` and `WOLF_*` set, `STREAM_SERVER_URL`,
+`RETROARCH_NCI_HOST` / `RETROARCH_NCI_PORT`,
 `GGREQUESTZ_URL`, `PUID`, `PGID`, `UMASK`, `TZ`.
 
 ROMarr does tell you about this in the one case where it can be certain: if
@@ -555,6 +693,33 @@ offers, and it is the whole list.
 Download Station, aria2, Flood, Freebox Download, Hadouken, uTorrent /
 BitTorrent, porla, Vuze, BiglyBT.
 
+**Transmission** supports an optional download directory. ROMarr labels every
+grab (`romarr` when the Label field is blank), and labels require RPC 16 or
+later, so new grabs need **Transmission 3.0 or later**. Older daemons can pass
+the connection test but will refuse grabs. An existing
+unlabelled download can still import when exactly one active queue entry matches
+its client and torrent hash. Completed multifile torrents must share a directory
+within the download folder and have every file downloaded.
+
+**Standalone engines (no external daemon needed)** —
+- **Standalone BitTorrent (MDM)** & **Standalone Direct HTTP (MDM)** — powered
+  by the companion open-source
+  [Mister Download Manager](https://github.com/anefzaoui/misterdownloadmanager)
+  (`misterdownloadmanager-cli`, GPL-3.0-or-later, invoked out-of-process or
+  via Remote HTTPS against `misterdownloadmanager --headless`). Supports magnets,
+  `.torrent` uploads, multi-connection HTTP (`-c 1..128`), and selective
+  collection file downloads. On glibc Linux (x86_64) and Windows (x86_64),
+  *Settings → Download Clients* offers a one-click SHA-256-verified installer
+  into `<data_dir>/tools/mdm`; on Alpine/musl Docker images, connect Remote mode
+  to a companion `misterdownloadmanager --headless` container.
+  Once a mode is set on the preinstalled **Mister Download Manager (direct
+  downloads)** plugin in *Hub → Plugins*, both MDM clients take their mode,
+  remote URL, API token, category and connections from it, and saving either
+  client updates the plugin (see [Plugins](PLUGINS.md)).
+- **Standalone Usenet (NNTP)** — built-in pure-Python NNTP/NNTPS client with
+  `.nzb` parsing, concurrent connections, yEnc CRC32 verification, and
+  automatic missing-article retirement; needs only your Usenet host credentials.
+
 **Debrid and cloud** — Real-Debrid, AllDebrid, Premiumize, TorBox,
 Debrid-Link, Offcloud, put.io, Linksnappy. These do not run on your hardware:
 the service fetches the release, ROMarr downloads the result into that
@@ -564,6 +729,11 @@ on, so ROMarr keeps a dotfile of its own item ids beside the downloads. Give
 each one its own Save Path if you run more than one.
 
 **Usenet** — SABnzbd, NZBGet, NZBVortex.
+
+You can enable Torrent and Usenet clients at the same time. ROMarr searches
+enabled indexers together and sends each selected release to a download client
+that accepts its protocol. Set up the corresponding indexers and clients for
+each protocol under **Settings**.
 
 **Blackholes** — Torrent Blackhole and Usenet Blackhole. No API and nothing to
 connect to: ROMarr writes the `.torrent` or `.nzb` into a folder your client
@@ -595,6 +765,24 @@ you want its own folder or a post-processing script.
 
 If a protocol has no client, releases of that protocol are ranked and then
 refused. The Download Clients page names any protocol left uncovered.
+
+#### TorBox
+
+In **Settings → Download Clients**, add **TorBox**, enter the API key from
+your TorBox settings and choose a writable **Save Path**. Click **Test** and
+save the client. ROMarr sends magnets or uploads torrent files it retrieves
+through Prowlarr, then stages finished files locally for verification and
+import. Use a separate Save Path for each TorBox account.
+
+Turn on **Cached torrents only** to skip torrents TorBox would need to fetch
+from peers. **Seeding** defaults to the account setting. The other choices
+request automatic seeding, seeding, or no seeding for this client. TorBox
+applies its account and plan limits. [TorBox torrent options](https://api-docs.torbox.app/docs/torrents).
+
+Known private tracker releases and torrent files marked private require
+**Allow private tracker torrents**. Use that option only when your tracker
+permits TorBox. A configured torrent client that permits private trackers
+can handle those releases while TorBox handles public ones.
 
 ### Library
 
@@ -635,6 +823,8 @@ Do not set both names for the same thing — the new one wins.
 | `COMPRESSATORIUM_URL` | unset | Optional service for batch decompression with DAT verification and safe removal of verified archives |
 | `COMPRESSATORIUM_API_KEY` | unset | Bearer token when Compressatorium authentication is enabled |
 | `STREAM_SERVER_URL` | unset | Headless RetroArch. Read-only: ROMarr asks which platforms it can play, and reports PS2/GameCube/Wii/Dreamcast/3DS as playable instead of download-only |
+| `RETROARCH_NCI_HOST` | unset | A real RetroArch's Network Control Interface (UDP; stock RetroArch has no HTTP API). Read-only by allowlist — `VERSION`, `GET_STATUS`, `GET_CONFIG_PARAM` — and it reports what is loaded, never which cores are installed, so it grants a stream route only to the platform whose game is running |
+| `RETROARCH_NCI_PORT` | `55355` | RetroArch's own `DEFAULT_NETWORK_CMD_PORT`. Needs `network_cmd_enable = "true"` in retroarch.cfg |
 | `MOONLIGHT_HOST` | unset | A Wolf, Sunshine or Steam Headless machine, e.g. `192.168.0.50` |
 | `MOONLIGHT_KIND` | `wolf` | Also `sunshine`, `steam-headless`. Not sniffed — `/serverinfo` cannot tell them apart |
 | `MOONLIGHT_USER` / `MOONLIGHT_PASS` | unset | Sunshine/Steam Headless admin credentials. Never written to the state file |
@@ -654,6 +844,16 @@ these requirements is unavailable, plugin operations stop unless
 `ROMARR_ALLOW_UNSANDBOXED_PLUGINS=1` explicitly opts out.
 
 ---
+
+## ROMarr Lite and private administration
+
+ROMarr uses one package. **Lite** and **Full** are server profiles, not separate downloads. Lite is for organizing, importing and verifying existing files; it keeps automatic downloads off unless you opt in. Full shows the acquisition and integration setup, but does not itself configure a connector, install a plugin or turn on automatic downloads. Neither choice deletes or replaces existing library paths or credentials.
+
+Choose the profile in the Setup Guide. Administrators may set `ROMARR_INSTALL_PROFILE=lite` or `ROMARR_INSTALL_PROFILE=full` to control the effective profile from the environment; it takes precedence over the saved choice. A fresh environment-configured Lite install defaults to a folder library unless `LIBRARY_KIND` is set. Installations without an explicit profile retain their previous behavior. Simple and Advanced are browser display preferences, not server profiles.
+
+On a direct install, set `ROMARR_PRIVATE_ACCESS=1` to bind ROMarr to IPv4 loopback. Access it locally or via a trusted private tunnel. In Docker, use a loopback host port such as `127.0.0.1:6868:6868` for local administration, or a dedicated private Docker network for connections from other containers. Keep authentication enabled and verify the admin port is inaccessible from outside your private network.
+
+For a public streaming or download site, self-host [Yarr.It](https://yarrit.com/games.html) and configure its selected game sources. Keep its connection to ROMarr server-side on the private network. Public sites are discoverable and service operators may see network metadata.
 
 ## Where your data lives
 
@@ -775,6 +975,12 @@ problem), the container, or `/opt/romarr` beyond `.env`, `romarr.json` and
 
 ### Docker
 
+If your Compose file pins a version tag or digest, choose the desired release
+and image variant using [Which tag to use](#which-tag-to-use). Use the published
+tag for that variant, or its digest from the official ROMarr container package,
+and update the Compose image reference before pulling. Deployments on a moving
+tag can keep their current image reference.
+
 ```bash
 cd /srv/romarr
 docker compose pull
@@ -784,13 +990,9 @@ docker compose up -d
 Your `/config` volume carries settings, history and credentials across. Nothing
 in the image is stateful.
 
-If you track a rolling alias such as `latest`, it stays on the latest
-versioned stable release. Main-branch builds use `sha-` tags and do not move
-these aliases. A new release moves the aliases together; see below to roll back.
-
-Running Watchtower or similar? It will update ROMarr whenever `latest` moves.
-That is a defensible choice for a service on your own LAN and a bad one if you
-need to know what changed; pin a `sha-` tag if you would rather decide.
+`latest` tracks Stable releases. `nightly` tracks successful main-branch image builds. Pin a release version or
+specific build when you want to choose when to update. Automatic container
+updaters follow whichever moving tag you selected; back up `/config` first.
 
 ### Proxmox LXC
 
@@ -890,8 +1092,9 @@ somebody running it.
 | `Download path does not exist` while the file is plainly there | The client reports a path ROMarr cannot see. | Make the container-side download path match what the client reports, or add a remote path mapping. |
 | Results found, then refused | No download client speaks that release's protocol. | Add a torrent and/or usenet client — the Download Clients page names the gap. |
 | Imported ROM never appears in the library | The rescan was refused. | RomM: grant the account task permission. Or the ROM landed outside the tree your library scans. |
+| A RAR release split into volumes fails with "split RAR archive" | Neither 7-Zip with RAR support nor `unar` is installed; bsdtar reads one volume at a time. | Use the browser image, or install `unar` or the official `7zz` (see above). Alpine has no package that joins split RAR sets. |
 | Every PlayStation / PS2 / Wii import fails on the archive | `bsdtar` is missing. Those sets ship as `.7z`, and busybox/GNU `tar` is not a substitute — ROMarr will not pretend otherwise. | Docker and the Proxmox installer include it. From source: install `libarchive-tools`. |
-| Hub tab says plugins are unavailable | Missing locked dependencies or unavailable confinement. ARMv7 is unsupported. | Use the supported AMD64/ARM64 image; inspect Landlock ABI 3+, libseccomp, and tmpfs availability. Reinstall dependencies from the lock files for source deployments. |
+| Hub tab says plugins are unavailable | `rom-hub` is not installed. Every Docker image (amd64, arm64, armv7) and the Android app include it; a Homebrew or hand-made source install does not. | Elsewhere: `pip install "rom-hub @ git+https://github.com/BlizzHacker/rom-hub@02e9a1dbc7ebca5191b4a977233a4d6d0466ed4b"` |
 | ROM imports but will not play in the browser | The platform has no emulator core in your library's web player. | Expected. The ROM is catalogued, not playable in-browser. |
 | Scheduled jobs never run on a freshly rebooted host | Fixed in `5cb6a75`. "Never run" was recorded as time `0.0`, and `time.monotonic()` counts from boot on Linux, so on a machine with less uptime than the job's interval every job looked "not due". | Update. |
 
@@ -940,61 +1143,168 @@ ROMs survive; if it was inside the container's disk, they do not. Check with
 ROMarr never edits your library server's database and never deletes ROMs it
 did not import, so removing it leaves the library exactly as it was.
 
-## Security update operating notes
 
-See the [2026-11-09 remediation ledger](security-remediation-2026-11-09.md) for
-all audit findings, regression evidence, and deployment verification limits.
-Local sessions last eight hours; OIDC sessions are capped at one hour. Use
-Settings → Security to revoke sessions. TOTP enrollment must be confirmed with
-a current code. Sensitive security changes require the current password and
-second factor, or the actual administrator API key. Credential-bearing backup
-exports use the same fresh-authentication requirement; enter the security
-password/factor fields before exporting them in the UI.
+## Unraid: choose the official package
 
-Public acquisition URLs reject private, loopback, link-local, and other
-non-public addresses on every connection and redirect. Explicitly trusted
-private download providers can be listed as exact origins (scheme, host, port)
-in `ROMARR_ACQUISITION_PRIVATE_ORIGINS`, comma separated. This exception applies
-only to listed origins, including redirect destinations. Normal configured
-LAN indexers and library servers retain their existing connection behavior.
+Use the ROMarrNG template in this repository or the published `ghcr.io/snapetech-org/romarrng` image. See [package status](STORES.md).
 
-Transfer budgets default to 16 GiB per member, 64 GiB expanded per operation,
-10,000 archive entries, 600 seconds, and 64 MiB minimum remaining disk space.
-Override with positive integer `ROMARR_MAX_MEMBER_BYTES`,
-`ROMARR_MAX_EXPANDED_BYTES`, `ROMARR_MAX_ARCHIVE_FILES`,
-`ROMARR_TRANSFER_SECONDS`, and `ROMARR_MIN_FREE_BYTES`. Raise budgets explicitly
-for larger legitimate discs. Set download/container filesystem quotas too:
-Playwright's own browser download happens before ROMarr copies and verifies it.
+### LanCache prefill
 
-Use real directories or bind mounts for import roots and parents. Symlink
-parents are rejected. Multi-file import publication requires Linux renameat2;
-an unavailable atomic operation fails without publishing a partial game.
-Native TLS requires both valid certificate and key files; errors stop startup.
-Container and Proxmox health checks authenticate the configured local leaf
-certificate, including self-signed certificates.
+If you run [LanCache](https://lancache.net), ROMarr can run
+[SteamPrefill](https://tpill90.github.io/steam-lancache-prefill/) to download
+your Steam games through it ahead of time. Install SteamPrefill where ROMarr
+can run it, sign it in to Steam once yourself, then set its path under
+Settings > General > LanCache prefill and press **Prefill now**. "What to
+prefill" picks the games: only the ones chosen with `SteamPrefill
+select-apps`, those plus games played or bought in the last two weeks
+(`--recent --recently-purchased`), or every owned game (`--all`).
 
+[EpicPrefill](https://tpill90.github.io/epic-lancache-prefill/) and
+[BattleNetPrefill](https://tpill90.github.io/battlenet-lancache-prefill/) work
+the same way: set their paths too, and sign each in once yourself. They take
+`select-apps` or `--all`; the two-week option is Steam's only. Each tool only
+downloads what is new or not cached yet, so a repeat run is quick.
 
-## Browser downloads
+Set **Schedule interval** to run every tool with a path, one after another,
+every so many hours (0 keeps it manual). **Prefill now** runs one tool or all
+of them. **Check the cache is used** looks up `lancache.steamcontent.com`, the
+name Steam uses to find a LanCache, and says whether it points at the address
+you set (or, with none set, at an address on your network). If it does not,
+point your DNS at LanCache's DNS; [diagnostics.lancache.net](http://diagnostics.lancache.net)
+checks the rest of the setup.
 
-The main ROMarrNG image includes its pinned Playwright client and matching
-Chromium build on AMD64 and ARM64. On Unraid and other Docker deployments,
-choose **Headless Browser** as the download client and leave **Browser Host**
-blank. ROMarrNG launches Chromium locally and stores the downloaded file in
-the configured **Save Path**; no browser-specific template, image tag, or
-server container is required.
+## Keep state in a database
 
-Source installs can install the project dependencies and browser binary with:
+ROMarr keeps its settings and state in `romarr.json` by default. To keep them in a database instead, set `ROMARR_DATABASE_URL` before starting ROMarr:
 
-```bash
-pip install -r requirements.txt
-python -m playwright install --with-deps chromium
+| Database | Example | Driver to install |
+| --- | --- | --- |
+| SQLite | `sqlite:////data/romarr.db` (four slashes for an absolute path) | none |
+| PostgreSQL | `postgresql://romarr:password@db:5432/romarr` | `pip install psycopg` |
+| MariaDB or MySQL | `mariadb://romarr:password@db:3306/romarr` | `pip install pymysql` |
+
+On the first start ROMarr copies `romarr.json` into the database and keeps the file as a backup. To go back, remove the variable; the file then holds the state from before the move. The Status line under Settings, General shows which store is in use, never with the password.
+
+## Share a cache between instances
+
+Several ROMarr instances can share lookups, such as time-to-beat answers, through Redis or Valkey. Set **Redis address** (for example `redis://redis:6379/0`, or `rediss://` for TLS) and an optional password under Settings, General. If Redis stops answering, ROMarr carries on with its in-memory cache and tries Redis again after 30 seconds.
+
+### Local Custom Script notifications
+
+This Linux-only connection is **off by default** and administered from the
+host, not the web editor. It runs as the unprivileged ROMarr service user.
+Do not enable it for a root-run service or with ROMarr authentication disabled.
+Native Windows is unsupported.
+
+1. Provision a trusted local executable in the `scripts/` directory beside
+   `ROMARR_DATA` (for example, `/config/scripts/notify-hook`). The directory
+   must not be group- or world-writable. The file must be a regular read-only
+   executable with no symlinks, hardlinks or set-ID bits. A root-owned,
+   read-only volume is preferred. A filesystem mounted `noexec` stays
+   non-executable; this feature will not override it.
+2. Set these in the service environment and restart ROMarr:
+   - `ROMARR_CUSTOM_SCRIPT_ENABLED=1`
+   - `ROMARR_CUSTOM_SCRIPT_NAME=notify-hook` (basename only)
+   - `ROMARR_CUSTOM_SCRIPT_SHA256=<lowercase SHA-256 from sha256sum>`
+   - Optional: `ROMARR_CUSTOM_SCRIPT_EVENTS=grab,import,failure` (the default).
+   Changing the script requires an operator to approve and update its digest.
+3. Open **Settings → Connections** to confirm the hook is enabled. For an
+   explicit test, send `POST /api/v1/connection/test` directly to the loopback
+   listener with a trusted administrator client, the `X-Api-Key` header, and
+   only `{"type":"custom-script"}` as JSON. The ordinary Test button never
+   runs local scripts. Do not expose the local test through a reverse proxy.
+
+Scripts receive only `ROMARR_EVENT_TYPE` (`grab`, `import`, `failure`, or
+`test`) and `ROMARR_PLATFORM` (an official slug such as `snes`, or empty),
+plus fixed `PATH` and locale values. ROMarr passes no arguments, inherited
+secrets, event title, URLs, download paths or other message data. It does not
+use a shell to launch the executable. Input and output are discarded and only
+the exit code, timeout or safe validation message is logged. The hook runs one
+process group at a time, with a five-second limit; overlapping events are
+skipped rather than queued.
+
+This is not a sandbox for arbitrary software. Only provision scripts you
+trust to run as the service user. Do not have them detach processes, alter
+ownership or permissions, or access credentials. Future multi-user deployments
+must retain the host-only provisioning and explicit local administrator test.
+
+### Opt-in encrypted state (Linux/POSIX preview)
+
+This encrypts the entire persisted state document, including connection settings,
+tokens, queue metadata and history. It uses AES-256-GCM with a separate key file.
+It does not encrypt other applications, service logs, environment variables,
+rclone/plugin stores outside the ROMarr state document, or older files and
+database pages that were previously written in plaintext.
+
+Use a source install (or an image you build with the optional dependency) and
+install `requirements-state-encryption.txt` into the ROMarr environment. Stock
+images do not explicitly install the optional encryption requirements. This
+preview requires POSIX ownership and permission checks; **native Windows is
+not supported**. Unsupported hosts or installs missing the optional package
+refuse encryption before resolving or creating the key path, or opening state
+storage. Installing the optional dependency does not enable Windows support.
+Run the following as the account that runs ROMarr:
+
+```sh
+python -m romarr.state_crypto --create-key /private/romarr-keys
 ```
 
-Remote browser servers remain supported for custom deployments. Match the
-remote Playwright client and server versions and keep the browser-control
-endpoint on a trusted network.
+Set `ROMARR_KEYS_DIR=/private/romarr-keys` and `ROMARR_ENCRYPT_STATE=1` in the
+service environment. The directory must be owned by the service account and
+private (0700); the key must be a regular owner-only file (0600 or 0400). Keep
+a separate protected copy of the key before changing the state. This command
+does not overwrite an existing key. **Do not regenerate a missing key for an
+existing encrypted store. Restore its original key instead.**
 
-For qBittorrent API-key authentication, use qBittorrent 5.2+ and set API key in
-the download-client form. Leave it empty for username/password sessions on
-older versions. The key is sent as `Authorization: Bearer`, as described by
-[qBittorrent](https://github.com/qbittorrent/qBittorrent/wiki/API-Key-Authentication-%28%E2%89%A5v5.2.0%29).
+If `ROMARR_KEYS_DIR` is omitted the default is `keys/` next to the configured
+state file. Use a separate directory or dedicated volume outside the data
+backup scope when your backup system captures the entire config directory. A
+filesystem backup that copies both the ciphertext and the key does not provide
+this separation. Keep key and data backup access distinct.
+
+- **Existing JSON:** Stop ROMarr and other writers. Make a rollback copy of
+  the plaintext file in an appropriately protected location, not a hardlink.
+  Use a regular state file, not a symlink. Only when you are ready, add `ROMARR_MIGRATE_PLAINTEXT_STATE=1` for one startup. The service
+  validates the original document and atomically replaces it with ciphertext.
+  Remove the migration flag afterward. The state key is still required.
+- **Database:** Use a fresh, dedicated database. A fresh database can be
+  initialized without a file or seeded from an authenticated, encrypted JSON
+  file; the latter remains unchanged. This preview refuses in-place
+  conversion of a plaintext database. Old database pages, WAL/binlogs and
+  prior backups may retain plaintext even if a logical row is later replaced.
+  SQLite was exercised in the preview; PostgreSQL and MariaDB use the same
+  encrypted Store format but have not been integration-tested here. Use a
+  single ROMarr writer during migration.
+- **Backups:** The standard settings download and scheduled cloud settings
+  exports in protected mode include only a limited set of basic
+  preferences. Download **Backup with Credentials** for a sealed settings
+  backup that requires the original key. Health snapshots contain the
+  authenticated ciphertext from the currently used file or database. None
+  includes the encryption key. For disaster recovery, test both the backup
+  and the independently stored key on an isolated installation. A health
+  snapshot is a state file, not a settings import.
+- **Rollback and recovery:** Do not downgrade an encrypted store to a
+  release without this feature, or disable encryption while using that
+  store. Keep and secure the original rollback copy until your recovery
+  test passes. Restoring the prior version requires using a separate copy
+  of the original plaintext data; it will not include changes made since
+  migration. There is no automatic plaintext downgrade or key recovery.
+  The built-in LXC updater's plaintext queue preflight is not compatible
+  with this preview; use a separately tested manual update and stay on a
+  release that understands encrypted state.
+
+An unreadable, unauthenticated or unsupported encrypted document fails startup
+without being reset to an unclaimed install.
+
+#### Share an Android server address
+
+In **Settings → General → Pair a device**, enter the HTTPS server address and
+select **Show pairing QR code**. Scan the code and copy the text from your QR
+reader, or copy the link displayed in Settings. ROMarr generates the code
+locally and includes only the server address.
+
+The command `python3 scripts/android_pairing_link.py https://romarr.example.org`
+prints the same pairing link. To use a copied link, in Android choose **ROMarr menu → Paste pairing invitation**, review the displayed HTTPS
+origin, give it a new profile name, and select **Save address**. ROMarr saves the
+address only; connect from **Servers…** and sign in separately. An invitation is
+not a login credential. Keep normal TLS verification enabled.

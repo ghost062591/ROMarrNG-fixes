@@ -1,5 +1,7 @@
 """The Questarr-absorption surfaces, as the rendered page carries them."""
 
+import pytest
+
 from romarr.ui import page
 
 
@@ -49,23 +51,31 @@ def test_general_settings_expose_the_clock():
         assert key in html, key
 
 
-def test_the_stats_page_says_updates_are_never_automatic():
-    assert "Nothing updates itself" in page()
+def test_the_stats_page_reports_update_state_honestly():
+    """The page used to claim "Nothing updates itself" — true while checking
+    was the whole feature, false the moment auto-apply exists. Now it says
+    which mode the install is in."""
+    html = page()
+    assert "statsUpdateMessage(s,up)" in html
+    assert "auto_update_effective" in html
+    assert "Auto-update is ON — it applies" not in html
 
 
-def test_frontend_rows_survive_pathless_backend_rows(tmp_path):
-    """A display title is not a launch path. Exports must skip it instead of
-    inventing a plausible-looking path under the default library root."""
+def test_frontend_rows_survive_a_backend_with_no_local_path(tmp_path):
+    """Use the actual backend filename and skip rows with no usable file."""
     from romarr.app import ROMarr
     from romarr.libraries import Game
     svc = ROMarr(env={"ROMARR_DATA": str(tmp_path / "s.json"),
                       "LIBRARY_PATH": str(tmp_path)})
-    svc._library_cache = ([Game(id="1", name="Super Metroid (USA)",
-                                platform="snes")], 9e18, "")
+    svc._library_cache = ([
+        Game(id="1", name="Super Metroid", platform="snes", file_name="Super Metroid (USA).sfc"),
+        Game(id="2", name="A metadata-only row", platform="snes"),
+        Game(id="3", name="A cover image", platform="snes", file_name="Cover.jpg"),
+    ], 9e18, "")
     rows = svc.frontend_rows()
-    assert rows == []
-    assert svc._frontend_export_stats == {
-        "total": 1, "exported": 0, "unsupported": 1, "complete": True}
+    assert len(rows) == 1
+    assert "snes" in rows[0]["path"]
+    assert rows[0]["path"].endswith("Super Metroid (USA).sfc")
 
 
 def test_the_library_serves_organised_pages_not_the_first_100(tmp_path):
@@ -99,7 +109,14 @@ def test_the_library_serves_organised_pages_not_the_first_100(tmp_path):
     assert len(beyond["items"]) == 15, "pagination reaches past any one page"
 
 
-def test_a_failing_list_records_why_on_the_list_itself(tmp_path, monkeypatch):
+@pytest.mark.parametrize(("failure", "expected"), [
+    (ValueError("Refresh your PlayStation ssocookie token."),
+     "Refresh your PlayStation ssocookie token."),
+    (ConnectionError("private upstream connection details"),
+     "ConnectionError talking to the store"),
+])
+def test_a_failing_list_records_why_on_the_list_itself(tmp_path, monkeypatch,
+                                                     failure, expected):
     from romarr.app import ROMarr
 
     # Keep this test offline and deterministic. The real PSN connector sends
@@ -120,8 +137,26 @@ def test_a_failing_list_records_why_on_the_list_itself(tmp_path, monkeypatch):
         lambda config: real_fetch_entries(config, session=ExpiredPsn()),
     )
     svc = ROMarr(env={"ROMARR_DATA": str(tmp_path / "s.json")})
+    svc.scheduler.stop()
     svc.store.put_item("import_lists", {
         "name": "dead", "type": "psn", "npsso": "EXPIRED"})
-    svc.list_sync()
+
+    def refuse(cfg):
+        assert cfg["name"] == "dead"
+        raise failure
+
+    # This tests persistence of connector errors, not Sony's live availability.
+    # A real request could outlast the scheduler tick and overwrite last_sync.
+    monkeypatch.setattr("romarr.lists.fetch_entries", refuse)
+    result = svc.list_sync()
     stored = svc.store.list_items("import_lists")[0]
-    assert "ssocookie" in stored["last_sync"]["error"]
+    assert stored["last_sync"]["error"] == expected
+    assert result["failed_lists"] == 1
+    assert result["failures"][0]["reason"] == expected
+
+
+def test_free_game_collector_toggles_a_separate_results_panel():
+    html = page()
+    assert '<button class="btn ghost" id="l-free-collector"' in html
+    assert 'aria-controls="l-free-offers"' in html
+    assert 'id="l-free-offers" style="margin-top:10px" aria-live="polite" hidden' in html

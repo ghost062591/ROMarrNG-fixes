@@ -125,13 +125,11 @@ def test_an_unknown_crc_is_unknown_not_bad(snes):
     assert got.game == ""
 
 
-def test_a_right_size_wrong_hash_is_unknown(snes):
-    """This is the case worth catching. A file the exact size of a known ROM
-    whose contents do not match is a corrupt or tampered dump -- not something
-    unknown, something wrong."""
-    got = snes.lookup(crc="deadbeef", size=3145728)
-    assert got.status == UNKNOWN
-    assert got.game == "", "size alone cannot identify a game"
+def test_equal_size_with_no_matching_hash_is_unknown(snes):
+    index = DatIndex()
+    index.add(snes)
+    assert snes.lookup(crc="deadbeef", size=3145728).status == UNKNOWN
+    assert index.lookup(crc="deadbeef", size=3145728).status == UNKNOWN
 
 
 def test_sha1_wins_over_crc_when_both_are_available(snes):
@@ -180,7 +178,10 @@ def test_a_headered_rom_still_verifies(snes):
     body = b"\xA5" * 3145728
     headered = b"\x00" * 512 + body
     crc = f"{zlib.crc32(body) & 0xFFFFFFFF:08x}"
-    dat = parse_dat(NOINTRO.replace("D63ED5F8", crc.upper()).replace("21f3e98df4780ee1c667b84e57d88675", hashlib.md5(body).hexdigest()).replace("da957f0d63d14cb441d215462904d982ec45a7ca", hashlib.sha1(body).hexdigest()))
+    hashes = hash_bytes(body)
+    dat = parse_dat(NOINTRO.replace("D63ED5F8", crc.upper())
+                    .replace("21f3e98df4780ee1c667b84e57d88675", hashes["md5"])
+                    .replace("da957f0d63d14cb441d215462904d982ec45a7ca", hashes["sha1"]))
 
     computed = hash_bytes(headered, suffix=".smc")
     assert computed["size"] == 3145728, "the header is excluded from the size too"
@@ -323,11 +324,11 @@ def test_a_clrmamepro_dat_is_read_not_discarded():
 
 def test_clrmamepro_hashes_are_indexed_for_lookup():
     dat = parse_dat(CMP)
-    name, rom = dat._by_sha1["de5b7b0b1fa3e4e0dcecb0f7f5b8ee2e93a1f92c"]
-    assert name == "Chrono Trigger (USA)"
-    assert rom.size == 4194304
-    assert rom.crc == "2d206bf7", "crc is folded to lowercase like the XML path"
-    assert dat._by_crc[("2d206bf7", 4194304)][0] == "Chrono Trigger (USA)"
+    hit = dat.lookup(sha1="de5b7b0b1fa3e4e0dcecb0f7f5b8ee2e93a1f92c")
+    assert hit.game == "Chrono Trigger (USA)"
+    assert hit.rom.size == 4194304
+    assert hit.rom.crc == "2d206bf7", "crc is folded to lowercase like the XML path"
+    assert dat.lookup(crc="2D206BF7", size=4194304).game == "Chrono Trigger (USA)"
 
 
 def test_clrmamepro_carries_cloneof_so_1g1r_still_works():
@@ -349,3 +350,55 @@ def test_a_rom_line_does_not_end_the_game_block_early():
     """`rom ( ... )` closes on its own line; only a bare `)` ends the block."""
     dat = parse_dat(CMP)
     assert len(dat.games["Chrono Trigger (USA)"].roms) == 1
+
+
+def test_logiqx_clrmamepro_header_element_does_not_route_to_cmp_parser():
+    xml = """<?xml version="1.0"?>
+<datafile><header><name>Real Logiqx</name>
+<clrmamepro forcenodump="required"/></header>
+<game name="Parent (USA)" id="parent"><rom name="p.bin" size="1" crc="aa"/></game>
+<game name="Clone (Europe)" id="clone" cloneofid="parent">
+<rom name="c.bin" size="1" crc="bb"/></game></datafile>"""
+    dat = parse_dat(xml)
+    assert set(dat.games) == {"Parent (USA)", "Clone (Europe)"}
+    assert dat.parent_of("Clone (Europe)") == "Parent (USA)"
+
+
+def test_logiqx_dat_with_a_utf8_bom_is_still_parsed():
+    xml = '\ufeff<?xml version="1.0"?><datafile><header><name>BOM</name></header>' \
+          '<game name="Game"><rom name="g.bin" size="1" crc="aa"/></game></datafile>'
+    assert parse_dat(xml).games["Game"].roms[0].crc == "aa"
+
+
+@pytest.mark.parametrize("fixture", [NOINTRO, CMP])
+@pytest.mark.parametrize("algorithm", ["crc", "md5"])
+@pytest.mark.parametrize("size_known", [False, True])
+def test_weaker_hash_cannot_override_a_conflicting_sha1(fixture, algorithm, size_known):
+    """Parsed publisher checksums must not bless a colliding CRC32 or MD5."""
+    dat = parse_dat(fixture)
+    rom = next(iter(dat.games.values())).roms[0]
+    hashes = {algorithm: getattr(rom, algorithm), "sha1": "f" * 40}
+    if size_known:
+        hashes["size"] = rom.size
+    match = dat.lookup(**hashes)
+    assert match.status == (BAD_DUMP if size_known else UNKNOWN)
+
+
+@pytest.mark.parametrize("fixture", [NOINTRO, CMP])
+@pytest.mark.parametrize("algorithm", ["crc", "md5"])
+def test_weaker_hash_still_works_without_sha1_evidence(fixture, algorithm):
+    """Older DATs or callers without SHA1 retain their checksum fallback."""
+    dat = parse_dat(fixture)
+    rom = next(iter(dat.games.values())).roms[0]
+    assert dat.lookup(**{algorithm: getattr(rom, algorithm), "size": rom.size}).ok
+    without_sha = fixture.replace(rom.sha1, "")
+    assert parse_dat(without_sha).lookup(**{
+        algorithm: getattr(rom, algorithm), "size": rom.size, "sha1": "f" * 40}).ok
+
+
+@pytest.mark.parametrize("fixture", [NOINTRO, CMP])
+def test_actual_sha1_match_wins_over_conflicting_weaker_checksums(fixture):
+    """An exact SHA1 hit remains authoritative before any weak fallback."""
+    dat = parse_dat(fixture)
+    rom = next(iter(dat.games.values())).roms[0]
+    assert dat.lookup(sha1=rom.sha1.upper(), crc="ffffffff", md5="f" * 32).ok

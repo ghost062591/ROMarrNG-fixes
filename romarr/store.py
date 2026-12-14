@@ -17,12 +17,14 @@ service will not start again.
 
 from __future__ import annotations
 
+from collections.abc import Iterable
+
 import copy
 import hashlib
 import json
 import logging
 import os
-import re
+import stat
 import sqlite3
 import tempfile
 import threading
@@ -34,11 +36,41 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 
+from .platforms import by_slug
+
 log = logging.getLogger(__name__)
 
 
+def validate_dat_catalog_platforms(value: Any) -> dict[str, str]:
+    """Validate explicit DAT display-name to canonical ROMarr platform bindings.
+
+    Never infer platforms from a DAT title. Case-equivalent catalog duplicates,
+    malformed names and aliases cannot become a trusted request mapping.
+    """
+    if not isinstance(value, dict) or len(value) > 256:
+        raise ValueError("DAT catalog mappings must be an object with at most 256 entries")
+    out: dict[str, str] = {}
+    seen: set[str] = set()
+    for catalog, slug in value.items():
+        if (not isinstance(catalog, str) or not catalog.strip()
+                or catalog != catalog.strip() or len(catalog) > 256
+                or any(ord(char) < 32 for char in catalog)):
+            raise ValueError("DAT catalog name is empty, malformed, or too long")
+        folded = catalog.casefold()
+        if folded in seen:
+            raise ValueError("Duplicate DAT catalog name; use one mapping per catalog")
+        if not isinstance(slug, str) or not slug or len(slug) > 80:
+            raise ValueError("DAT mapping must use a canonical platform slug")
+        platform = by_slug(slug)
+        if platform is None or platform.slug != slug:
+            raise ValueError("DAT mapping must use an existing canonical platform slug")
+        seen.add(folded)
+        out[catalog] = slug
+    return out
+
+
 class StateUnreadable(RuntimeError):
-    """The state file is there and we are not allowed to read it.
+    """The persisted state could not be safely read or migrated.
 
     Its own class rather than a bare RuntimeError so the entry point can tell
     this apart from a crash and print the fix instead of a traceback.
@@ -79,6 +111,7 @@ class Event:
     # libraries, and for events that never reached one.
     library: str = ""
     at: str = field(default_factory=now_iso)
+    patch: dict = field(default_factory=dict)
 
 
 @dataclass
@@ -95,6 +128,14 @@ class WantedItem:
     # `attempts` it drives the re-search backoff, so a title that has failed
     # for months is retried weekly rather than hourly.
     searched_at: str = ""
+    monitored: bool = True
+    # The parts of a game this request wants ("base", "update", "dlc"), on
+    # platforms whose games have updates and DLC.
+    # Empty means the game itself. See game_packages.normalise_parts.
+    parts: list[str] = field(default_factory=list)
+    # A release group to favour for this game (RetroArr's per-game preferred
+    # group). Empty means no preference.
+    preferred_group: str = ""
 
 
 @dataclass
@@ -137,11 +178,39 @@ class QueueItem:
     # Exact imported destinations for this request, persisted across restarts.
     # Release filenames and console title IDs need not equal the catalog title.
     imported_paths: list[str] = field(default_factory=list)
-    # Download client's id, when available, captured at handoff. History names
-    # often differ from the indexer's release title; old rows fall back to name.
+    # The download client's own id for this job, captured when it was handed
+    # over (SABnzbd's nzo_id). The import sweep matches on this -- or on the
+    # infohash in `release_id` -- before it falls back to the release title,
+    # because a client rarely names a job the way the indexer titled it.
+    # Empty on rows queued before this field existed; those match by name.
     download_id: str = ""
-    # Scope client-generated job IDs; two clients can both report job "1".
-    download_client_id: str = ""
+    # The `romarr_id` of the client row that took the job. A job id is only
+    # unique within one client, so a failure the client reports is matched on
+    # this and `download_id` together. Empty on rows queued before this field
+    # existed; those never match a reported failure and wait for the stall
+    # timeout.
+    download_client: str = ""
+    manual: bool = False
+    file_selection_required: bool = False
+    selected_file: dict = field(default_factory=dict)
+    # The one collection file a client said is missing, kept on the row so
+    # retiring it after a restart still blocks only that file.
+    failure_scope: str = ""
+    retained_torrent_hash: str = ""
+    import_preview: dict = field(default_factory=dict)
+    import_intent: dict = field(default_factory=dict)
+    # The parts the request asked for when this row was grabbed, so an
+    # import that brings only some of them can leave the rest on Wanted.
+    parts: list[str] = field(default_factory=list)
+    # When a client last reported this download waiting its turn or paused
+    # (qBittorrent queuedDL / pausedDL / stoppedDL). The stall timeout runs
+    # from the later of this and `at`, so a torrent that sat in the queue
+    # past the timeout still gets the whole timeout to start once it leaves.
+    waited_at: str = ""
+    # When this row finished importing, so finished rows can be cleared from
+    # the queue after a set time (#548). Empty on rows imported before this
+    # field existed; those age from `at`.
+    imported_at: str = ""
 
 
 @dataclass
@@ -171,14 +240,81 @@ class SeerrRequest:
     selection: dict = field(default_factory=dict)
 
 
+_UPDATE_TOGGLES = ("update_check", "auto_update", "auto_update_plugins")
+
+
+def normalize_legacy_update_toggles(settings: dict[str, Any]) -> list[str]:
+    """Disable ambiguous update flags from older persisted settings."""
+    disabled = []
+    for key in _UPDATE_TOGGLES:
+        if key in settings and not isinstance(settings[key], bool):
+            settings[key] = False
+            disabled.append(key)
+    return disabled
+
+
+def _validate_update_toggles(settings: dict[str, Any]) -> None:
+    """Prevent a truthy non-boolean value from enabling scheduled work."""
+    for key in _UPDATE_TOGGLES:
+        if key in settings and not isinstance(settings[key], bool):
+            raise ValueError(f"{key} must be true or false")
+
+
 # Defaults are spelled out here rather than scattered through the UI so a fresh
 # install and a configured one disagree about nothing.
 DEFAULT_SETTINGS: dict[str, Any] = {
+    # The built-in chat agent (romarr/chat_agent.py): provider, model and a
+    # masked API key. Written only through /api/v1/chat/config.
+    "chat_agent": {},
+    # Built-in plugins (romarr/builtin_plugins.py): slug -> on/off. Written
+    # through /api/v1/plugins/builtin/toggle.
+    "builtin_plugins": {},
+    # Handheld Sync (romarr/handheld_sync.py): projections folder and an
+    # optional RomM address. Its passwords and tokens live in a 0600 file
+    # beside romarr.json, never here.
+    "handheld_sync": {},
+    "soundtrack_sources": "zophar,archive",
+    "music_library_root": "",
     # How a friend's server reaches this one, e.g. https://romarr.example.com.
     # Peering is the only feature that needs ROMarr to know its own address:
     # an invitation carries it, and without one the friend who redeems the
     # invitation has nowhere to call back to.
     "public_url": "",
+    # Optional host-side FlareSolverr base URL (e.g. http://localhost:8191)
+    # used by ROM Hub's broker/downloader when an allowed HTTPS source answers
+    # with a Cloudflare challenge. Never passed to untrusted plugin code.
+    "flaresolverr_url": "",
+    # Extra git forges plugins may be installed from, comma separated. They
+    # add to catalogue.DEFAULT_ALLOWED_HOSTS; they never replace it.
+    "plugin_hosts": "",
+    "romm_public_url": "",
+    # --- OpenID Connect sign-in (Authentik or any OIDC IdP) ---
+    # Off until an issuer + client id exist. Distinct from forward-auth SSO
+    # (sso.py), which believes a reverse proxy's headers; this makes ROMarr
+    # the relying party in a real authorization-code + PKCE flow with a
+    # "Sign in" button on the login page.
+    "oidc_enabled": False,
+    "oidc_issuer": "",              # e.g. https://authentik.moveweight.com/application/o/romarr/
+    "oidc_client_id": "",
+    "oidc_scopes": "openid profile email",
+    "oidc_display_name": "SSO",     # the button label
+    "oidc_required_group": "",      # empty = any authenticated user
+    "oidc_allowed_emails": [],      # empty = no email allowlist
+    # Optional manual endpoints; blank = use the issuer's discovery document.
+    "oidc_authorize_url": "",
+    "oidc_token_url": "",
+    "oidc_jwks_uri": "",
+    "oidc_userinfo_url": "",
+    # Signature verification. On by default; only turn off for a local http
+    # IdP you cannot give ROMarr a JWKS for, and know what that means.
+    "oidc_verify_signature": True,
+    # Confidential-client secret, if the IdP issued one. Underscore prefix
+    # marks it a credential so it is masked out of any settings response.
+    "_oidc_client_secret": "",
+    # A GitHub token for ROM Hub's GitHub API reads (plugin listings of
+    # releases, cores, cheats, thumbnails). A token with no scopes is enough.
+    # Write-only, like the OIDC secret: never returned by the settings API.
+    "_github_token": "",
     # Read ROM hashes from the library server so netplay can match on bytes.
     # Daily and at startup; off only if you never want the traffic.
     "hash_index": True,
@@ -223,36 +359,99 @@ DEFAULT_SETTINGS: dict[str, Any] = {
     # reload_dats when saved from the UI, so the setting acts rather than
     # just sits.
     "dat_path": "",
+    "decompress_path": "",
+    # Explicit, optional DAT header-name -> canonical platform slug associations.
+    # No automatic request-aware import reads these mappings yet (Part 2).
+    "dat_catalog_platforms": {},
     # Directory shape ROMs are filed in, matching the library server's own
     # setting. "flat" is <root>/<platform>/<rom> (RomM "Structure A"); "nested"
     # is <root>/<platform>/roms/<rom> (RomM "Structure B"). Overridable per
     # library on the Libraries page; this is the default for the primary one.
     "library_layout": "flat",
+    # Optional per-platform folder name overrides (e.g. {"win": "Windows",
+    # "ps2": "PlayStation 2"}) for libraries that use human-readable or
+    # custom directory names instead of RomM's canonical filesystem slugs.
+    "platform_folders": {},
     # What to do with English fan translations in a 1G1R set:
     # exclude | fill | prefer | keep_both. See collections.TRANSLATION_POLICIES.
     # keep_both files the translation in the platform's Translations subfolder.
     "translation_policy": "exclude",
-    # Optional https URL of a JSON patch catalogue (see docs/patch-catalogue.md).
-    # Empty means only the local patch-catalog.d folder is read.
-    "patch_catalog_url": "",
     # Which fan-translation languages the policy accepts. "en" preserves the
     # historical English-only behaviour; operators select their own codes
     # under Settings -> Media Management.
     "translation_langs": ["en"],
+    # Ordered preferred game languages for language-aware 1G1R filtering
+    # (e.g. ["fr", "en"]). Empty preserves region-only 1G1R behaviour.
+    "preferred_languages": [],
     # "prefer" keeps a title even when no dump matches the region list (the
     # historical fallback); "strict" treats the list as an allowlist.
     "region_mode": "prefer",
     "rename_on_import": True,
+    # Refuse a completed download on a cartridge platform when a DAT for that
+    # platform is loaded and the bytes match none of it (#505). Disc sets and
+    # arcade romsets keep importing unverified, where exact matching is not
+    # always possible; platforms with no DAT loaded are never gated.
+    "import_require_verified": True,
+    "prefer_hardlinks": False,
+    "switch_attach_extras": True,   # file Switch updates/DLC in <game>/update|dlc
+    # Compress each imported Switch .nsp to .nsz through the
+    # configured Compressatorium (see switch_compress). Off by default: it
+    # needs the service and the operator's prod.keys mounted into it.
+    "compress_switch_imports": False,
+    # Also compress .xci to .xcz. Separate and off by default: Compressatorium
+    # rarely rebuilds an XCI byte for byte, so most XCI jobs fail their
+    # round-trip and keep the original.
+    "compress_switch_xci": False,
+    # "<solid|block>:<level>", level 1-22. An .xci is always sent as block.
+    "nsz_compression": "block:18",
+    # Turn each imported Switch .nsz into an .nsp with ROMarr's built-in
+    # converter (switch_nsz), for players that cannot read NSZ. Needs no keys.
+    # Off by default, and never on together with compress_switch_imports.
+    "decompress_switch_imports": False,
+    # The operator's own prod.keys (a file or the folder holding it), used only
+    # by the external nsz tool for NSP to NSZ and XCI/XCZ. ROMarr ships, fetches
+    # and copies no keys; "" means none set.
+    "switch_keys_path": "",
+    "keep_update_versions": 0,      # update_retention.py: 0 keeps every update
+    "ui_language": "",              # i18n.py: "" follows the browser
+    "lancache_steam_prefill": "",   # lancache.py: path to SteamPrefill; "" is off
+    "lancache_epic_prefill": "",    # lancache.py: path to EpicPrefill; "" is off
+    "lancache_battlenet_prefill": "",  # lancache.py: path to BattleNetPrefill; "" is off
+    "lancache_prefill_interval_hours": 0,  # 0 = manual only
+    "lancache_prefill_mode": "selected",
+    "lancache_prefill_os": "windows",
+    "nexus_mods_api_key": "",  # nexus_mods.py: the user's own key; "" turns trending mods off
+    "lancache_address": "",   # lancache.py: the cache's IP, for the DNS check; "" = any private address
+    "game_package_folders": True,   # RomM libraries: base/update/DLC in <Title>/, update/, dlc/
+    "retain_downloads_after_import": True,
     "overwrite_existing": False,
     # Profile: for ROMs the meaningful axis is region and revision, not
     # bitrate -- this is the games equivalent of a quality profile.
     "preferred_regions": ["USA", "World", "Europe", "Japan"],
+    "region_scores": {},
     "allow_beta": False,
     "allow_rom_hacks": False,
-    # Acquisition
+    # Acquisition & release profiles (global and per-system).
+    # 0 defers max_size_mb to each platform's native medium ceiling (`Platform.max_size`).
     "min_seeders": 1,
-    "max_size_mb": 8192,
-    "protocol": "torrent",       # torrent | usenet
+    # Usenet: refuse posts younger than N minutes (propagation) and older
+    # than N days (the news server's retention). 0 turns either off.
+    "preferred_protocol": "auto",
+    "usenet_minimum_age_minutes": 0,
+    "usenet_retention_days": 0,
+    "min_size_mb": 0,
+    "max_size_mb": 0,
+    "size_preference": "auto",       # auto | smaller | larger | none
+    "size_weight": 0,
+    "preferred_terms": [],
+    "excluded_terms": [],
+    "required_terms": [],
+    "ignored_dlc": [],
+    "video_standard": "",
+    "video_standard_strict": False,
+    "preferred_formats": {},
+    "platform_profiles": {},         # slug -> {min_size_mb, max_size_mb, ...}
+    "protocol": "torrent",       # Legacy settings API key. Grabs use the release protocol.
     # Remote path mappings, the same concept Radarr and Sonarr expose.
     #
     # A download client reports the path it sees. When the client and this
@@ -271,9 +470,17 @@ DEFAULT_SETTINGS: dict[str, Any] = {
     # entry keeps a ledger of what it already added, so a list re-syncing
     # never resurrects a title that was acquired and fulfilled.
     "import_lists": [],
-    # Saved source/platform/filter definitions for the Lists catalog browser.
-    # These are membership views only; saving one never creates Wanted rows.
-    "catalog_lists": [],
+    "discover_saved_filters": [],   # see discover_saved.py
+    # 0.15.0 (#580, #582, #583, #585). Each is off or blank until the
+    # operator sets it, so an upgrade changes nothing on its own.
+    "auto_play_time": False,   # keep locally observed game time in the journal
+    "discord_presence_enabled": False,  # show the game ROMarr launched in Discord
+    "discord_presence_client_id": "",   # your Discord application ID (digits); needed to show presence
+    "redis_url": "",                    # redis://host:6379/0 to share caches between instances
+    "redis_password": "",
+    "share_stats_with_friends": False,  # let confirmed friends see the stats summary
+    "custom_themes": [],            # see ui_themes.py
+    "owned_devices": [],
     "list_sync_interval_hours": 6,
     # Download clients and indexers, each a list of stored configurations.
     #
@@ -287,6 +494,24 @@ DEFAULT_SETTINGS: dict[str, Any] = {
     # Behaviour
     "auto_import": True,
     "rescan_after_import": True,
+    "reconcile_after_import": True,
+    # Scan every finished download with ClamAV before it is imported (see
+    # clamav.py). The address is clamd's: tcp://host:3310, or a socket path.
+    "clamav_enabled": False,
+    "clamav_address": "",
+    "scanner_defender_enabled": False,
+    "scanner_mwm_enabled": False,
+    "scanner_mwm_url": "",
+    "scanner_vt_enabled": False,
+    # Scan what an archive unpacks to, as well as the archive itself, before
+    # it is published. Hash-based and some local scanners never look inside
+    # a 7z or RAR, so the extracted files are the bytes that matter.
+    "scan_extracted_files": True,
+    # Unpack FitGirl and DODI PC repacks into a game folder before import,
+    # with innoextract and bsdtar, never by running the installer. Off by
+    # default, and only ever used with a malware scanner turned on (see
+    # repack_unpack.py). A repack that cannot be unpacked imports as before.
+    "unpack_pc_repacks": False,
     # Failed download handling, the same idea Radarr and Sonarr have: a
     # release that could not be downloaded is not one to choose again. When
     # on, a download that the client refused, that finished with no ROMs in
@@ -294,11 +519,21 @@ DEFAULT_SETTINGS: dict[str, Any] = {
     # is grabbed in its place. Without this the next missing/RSS sweep re-runs
     # the same scorer over the same results and picks the same dead file.
     "blocklist_failed_downloads": True,
+    # When on, retired/blocklisted failed downloads are removed from the
+    # Activity queue automatically once logged to History and returned to Wanted.
+    "auto_clear_failed_queue": True,
+    # Hours an imported row stays in the queue before it is cleared
+    # automatically (#548). 0 keeps imported rows until cleared by hand.
+    "auto_clear_imported_queue_hours": 0,
     # How long a grabbed download may sit without finishing before it counts
     # as stalled, in minutes. 0 disables stall detection entirely, leaving
     # only outright failures to be retired. Generous by default: a large disc
     # image on a thin swarm is slow, not dead.
     "stalled_timeout_minutes": 180,
+    "collection_batch_interval_minutes": 10,
+    # Maximum number of rows kept in the Activity queue (50-50,000). Failed
+    # entries are trimmed before active downloads when the cap is reached.
+    "max_queue": 500,
     # The clock. Zero disables a job; the scheduler reads these live, so a
     # change applies at the next tick without a restart.
     #
@@ -310,10 +545,33 @@ DEFAULT_SETTINGS: dict[str, Any] = {
     "auto_import_interval_minutes": 1,
     "search_missing_interval_hours": 12,
     "rss_sync_interval_minutes": 60,
-    # Whether to ask github.com once a day if a newer ROMarr exists. Checking
-    # is the whole feature -- nothing is ever downloaded or applied.
+    # Whether to ask github.com once a day if a newer ROMarr exists.
     "update_check": True,
+    # Whether the daily check also APPLIES the update (git installs only; a
+    # container cannot update itself and will say so). Off by default: an
+    # appliance that reboots itself should be one the operator asked for.
+    "auto_update": False,
+    # "stable" follows release tags; "nightly" follows origin/main.
+    "update_channel": "stable",
+    # Whether the daily check also refreshes ROM Hub plugins from their own
+    # git sources. Each plugin's source and ref are what `plugin install`
+    # already recorded, so this re-runs that install to the latest commit.
+    "auto_update_plugins": False,
 }
+
+
+@dataclass(frozen=True)
+class SwitchCompressionJob:
+    """A Switch compression submission that can outlive ROMarr."""
+
+    source: str
+    platform: str
+    game: str
+    endpoint: str
+    job_id: str = ""
+    previous_ids: tuple[str, ...] = ()
+    library_root: str = ""
+    library_id: str = ""
 
 
 class Store:
@@ -323,15 +581,129 @@ class Store:
     MAX_EVENTS = 2000
 
     # The queue is live state, not a log: rows leave it when they import or
-    # are cleared. The cap is a backstop against a runaway sweep filling the
-    # state file, not an expected working size.
+    # are cleared. The cap defaults to 500 and is configurable via settings
+    # (`max_queue`, between MIN_QUEUE and MAX_QUEUE_LIMIT).
     MAX_QUEUE = 500
-    MAX_SEERR_REQUESTS = 1000
-    MAX_OPERATION_RESULTS = 20_000
+    MIN_QUEUE = 50
+    MAX_QUEUE_LIMIT = 50_000
+    MAX_SEERR_REQUESTS = 1_000
 
-    def __init__(self, path: str | Path):
+    @classmethod
+    def parse_max_queue(cls, value: Any) -> int:
+        """Validate a user-supplied max_queue setting."""
+        if isinstance(value, bool):
+            raise ValueError(
+                f"max_queue must be a whole number between {cls.MIN_QUEUE} and {cls.MAX_QUEUE_LIMIT}"
+            )
+        try:
+            parsed = int(str(value).strip()) if isinstance(value, str) else int(value)
+        except (TypeError, ValueError) as exc:
+            raise ValueError(
+                f"max_queue must be a whole number between {cls.MIN_QUEUE} and {cls.MAX_QUEUE_LIMIT}"
+            ) from exc
+        if isinstance(value, float) and not value.is_integer():
+            raise ValueError(
+                f"max_queue must be a whole number between {cls.MIN_QUEUE} and {cls.MAX_QUEUE_LIMIT}"
+            )
+        if not (cls.MIN_QUEUE <= parsed <= cls.MAX_QUEUE_LIMIT):
+            raise ValueError(
+                f"max_queue must be between {cls.MIN_QUEUE} and {cls.MAX_QUEUE_LIMIT}"
+            )
+        return parsed
+
+    @property
+    def queue_limit(self) -> int:
+        raw = self.settings.get("max_queue", self.MAX_QUEUE)
+        try:
+            return self.parse_max_queue(raw)
+        except ValueError:
+            return self.MAX_QUEUE
+
+    #: Rows that are finished with; anything else is still being worked on.
+    TERMINAL_QUEUE_STATES = ("failed", "import-failed", "imported")
+
+    @property
+    def queue_active(self) -> int:
+        """Rows still downloading, waiting or awaiting import."""
+        with self._lock:
+            return sum(1 for q in self.queue if q.state not in self.TERMINAL_QUEUE_STATES)
+
+    def widget_counts(self) -> dict:
+        """Read dashboard scalars from one in-memory snapshot."""
+        with self._lock:
+            queued = failed = 0
+            for row in self.queue:
+                if row.state in ("failed", "import-failed"):
+                    failed += 1
+                elif row.state not in self.TERMINAL_QUEUE_STATES:
+                    queued += 1
+            last_import = next(
+                (event.at for event in reversed(self.events) if event.kind == "imported"),
+                None,
+            )
+            return {"wanted": len(self.wanted), "queued": queued, "failed": failed,
+                    "last_import": last_import}
+
+    @property
+    def queue_room(self) -> int:
+        """How many more downloads fit under the queue cap."""
+        return max(0, self.queue_limit - self.queue_active)
+
+    def _trim_queue_locked(self, *, allow_active: bool = False) -> None:
+        """Bring the queue down to the cap by dropping finished rows only.
+
+        Failed rows go first, then imported ones, oldest first. A row that is
+        still downloading is never dropped: it is the only record of which
+        game a finished download belongs to, and dropping it left finished
+        downloads in the client that nothing ever imported, an invisible
+        backlog once a large collection set filled the queue. Grabs that
+        respect the cap (collection sets) wait for room instead.
+        """
+        limit = self.queue_limit
+        excess = len(self.queue) - limit
+        if excess <= 0:
+            return
+        drop_indices: set[int] = set()
+        for states in (("failed", "import-failed"), ("imported",)):
+            for idx, row in enumerate(self.queue):
+                if len(drop_indices) >= excess:
+                    break
+                if row.state in states:
+                    drop_indices.add(idx)
+        if drop_indices:
+            self.queue = [row for idx, row in enumerate(self.queue) if idx not in drop_indices]
+        # Last resort so the file can never grow without bound: past the
+        # hard ceiling, the oldest rows go whatever their state.
+        if len(self.queue) > self.MAX_QUEUE_LIMIT:
+            self.queue = self.queue[-self.MAX_QUEUE_LIMIT:]
+
+    def __init__(self, path: str | Path, database: Any = "env", *, env=None):
         self.path = Path(path)
         self._lock = threading.RLock()
+        env = os.environ if env is None else env
+        from .state_crypto import StateCryptoError, from_env as state_crypto_from_env
+        try:
+            self.state_crypto, self._allow_state_migration = state_crypto_from_env(env, self.path)
+        except StateCryptoError as err:
+            raise StateUnreadable(str(err)) from None
+        # ROMARR_DATABASE_URL moves the same document into SQLite, Postgres or
+        # MariaDB (see state_db.py). "env" reads that variable; None forces
+        # the file; tests pass a StateDatabase directly.
+        if database == "env":
+            from .state_db import from_env
+            database = from_env(env)
+        self.database = database
+        metadata_path = self.path.with_name(self.path.stem + "-metadata.sqlite3")
+        metadata_path.parent.mkdir(parents=True, exist_ok=True)
+        self._metadata_db = sqlite3.connect(
+            metadata_path, timeout=10, check_same_thread=False
+        )
+        self._metadata_db.execute("PRAGMA synchronous=FULL")
+        self._metadata_db.execute(
+            "CREATE TABLE IF NOT EXISTS library_metadata "
+            "(key TEXT PRIMARY KEY, payload TEXT NOT NULL)"
+        )
+        self._metadata_db.commit()
         # Deep, not shallow. DEFAULT_SETTINGS holds mutable lists
         # (download_clients, indexers, preferred_regions); a shallow copy hands
         # every Store the *same* list objects, so appending a client in one
@@ -342,183 +714,306 @@ class Store:
         self.wanted: list[WantedItem] = []
         self.queue: list[QueueItem] = []
         self.seerr_requests: list[SeerrRequest] = []
-        # Idempotency receipts for cross-file outbox operations. These are
-        # persisted in the same JSON replacement as the Wanted mutation, so a
-        # replay after a crash can tell whether the Store side already landed.
-        self.operation_results: dict[str, dict] = {}
-        self.metadata_path = self.path.with_name(
-            self.path.stem + ".library-metadata.sqlite3")
-        self.metadata_path.parent.mkdir(parents=True, exist_ok=True)
-        self._metadata_db = sqlite3.connect(
-            str(self.metadata_path), timeout=10, check_same_thread=False)
-        self._metadata_db.execute("PRAGMA synchronous=FULL")
-        self._metadata_db.execute(
-            "CREATE TABLE IF NOT EXISTS library_metadata ("
-            "key TEXT PRIMARY KEY, payload TEXT NOT NULL)")
-        self._metadata_db.commit()
+        self._switch_compression: dict[str, SwitchCompressionJob] = {}
         self.load()
-        self._durable = self._snapshot()
 
     # -- persistence -------------------------------------------------------
 
+    def _database_text(self) -> str | None:
+        """Read the database without adopting defaults on a connection error."""
+        from .state_db import DatabaseUnavailable
+        try:
+            return self.database.read()
+        except DatabaseUnavailable:
+            raise
+        except Exception as err:  # noqa: BLE001 - drivers share no base class
+            raise StateUnreadable(
+                f"the state database could not be read ({type(err).__name__}); "
+                "starting from defaults would overwrite it. Fix the database "
+                "connection and start ROMarr again.") from None
+
+    def _file_text(self) -> str | None:
+        """Read state without adopting a symlink, hardlink or special file in protected mode."""
+        if self.state_crypto is None:
+            return self.path.read_text(encoding="utf-8") if self.path.exists() else None
+        try:
+            fd = os.open(self.path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        except FileNotFoundError:
+            return None
+        except OSError:
+            raise StateUnreadable("Cannot safely open protected state. Use a regular state file, not a symlink.") from None
+        with os.fdopen(fd, "r", encoding="utf-8") as source:
+            info = os.fstat(source.fileno())
+            if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+                raise StateUnreadable("Protected state must be a regular file with no hardlinks.")
+            return source.read()
+
+    def _read_text(self) -> tuple[str | None, bool]:
+        """Read persisted text; mark a filesystem snapshot that may seed an empty DB."""
+        if self.database is not None:
+            text = self._database_text()
+            if text is not None:
+                return text, False
+        text = self._file_text()
+        return text, text is not None and self.database is not None
+
+    def _write_state(self, document: str | dict, *, sync: bool = False) -> None:
+        """Replace persisted state atomically; never stage plaintext when protected."""
+        if self.database is not None:
+            try:
+                text = json.dumps(document, indent=1) if isinstance(document, dict) else document
+                self.database.write(text)
+            except Exception as err:  # noqa: BLE001 - drivers share no base class
+                raise OSError(f"state database write failed: {type(err).__name__}") from None
+            return
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        fd, tmp = tempfile.mkstemp(dir=self.path.parent, prefix=".romarr-", suffix=".tmp")
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as out:
+                if isinstance(document, dict):
+                    json.dump(document, out, indent=1)
+                else:
+                    out.write(document)
+                if sync:
+                    out.flush()
+                    os.fsync(out.fileno())
+            os.replace(tmp, self.path)
+            tmp = None
+            if sync:
+                dir_fd = os.open(self.path.parent, os.O_RDONLY | os.O_DIRECTORY)
+                try:
+                    os.fsync(dir_fd)
+                finally:
+                    os.close(dir_fd)
+        finally:
+            if tmp is not None:
+                try:
+                    os.unlink(tmp)
+                except OSError:
+                    pass
+
+    def encrypted_snapshot(self) -> str | None:
+        """Return the authenticated ciphertext actually persisted, never a legacy file fallback."""
+        if self.state_crypto is None:
+            raise StateUnreadable("Encrypted state is not enabled.")
+        with self._lock:
+            text = self._database_text() if self.database is not None else self._file_text()
+            if text is not None:
+                try:
+                    self.state_crypto.open(json.loads(text))
+                except ValueError:
+                    raise StateUnreadable("Cannot authenticate the persisted snapshot; no backup was written.") from None
+            return text
+
     def load(self) -> None:
-        if not self.path.exists():
+        """Load authenticated state or deliberately migrate one validated local JSON file."""
+        from .state_crypto import StateCryptoError
+        try:
+            text, seed_db = self._read_text()
+        except (OSError, UnicodeError):
+            raise StateUnreadable(
+                f"{self.path} exists but cannot be read. Starting from defaults would "
+                "overwrite the API key, password hash and request history and could "
+                "leave the install unclaimed. Fix the ownership or permissions and "
+                "start ROMarr again."
+            ) from None
+        if text is None:
             return
         try:
-            text = self.path.read_text(encoding="utf-8")
-        except (OSError, UnicodeError) as err:
-            # Unreadable and unparseable used to share this handler, and they
-            # are not the same failure. A file we cannot read is one that is
-            # intact and belongs to somebody else -- typically a root-owned
-            # romarr.json under a container running as PUID. Starting from
-            # defaults recovers nothing there; it destroys. The next save
-            # replaces the API key, the password hash and the whole history,
-            # and the install comes back unclaimed, so whoever reaches the port
-            # next gets to set the password. Refusing to start costs an outage
-            # and loses nothing.
-            raise StateUnreadable(
-                f"{self.path} exists but cannot be read ({err}). This file "
-                "holds the API key, the password hash and the request "
-                "history; starting from defaults would overwrite it and leave "
-                "the install unclaimed. Fix the ownership or permissions -- in "
-                "Docker, PUID/PGID must own /config and everything inside it "
-                "-- and start ROMarr again."
-            ) from err
-        try:
             raw = json.loads(text)
-        except (json.JSONDecodeError, UnicodeError) as err:
-            raise StateUnreadable(f"{self.path} contains invalid state; preserve it and restore a valid backup") from err
-        if not isinstance(raw, dict) or not isinstance(raw.get("settings", {}), dict):
-            raise StateUnreadable(f"{self.path} has an invalid state schema")
-        try:
-            validate_settings(raw.get("settings", {}), DEFAULT_SETTINGS)
-        except ValueError as err:
-            raise StateUnreadable(f"{self.path} has invalid settings: {err}") from err
-        migrated_integration_requests = False
-        legacy_library_metadata = {}
+        except json.JSONDecodeError as err:
+            if self.state_crypto is not None or text.lstrip().startswith('["romarr-state-'):
+                raise StateUnreadable("Stored ROMarr state is damaged; restore an intact backup.") from None
+            # Preserve the existing recovery behaviour for legacy plaintext installations.
+            log.warning("could not read %s (%s); starting from defaults", self.path, err)
+            return
+        migrate = False
+        if isinstance(raw, list):
+            if self.state_crypto is None:
+                raise StateUnreadable("Encrypted ROMarr data requires ROMARR_ENCRYPT_STATE=1 and the original key.")
+            try:
+                raw = json.loads(self.state_crypto.open(raw))
+            except (StateCryptoError, json.JSONDecodeError):
+                raise StateUnreadable(
+                    "Cannot authenticate or decode encrypted state; restore the original key "
+                    "and an intact backup.") from None
+        elif self.state_crypto is not None:
+            if self.database is not None:
+                raise StateUnreadable(
+                    "ROMarr will not migrate a plaintext database in place. Use a fresh database "
+                    "and an authenticated encrypted JSON snapshot; old databases and their backups may retain plaintext.")
+            if not self._allow_state_migration:
+                raise StateUnreadable(
+                    "Plaintext state was not changed. After securing a rollback copy, set "
+                    "ROMARR_MIGRATE_PLAINTEXT_STATE=1 for one startup to encrypt it.")
+            migrate = True
+        if not isinstance(raw, dict) or (self.state_crypto is not None
+                                        and not isinstance(raw.get("settings"), dict)):
+            raise StateUnreadable("Stored ROMarr state does not have a valid settings document.")
         with self._lock:
-            stored_settings = dict(raw.get("settings") or {})
-            legacy_library_metadata = stored_settings.pop("library_metadata", {})
-            # Merged rather than replaced, so a setting added in a later
-            # version has its default instead of being absent.
-            self.settings = {**copy.deepcopy(DEFAULT_SETTINGS), **stored_settings}
-            self.events = _rows(raw.get("events"), Event)
-            self.wanted = _rows(raw.get("wanted"), WantedItem)
-            # Absent in files written before the queue was persisted, which is
-            # simply an empty queue -- the same thing those installs had after
-            # every restart anyway.
-            self.queue = _rows(raw.get("queue"), QueueItem)
-            requests_by_id = {
-                row.external_request_id: row
-                for row in _rows(raw.get("seerr_requests"), SeerrRequest)
-            }
-            legacy_requests = self.settings.get("integration_requests")
-            if isinstance(legacy_requests, list):
-                # Upstream ROMarr 1.0 stored these rows inside settings under
-                # `integration_requests`; ROMarrNG stores them at the top
-                # level. Import them before dropping the legacy setting so an
-                # existing install keeps its request and resume state.
-                for item in legacy_requests:
-                    if not isinstance(item, dict):
-                        continue
-                    external_id = str(
-                        item.get("id") or item.get("external_request_id") or ""
-                    ).strip()
-                    platform = str(item.get("platform") or "").strip()
-                    game = str(item.get("game") or item.get("name") or "").strip()
-                    if not external_id or not platform or not game:
-                        continue
-                    updated_at = str(item.get("updated_at")
-                                     or item.get("created_at") or now_iso())
-                    status = str(item.get("status") or "accepted")
-                    if status in ("accepted", "requested"):
-                        status = "searching"
-                    try:
-                        catalog_id = int(item.get("catalog_id") or 0)
-                        platform_id = int(item.get("platform_id") or 0)
-                    except (TypeError, ValueError):
-                        catalog_id = platform_id = 0
-                    assets = item.get("assets")
-                    migrated = SeerrRequest(
-                        external_request_id=external_id,
-                        game=game,
-                        platform=platform,
-                        catalog_provider=str(item.get("catalog_provider") or ""),
-                        catalog_id=catalog_id,
-                        catalog_key=str(item.get("catalog_key") or ""),
-                        platform_id=platform_id,
-                        status=status,
-                        error=str(item.get("error") or ""),
-                        updated_at=updated_at,
-                        created_at=str(item.get("created_at") or updated_at),
-                        assets=([str(path) for path in assets
-                                 if isinstance(path, str)]
-                                if isinstance(assets, list) else []),
-                    )
-                    current = requests_by_id.get(external_id)
-                    if current is None or migrated.updated_at > current.updated_at:
-                        requests_by_id[external_id] = migrated
-                self.settings.pop("integration_requests", None)
-                migrated_integration_requests = True
-            self.seerr_requests = list(requests_by_id.values())
-            raw_results = raw.get("operation_results") or {}
-            if isinstance(raw_results, dict):
-                self.operation_results = {
-                    str(key): dict(value) for key, value in raw_results.items()
-                    if isinstance(key, str) and isinstance(value, dict)
-                }
-        migrated_metadata = self.restore_library_metadata(legacy_library_metadata)
-        if migrated_integration_requests or migrated_metadata:
-            # Persist the converted rows once, atomically, so later starts no
-            # longer depend on the legacy settings representation.
-            self.save()
+            settings = {**copy.deepcopy(DEFAULT_SETTINGS), **(raw.get("settings") or {})}
+            for key in normalize_legacy_update_toggles(settings):
+                log.warning("Invalid stored setting %s; disabled it", key)
+            events = _rows(raw.get("events"), Event)
+            wanted = _rows(raw.get("wanted"), WantedItem)
+            queue = _rows(raw.get("queue"), QueueItem)
+            switch = {job.source: job for job in _rows(raw.get("switch_compression"), SwitchCompressionJob)}
+            if migrate or seed_db:
+                try:
+                    stored = json.dumps(self.state_crypto.seal(text)) if migrate else text
+                    self._write_state(stored, sync=migrate)
+                except (OSError, StateCryptoError):
+                    raise StateUnreadable("State conversion could not be committed; check storage before starting ROMarr again.") from None
+                if migrate:
+                    log.warning("Encrypted the local state file. Secure or retire older plaintext backups separately.")
+                else:
+                    log.warning("Copied validated state into the database; the original file is retained.")
+            self.settings, self.events, self.wanted, self.queue = settings, events, wanted, queue
+            self._switch_compression = switch
 
-    def _snapshot(self):
-        return copy.deepcopy({"settings": self.settings, "events": self.events,
-                              "wanted": self.wanted, "queue": self.queue,
-                              "seerr_requests": self.seerr_requests})
-
-    def save(self) -> None:
+    def save(self, *, raise_on_error: bool = False) -> None:
+        """Write a snapshot atomically while holding the Store lock."""
         with self._lock:
             payload = {
                 "settings": self.settings,
                 "events": [asdict(e) for e in self.events[-self.MAX_EVENTS:]],
                 "wanted": [asdict(w) for w in self.wanted],
-                "queue": [asdict(q) for q in self.queue[-self.MAX_QUEUE:]],
-                "seerr_requests": [asdict(row) for row in self.seerr_requests],
-                "operation_results": self.operation_results,
+                "queue": [asdict(q) for q in self.queue],
+                "switch_compression": [asdict(j) for j in self._switch_compression.values()],
             }
             try:
-                write_json(self.path, payload)
-            except Exception as exc:
-                if getattr(exc, "committed", False):
-                    self._durable = self._snapshot()
-                else:
-                    for key, value in getattr(self, "_durable", {}).items():
-                        setattr(self, key, copy.deepcopy(value))
-                raise
-            self._durable = self._snapshot()
+                document = (json.dumps(self.state_crypto.seal(json.dumps(payload, indent=1)))
+                            if self.state_crypto is not None else payload)
+                self._write_state(document, sync=self.state_crypto is not None)
+            except OSError as err:
+                log.warning("Could not write ROMarr state (%s)", type(err).__name__)
+                if raise_on_error:
+                    raise
 
-    def replace_settings(self, settings: dict) -> dict:
-        validate_settings(settings, DEFAULT_SETTINGS)
+    def game_manual(self, key: str) -> dict:
+        """Read the single manual reference bound to a library game."""
         with self._lock:
-            previous = self.settings
-            self.settings = copy.deepcopy(settings)
+            table = self.settings.get("_game_manuals")
+            row = table.get(key) if isinstance(table, dict) else None
+            return dict(row) if isinstance(row, dict) else {}
+
+    def set_game_manual(self, key: str, value: dict) -> None:
+        """Durably replace or clear a single game manual reference."""
+        with self._lock:
+            previous = self.settings.get("_game_manuals")
+            changed = dict(previous) if isinstance(previous, dict) else {}
+            if value:
+                changed[key] = dict(value)
+            else:
+                changed.pop(key, None)
+            self.settings["_game_manuals"] = changed
             try:
-                self.save()
-            except Exception as exc:
-                if not getattr(exc, "committed", False):
-                    self.settings = previous
+                self.save(raise_on_error=True)
+            except OSError:
+                if previous is None:
+                    self.settings.pop("_game_manuals", None)
+                else:
+                    self.settings["_game_manuals"] = previous
                 raise
-            return copy.deepcopy(self.settings)
+
+    def item_tags(self) -> dict[str, list[str]]:
+        """Take a snapshot for a whole page, filter, or export."""
+        with self._lock:
+            return {key: list(value) for key, value in
+                    (self.settings.get("_tags") or {}).items()}
+
+    def item_tags_for(self, item_id: str) -> list[str]:
+        with self._lock:
+            return list((self.settings.get("_tags") or {}).get(item_id) or ())
+
+    def update_item_tags(self, item_ids: list[str], add=None, remove=None) -> dict[str, list[str]]:
+        """Persist a whole selection atomically, or leave it unchanged."""
+        from .upgrade import merge_tags
+
+        with self._lock:
+            previous = self.settings.get("_tags")
+            tags = dict(previous or {})
+            updated = {}
+            for key in dict.fromkeys(item_ids):
+                result = merge_tags(tags.get(key), add, remove)
+                if result:
+                    tags[key] = result
+                else:
+                    tags.pop(key, None)
+                updated[key] = result
+            if tags == (previous or {}):
+                return updated
+            self.settings["_tags"] = tags
+            try:
+                self.save(raise_on_error=True)
+            except OSError:
+                if previous is None:
+                    self.settings.pop("_tags", None)
+                else:
+                    self.settings["_tags"] = previous
+                raise
+            return updated
+
+    def track_switch_compression(self, job: SwitchCompressionJob) -> None:
+        """Persist the conversion before the service may remove the source."""
+        with self._lock:
+            previous = self._switch_compression.get(job.source)
+            self._switch_compression[job.source] = job
+            try:
+                # Before submitting, a durable snapshot is required. After
+                # acknowledgement, keep the ID in memory even if saving fails.
+                self.save(raise_on_error=not job.job_id)
+            except OSError:
+                if previous is None:
+                    self._switch_compression.pop(job.source, None)
+                else:
+                    self._switch_compression[job.source] = previous
+                raise
+
+    def switch_compression_job(self, source: str) -> SwitchCompressionJob | None:
+        """Read the currently tracked job for an imported path."""
+        with self._lock:
+            return self._switch_compression.get(source)
+
+    def pending_switch_compression(self) -> tuple[SwitchCompressionJob, ...]:
+        """Return tracked conversion jobs without exposing the mutable store."""
+        with self._lock:
+            return tuple(self._switch_compression.values())
+
+    def finish_switch_compression(self, event: Event, source: str, output: str, *, job_id: str) -> bool:
+        """Replace existing references and retire only the matching job."""
+        with self._lock:
+            tracked = self._switch_compression.get(source)
+            if tracked is not None and tracked.job_id != job_id:
+                return False
+            if output:
+                for row in self.queue:
+                    if source in row.imported_paths:
+                        row.imported_paths = [output if p == source else p for p in row.imported_paths]
+                for request in self.settings.get("integration_requests", []):
+                    assets = request.get("assets") or []
+                    if source in assets:
+                        request["assets"] = [output if p == source else p for p in assets]
+                        request["updated_at"] = now_iso()
+            self._switch_compression.pop(source, None)
+            self.record(event)
+            return True
 
     # -- history -----------------------------------------------------------
 
-    def record(self, event: Event) -> Event:
+    def record(self, event: Event, *, durable: bool = False) -> Event:
         with self._lock:
+            previous = self.events[:] if durable else None
             self.events.append(event)
             if len(self.events) > self.MAX_EVENTS:
                 del self.events[: len(self.events) - self.MAX_EVENTS]
+            if durable:
+                try:
+                    self.save(raise_on_error=True)
+                except OSError:
+                    self.events[:] = previous
+                    raise
+                return event
         self.save()
         return event
 
@@ -529,19 +1024,99 @@ class Store:
 
     # -- wanted ------------------------------------------------------------
 
-    def want(self, game: str, platform: str) -> WantedItem:
+    def want(self, game: str, platform: str, monitored: bool = True,
+             parts=None, *, durable: bool = False) -> WantedItem:
         """Add to Wanted, or return the existing entry.
 
         Requesting the same game twice is a retry, not a second entry.
+        `parts` (validated by the caller) replaces the package parts the entry
+        wants; None leaves them as they are. The game alone is stored empty.
+        Durable callers roll back the change if it cannot be saved.
+        """
+        stored = None if parts is None else ([] if tuple(parts) == ("base",) else list(parts))
+        with self._lock:
+            item = next((w for w in self.wanted
+                         if w.game.lower() == game.lower() and w.platform == platform), None)
+            if item is not None and (stored is None or item.parts == stored):
+                if durable:
+                    self.save(raise_on_error=True)
+                return item
+            previous_parts = item.parts if item is not None else None
+            if item is None:
+                item = WantedItem(game=game, platform=platform, monitored=monitored,
+                                  parts=stored or [])
+                self.wanted.append(item)
+            else:
+                item.parts = stored
+            if durable:
+                try:
+                    self.save(raise_on_error=True)
+                except OSError:
+                    if previous_parts is None:
+                        self.wanted.remove(item)
+                    else:
+                        item.parts = previous_parts
+                    raise
+                return item
+        self.save()
+        return item
+
+    def settle_parts(self, game: str, platform: str, missing, monitored: bool = True) -> None:
+        """Leave exactly the `missing` package parts of a game on Wanted, in one change.
+
+        Nothing missing drops the entry; otherwise the entry (re-added when an
+        import already fulfilled it, keeping its `monitored` choice) asks for
+        just those parts.
+        """
+        stored = [] if tuple(missing) == ("base",) else list(missing)
+        with self._lock:
+            item = next((w for w in self.wanted
+                         if w.game.lower() == game.lower() and w.platform == platform), None)
+            if not missing:
+                if item is None:
+                    return
+                self.wanted.remove(item)
+            elif item is None:
+                self.wanted.append(WantedItem(game=game, platform=platform, parts=stored,
+                                              monitored=monitored))
+            else:
+                item.parts = stored
+        self.save()
+
+    def set_preferred_group(self, game: str, platform: str, group: str) -> bool:
+        """Favour releases by `group` for one Wanted entry; "" clears it.
+
+        False if the entry is not on Wanted.
         """
         with self._lock:
             for item in self.wanted:
                 if item.game.lower() == game.lower() and item.platform == platform:
-                    return item
-            item = WantedItem(game=game, platform=platform)
-            self.wanted.append(item)
+                    item.preferred_group = group
+                    break
+            else:
+                return False
         self.save()
-        return item
+        return True
+
+    def preferred_group(self, game: str, platform: str) -> str:
+        """The release group a Wanted entry favours, or ""."""
+        with self._lock:
+            for item in self.wanted:
+                if item.game.lower() == game.lower() and item.platform == platform:
+                    return item.preferred_group or ""
+        return ""
+
+    def set_monitored(self, game: str, platform: str, monitored: bool) -> bool:
+        """Turn watching on or off for one Wanted entry; False if it is not there."""
+        with self._lock:
+            for item in self.wanted:
+                if item.game.lower() == game.lower() and item.platform == platform:
+                    item.monitored = bool(monitored)
+                    break
+            else:
+                return False
+        self.save()
+        return True
 
     def want_many(self, items: list[tuple[str, str]], *,
                   operation_id: str = "") -> tuple[int, int]:
@@ -643,8 +1218,7 @@ class Store:
         """Add one row to the queue and write it down."""
         with self._lock:
             self.queue.append(item)
-            if len(self.queue) > self.MAX_QUEUE:
-                del self.queue[: len(self.queue) - self.MAX_QUEUE]
+            self._trim_queue_locked()
         self.save()
         return item
 
@@ -874,7 +1448,7 @@ class Store:
         return f"{platform}/{game.strip().lower()}"
 
     def set_game_meta(self, platform: str, game: str, *, status=None,
-                      rating=None, notes=None) -> dict:
+                      rating=None, notes=None, preferred_version=None) -> dict:
         """Update the fields that were sent and leave the rest alone.
 
         `None` means "not in this request"; empty string (or 0) means
@@ -899,9 +1473,21 @@ class Store:
                 row["rating"] = rating
             if notes is not None:
                 row["notes"] = str(notes)
+            if preferred_version is not None:
+                # A library can be renamed. Keep the stable ID when present
+                # and accept old references written with just source and id.
+                if not isinstance(preferred_version, dict):
+                    raise ValueError("preferred_version is {source, id, library_id?} or {}")
+                pick = {k: str(preferred_version.get(k) or "")
+                        for k in ("source", "id")}
+                if library_id := preferred_version.get("library_id"):
+                    pick["library_id"] = str(library_id)
+                if any(len(v) > 4096 for v in pick.values()):
+                    raise ValueError("preferred_version values are at most 4096 characters")
+                row["preferred_version"] = pick if pick["id"] else {}
             fields = {k: v for k, v in row.items()
-                      if k in ("status", "rating", "notes")
-                      and v not in ("", 0, None)}
+                      if k in ("status", "rating", "notes", "identity", "preferred_version")
+                      and v not in ("", 0, None, {})}
             if fields:
                 row = {**fields, "game": game, "platform": platform}
                 table[key] = row
@@ -914,10 +1500,49 @@ class Store:
         self.save()
         return dict(row)
 
+    def set_game_identity(self, platform: str, game: str, identity: dict) -> None:
+        """What the metadata providers said a verified import is (#247).
+
+        Kept beside the operator's own status, rating and notes, under its
+        own key so a provider's rating never overwrites theirs.
+        """
+        key = self._meta_key(platform, game)
+        with self._lock:
+            table = self.settings.setdefault("game_meta", {})
+            row = dict(table.get(key) or {})
+            row.update({"identity": dict(identity), "game": row.get("game") or game,
+                        "platform": row.get("platform") or platform})
+            table[key] = row
+        self.save()
+
     def game_meta(self, platform: str, game: str) -> dict:
         with self._lock:
             return dict((self.settings.get("game_meta") or {})
                         .get(self._meta_key(platform, game)) or {})
+
+    def roulette(self, statuses=("shelved",), platform: str = "",
+                 rng=None) -> dict | None:
+        """One game picked at random from the shelf, or None if nothing fits.
+
+        Backlog roulette (Questarr 1.5 shipped it; credited in the README):
+        the answer to "what do I play next" for somebody whose shelf is too
+        long to choose from. Only statuses the shelf actually stores are
+        accepted, so a typo is an error rather than an empty draw.
+        """
+        import random
+        wanted = tuple(s.strip().lower() for s in statuses if s and s.strip())
+        bad = [s for s in wanted if s not in self.GAME_STATUSES]
+        if bad or not wanted:
+            raise ValueError(
+                f"unknown status {', '.join(bad) or '(none)'}; one of "
+                f"{', '.join(self.GAME_STATUSES)}")
+        pool = [row for row in self.all_game_meta()
+                if row.get("status") in wanted
+                and (not platform or row.get("platform") == platform)]
+        if not pool:
+            return None
+        pool.sort(key=lambda r: (r.get("platform", ""), r.get("game", "")))
+        return dict((rng or random).choice(pool))
 
     def all_game_meta(self) -> list[dict]:
         with self._lock:
@@ -1079,6 +1704,41 @@ class Store:
         with self._lock:
             return [dict(i) for i in self._collection(key)]
 
+    def coalesce_hub_clients(self) -> int:
+        """Combine ROM Hub rows that use the same staging ledger."""
+        with self._lock:
+            clients = self._collection("download_clients")
+            paths: dict[str, list[dict]] = {}
+            for client in clients:
+                if str(client.get("type") or "").lower() != "hub" or not client.get("id"):
+                    continue
+                path = str(client.get("save_path") or "")
+                paths.setdefault(path, []).append(client)
+
+            aliases = {}
+            for group in paths.values():
+                if len(group) < 2:
+                    continue
+                keep = next((row for row in group if row.get("enable", True)), group[0])
+                aliases.update({row["id"]: keep["id"] for row in group if row is not keep})
+            if not aliases:
+                return 0
+
+            key = "download_clients"
+            reassigned = [(job, job.download_client) for job in self.queue
+                          if job.download_client in aliases]
+            self.settings[key] = [row for row in clients if row.get("id") not in aliases]
+            for job, previous in reassigned:
+                job.download_client = aliases[previous]
+            try:
+                self.save(raise_on_error=True)
+            except OSError:
+                self.settings[key] = clients
+                for job, previous in reassigned:
+                    job.download_client = previous
+                raise
+            return len(aliases)
+
     def get_item(self, key: str, item_id: str) -> dict | None:
         with self._lock:
             for item in self._collection(key):
@@ -1086,12 +1746,12 @@ class Store:
                     return dict(item)
         return None
 
-    def put_item(self, key: str, item: dict) -> dict:
-        """Add or replace one entry, returning it with its id."""
+    def put_item(self, key: str, item: dict, *, require_persist: bool = False) -> dict:
+        """Add or replace one entry, rolling back a failed durable write."""
         import uuid
         with self._lock:
             items = self._collection(key)
-            before = copy.deepcopy(items)
+            previous = copy.deepcopy(items) if require_persist else None
             if item.get("id"):
                 for i, existing in enumerate(items):
                     if str(existing.get("id")) == str(item["id"]):
@@ -1103,30 +1763,72 @@ class Store:
                 item["id"] = uuid.uuid4().hex[:12]
                 items.append(item)
             out = dict(item)
-            try:
-                self.save()
-            except Exception:
-                # Do not leave a failed admission visible in memory: a later
-                # unrelated save must not turn a rejected write into an
-                # accepted request.
-                self.settings[key] = before
-                raise
-            return out
+            if require_persist:
+                try:
+                    self.save(raise_on_error=True)
+                except Exception:
+                    items[:] = previous
+                    raise
+        if not require_persist:
+            self.save()
+        return out
 
-    def delete_item(self, key: str, item_id: str) -> bool:
+    def replace_list_sync(self, previous: dict, item: dict,
+                          pending: Iterable[tuple[str, str]] = ()) -> bool:
+        """Publish a list snapshot and its Wanted additions in one state write."""
+        with self._lock:
+            if self.get_item("import_lists", previous.get("id")) != previous:
+                return False
+            known = {(row.game.lower(), row.platform) for row in self.wanted}
+            before = len(self.wanted)
+            for game, platform in pending:
+                if (game.lower(), platform) not in known:
+                    self.wanted.append(WantedItem(game=game, platform=platform))
+                    known.add((game.lower(), platform))
+            try:
+                self.put_item("import_lists", item, require_persist=True)
+            except Exception:
+                del self.wanted[before:]
+                raise
+            return True
+
+    def delete_item(self, key: str, item_id: str, *, require_persist: bool = False) -> bool:
         with self._lock:
             items = self._collection(key)
-            original = copy.deepcopy(items)
-            count_before = len(items)
-            self.settings[key] = [i for i in items if str(i.get("id")) != str(item_id)]
-            changed = len(self.settings[key]) != count_before
-            if changed:
+            remaining = [i for i in items if str(i.get("id")) != str(item_id)]
+            if len(remaining) == len(items):
+                return False
+            self.settings[key] = remaining
+            if require_persist:
                 try:
-                    self.save()
+                    self.save(raise_on_error=True)
                 except Exception:
-                    self.settings[key] = original
+                    self.settings[key] = items
                     raise
-            return changed
+        if not require_persist:
+            self.save()
+        return True
+
+    def _invalidate_update_check_if_channel_changed(self, settings: dict[str, Any]) -> None:
+        """Require a new comparison when the saved update channel changes."""
+        if ("update_channel" in settings
+                and str(settings["update_channel"] or "stable").lower()
+                != str(self.settings.get("update_channel") or "stable").lower()):
+            self.settings.pop("_update_checked_channel", None)
+
+    def restore_settings(self, settings: dict[str, Any]) -> None:
+        """Restore config with the same update-toggle rules as General settings."""
+        _validate_update_toggles(settings)
+        with self._lock:
+            previous = self.settings.copy()
+            self._invalidate_update_check_if_channel_changed(settings)
+            self.settings.update(settings)
+            try:
+                self.save(raise_on_error=True)
+            except OSError:
+                self.settings.clear()
+                self.settings.update(previous)
+                raise
 
     def update_settings(self, patch: dict[str, Any]) -> dict[str, Any]:
         """Apply a partial settings update.
@@ -1134,13 +1836,452 @@ class Store:
         Unknown keys are dropped rather than stored: a typo in a PUT should not
         silently become permanent state that nothing ever reads.
         """
+        _validate_update_toggles(patch)
+        # Validate before changing any settings: a rejected mapping must not
+        # commit unrelated fields from the same API request.
+        mapping = (validate_dat_catalog_platforms(patch["dat_catalog_platforms"])
+                   if "dat_catalog_platforms" in patch else None)
+        if "flaresolverr_url" in patch:
+            from urllib.parse import urlsplit
+            raw_solver = str(patch["flaresolverr_url"] or "").strip().rstrip("/")
+            if raw_solver:
+                parts = urlsplit(raw_solver)
+                if parts.scheme.lower() not in ("http", "https") or not parts.hostname:
+                    raise ValueError("FlareSolverr URL must start with http:// or https://")
+            patch = dict(patch, flaresolverr_url=raw_solver)
+        if "romm_public_url" in patch:
+            from urllib.parse import urlsplit
+            value = patch["romm_public_url"]
+            if not isinstance(value, str):
+                raise ValueError("RomM public URL must be text")
+            value = value.strip()
+            try:
+                parts = urlsplit(value)
+                if parts.port == 0:
+                    raise ValueError("Port must be positive")
+            except ValueError as exc:
+                raise ValueError("Invalid RomM public URL") from exc
+            if value and (parts.scheme not in ("http", "https") or not parts.hostname
+                          or parts.username is not None or parts.password is not None
+                          or parts.query or parts.fragment or any(ch.isspace() for ch in value)):
+                raise ValueError("RomM public URL must be an HTTP(S) address without credentials, query or fragment")
+            patch = dict(patch, romm_public_url=value)
+        for key, minimum in (("stalled_timeout_minutes", 0),
+                             ("collection_batch_interval_minutes", 1)):
+            if key in patch and (type(patch[key]) is not int or patch[key] < minimum
+                                 or patch[key] > 2_147_483_647):
+                raise ValueError(f"{key} must be a whole number of minutes from {minimum} to 2147483647")
+        for key in ("compress_switch_imports", "compress_switch_xci", "auto_clear_failed_queue",
+                    "decompress_switch_imports", "unpack_pc_repacks",
+                    "blocklist_failed_downloads"):
+            if key in patch and not isinstance(patch[key], bool):
+                raise ValueError(f"{key} must be true or false")
+        compress_on = patch.get("compress_switch_imports",
+                                self.settings.get("compress_switch_imports")) is True
+        decompress_on = patch.get("decompress_switch_imports",
+                                  self.settings.get("decompress_switch_imports")) is True
+        if compress_on and decompress_on:
+            raise ValueError("Switch imports can be compressed to NSZ or decompressed to NSP, "
+                             "not both; turn one of them off")
+        if "switch_keys_path" in patch:
+            keys_path = patch["switch_keys_path"]
+            if keys_path is None:
+                keys_path = ""
+            if not isinstance(keys_path, str) or len(keys_path) > 4096 or "\0" in keys_path:
+                raise ValueError("switch_keys_path must be a path")
+            patch = dict(patch, switch_keys_path=keys_path.strip())
+        if "nsz_compression" in patch:
+            from .switch_compress import parse_compression
+            patch = dict(patch, nsz_compression=parse_compression(patch["nsz_compression"]))
+        if "plugin_hosts" in patch:
+            from .catalogue import parse_hosts
+            patch = dict(patch, plugin_hosts=", ".join(parse_hosts(patch["plugin_hosts"])))
+        if "max_queue" in patch:
+            patch = dict(patch, max_queue=self.parse_max_queue(patch["max_queue"]))
+        if "auto_clear_imported_queue_hours" in patch:
+            raw_hours = patch["auto_clear_imported_queue_hours"]
+            try:
+                hours = int(raw_hours if raw_hours not in (None, "") else 0)
+            except (TypeError, ValueError):
+                raise ValueError("auto_clear_imported_queue_hours must be a whole number of hours") from None
+            if not 0 <= hours <= 8760:
+                raise ValueError("auto_clear_imported_queue_hours must be between 0 and 8760")
+            patch = dict(patch, auto_clear_imported_queue_hours=hours)
+        if "ui_language" in patch:
+            from . import i18n
+            value = str(patch["ui_language"] or "").strip().lower()
+            if not i18n.valid_setting(value):
+                raise ValueError("ui_language must be one of: "
+                                 + ", ".join(i18n.languages()) + " (or empty)")
+            patch = dict(patch, ui_language=value)
+        if "lancache_prefill_mode" in patch:
+            from .lancache import parse_mode
+            patch = dict(patch, lancache_prefill_mode=parse_mode(patch["lancache_prefill_mode"]))
+        if "lancache_prefill_os" in patch:
+            from .lancache import OS_CHOICES
+            system = str(patch["lancache_prefill_os"] or "windows").strip().lower()
+            if system not in OS_CHOICES:
+                raise ValueError("lancache_prefill_os must be one of: " + ", ".join(OS_CHOICES))
+            patch = dict(patch, lancache_prefill_os=system)
+        for key, prov in (
+            ("lancache_steam_prefill", "steam"),
+            ("lancache_epic_prefill", "epic"),
+            ("lancache_battlenet_prefill", "battlenet"),
+        ):
+            if key in patch:
+                path = str(patch[key] or "").strip()
+                if path:
+                    from .lancache import validate_program
+                    validate_program(path, prov)
+                patch = dict(patch, **{key: path})
+        if "nexus_mods_api_key" in patch:
+            key = str(patch["nexus_mods_api_key"] or "").strip()
+            if len(key) > 512 or any(c.isspace() or not c.isprintable() for c in key):
+                raise ValueError("nexus_mods_api_key must be the API key from your Nexus Mods account")
+            patch = dict(patch, nexus_mods_api_key=key)
+        if "lancache_address" in patch:
+            from .lancache import parse_address
+            patch = dict(patch, lancache_address=parse_address(patch["lancache_address"]))
+        if "lancache_prefill_interval_hours" in patch:
+            raw_hrs = patch["lancache_prefill_interval_hours"]
+            if raw_hrs in (None, ""):
+                hrs = 0
+            elif isinstance(raw_hrs, bool):
+                raise ValueError("lancache_prefill_interval_hours must be an integer")
+            elif isinstance(raw_hrs, float):
+                if not raw_hrs.is_integer():
+                    raise ValueError("lancache_prefill_interval_hours must be a whole integer")
+                hrs = int(raw_hrs)
+            else:
+                try:
+                    hrs = int(str(raw_hrs).strip())
+                except (TypeError, ValueError) as exc:
+                    raise ValueError("lancache_prefill_interval_hours must be an integer") from exc
+            if hrs < 0 or hrs > 168:
+                raise ValueError("lancache_prefill_interval_hours must be between 0 and 168")
+            patch = dict(patch, lancache_prefill_interval_hours=hrs)
+        if "keep_update_versions" in patch:
+            from .update_retention import parse_keep
+            patch = dict(patch, keep_update_versions=parse_keep(patch["keep_update_versions"]))
         with self._lock:
-            candidate = copy.deepcopy(self.settings)
-            filtered = {k: v for k, v in patch.items() if k in DEFAULT_SETTINGS
-                        and not k.startswith("_")}
-            candidate.update(preserve_masked(filtered, candidate))
-            return self.replace_settings(candidate)
+            # No catalog provenance can be trusted without a selected DAT root.
+            # Refuse the whole patch before changing memory or the saved file.
+            if (mapping and not str(
+                    patch.get("dat_path", self.settings.get("dat_path")) or ""
+            ).strip()):
+                raise ValueError("Select a DAT directory before saving catalog mappings")
+            if ("dat_path" in patch
+                    and str(patch["dat_path"] or "") != str(self.settings.get("dat_path") or "")
+                    and (mapping if mapping is not None
+                         else self.settings.get("dat_catalog_platforms") or {})):
+                raise ValueError("Clear DAT catalog mappings before changing the DAT directory")
+            durable = self.database is not None or self.state_crypto is not None
+            previous_settings = self.settings.copy() if durable else None
+            previous_queue = self.queue
+            self._invalidate_update_check_if_channel_changed(patch)
+            for key, value in patch.items():
+                if key in DEFAULT_SETTINGS:
+                    self.settings[key] = mapping if key == "dat_catalog_platforms" else value
+            if "max_queue" in patch:
+                self._trim_queue_locked()
+            if durable:
+                # Do not tell the config caller a remote write worked unless it
+                # committed. Hold the store lock until the write or rollback.
+                try:
+                    self.save(raise_on_error=True)
+                except OSError:
+                    self.settings.clear()
+                    self.settings.update(previous_settings)
+                    self.queue = previous_queue
+                    raise
+            out = dict(self.settings)
+        if not durable:
+            self.save()
+        return out
 
+    # -- Integration request identity ------------------------------------
+    #
+    # The integration surface (``/api/v1/integration/requests/*``) is the
+    # contract external request systems speak. Each
+    # request has a durable row in ``romarr.json`` keyed by the peer's
+    # ``externalRequestId`` so a restart does not lose the binding, and the
+    # store methods below are the single place that mutates it. The HTTP
+    # layer reads and reports; it never writes status.
+
+    MAX_INTEGRATION_REQUESTS = 500
+    _INTEGRATION_TERMINAL = {"available", "failed", "cancelled"}
+
+    def _row_for_integration(self, external_request_id: str) -> "SeerrRequest | None":
+        with self._lock:
+            for item in self.settings.get("integration_requests", []):
+                if item.get("id") == external_request_id:
+                    return item
+        return None
+
+    def get_seerr_request(self, external_request_id: str) -> "SeerrRequest | None":
+        """Return the current ``SeerrRequest`` for ``external_request_id``.
+
+        Rows are stored as dicts (they live inside a settings list so they
+        round-trip through JSON); reconstitute on read so the HTTP layer
+        sees a real dataclass with attribute access.
+        """
+        row = self._row_for_integration(external_request_id)
+        if row is None:
+            return None
+        return SeerrRequest(
+            external_request_id=row["id"],
+            game=row.get("game", ""),
+            name=row.get("name", row.get("game", "")),
+            platform=row.get("platform", ""),
+            catalog_provider=row.get("catalog_provider", ""),
+            catalog_id=int(row.get("catalog_id", 0) or 0),
+            platform_id=int(row.get("platform_id", 0) or 0),
+            status=row.get("status", "accepted"),
+            error=row.get("error", ""),
+            assets=list(row.get("assets") or []),
+            created_at=row.get("created_at", ""),
+            updated_at=row.get("updated_at", ""),
+        )
+
+    def claim_seerr_request(self, row: "SeerrRequest") -> bool:
+        """Insert ``row`` unless its id is already tracked; True iff inserted.
+
+        The check and the insert share one lock hold, so of two concurrent
+        POSTs carrying the same ``externalRequestId`` exactly one wins and
+        runs the pipeline.
+        """
+        with self._lock:
+            if self._row_for_integration(row.external_request_id) is not None:
+                return False
+            self.put_seerr_request(row)
+            return True
+
+    def put_seerr_request(self, row: "SeerrRequest") -> "SeerrRequest":
+        """Insert or replace a row by ``external_request_id``.
+
+        Bounded by ``MAX_INTEGRATION_REQUESTS``; when the ceiling is hit,
+        the oldest terminal row (available / failed / cancelled) is the one
+        that gives, in FIFO order, so a long-running peer's in-flight
+        requests survive the eviction pass. The row is persisted before the
+        lock is released.
+        """
+        from datetime import datetime, timezone
+        with self._lock:
+            items = self.settings.setdefault("integration_requests", [])
+            target = next(
+                (item["id"] for item in items if item.get("id") == row.external_request_id),
+                None,
+            )
+            stored = {
+                "id": row.external_request_id,
+                "game": row.game,
+                "name": row.name or row.game,
+                "platform": row.platform,
+                "catalog_provider": row.catalog_provider,
+                "catalog_id": int(row.catalog_id or 0),
+                "platform_id": int(row.platform_id or 0),
+                "status": row.status,
+                "error": row.error,
+                "assets": list(row.assets),
+                "created_at": row.created_at or now_iso(),
+                "updated_at": row.updated_at or now_iso(),
+            }
+            if target is None:
+                items.append(stored)
+                while (len(items) > self.MAX_INTEGRATION_REQUESTS
+                       and any(i["status"] in self._INTEGRATION_TERMINAL
+                               for i in items)):
+                    for item in items:
+                        if (item["status"] in self._INTEGRATION_TERMINAL
+                                and len(items) > self.MAX_INTEGRATION_REQUESTS):
+                            items.remove(item)
+                            break
+            else:
+                for i, item in enumerate(items):
+                    if item.get("id") == target:
+                        items[i] = stored
+                        break
+        self.save()
+        return row
+
+    def update_seerr_request(self, external_request_id: str, *, status: str,
+                              error: str = "",
+                              assets: list[str] | None = None,
+                              name: str = "",
+                              game: str = "",
+                              platform: str = "",
+                              only_if_not_cancelled: bool = False) -> "SeerrRequest | None":
+        """Update the row's status/error in place; persist before releasing lock.
+
+        ``only_if_not_cancelled`` lets a dispatch pipeline that is racing a
+        peer's cancel lose gracefully: the pipeline writes its progress, the
+        cancel wins, and a subsequent status write that *would* flip a
+        cancelled row back to ``searching`` is a no-op.
+        """
+        with self._lock:
+            items = self.settings.setdefault("integration_requests", [])
+            for item in items:
+                if item.get("id") != external_request_id:
+                    continue
+                if only_if_not_cancelled and item.get("status") == "cancelled":
+                    return self.get_seerr_request(external_request_id)
+                item["status"] = status
+                item["error"] = error
+                if assets is not None:
+                    item["assets"] = assets
+                if name:
+                    item["name"] = name
+                    item["game"] = item.get("game") or name
+                if game:
+                    item["game"] = game
+                if platform:
+                    item["platform"] = platform
+                item["updated_at"] = now_iso()
+                break
+        self.save()
+        return self.get_seerr_request(external_request_id)
+
+    def mark_seerr_dispatching(self, external_request_id: str) -> bool:
+        """Claim the handoff slot so the peer's cancel cannot race the add.
+
+        Returns ``True`` iff the pipeline is allowed to proceed. The row is
+        flipped to ``dispatching`` under the lock; a peer that cancels
+        *during* the pipeline's queue add will see the row in
+        ``dispatching`` state and receive an ``"active"`` result from
+        ``cancel_seerr_request`` rather than a success, so the peer knows
+        to retry once the release settles.
+        """
+        with self._lock:
+            items = self.settings.setdefault("integration_requests", [])
+            for item in items:
+                if item.get("id") != external_request_id:
+                    continue
+                if item.get("status") == "cancelled":
+                    return False
+                item["status"] = "dispatching"
+                item["error"] = ""
+                item["updated_at"] = now_iso()
+                break
+            else:
+                return False
+        self.save()
+        return True
+
+    def cancel_seerr_request(
+        self, external_request_id: str, confirm_no_existing_download: bool = False
+    ) -> str:
+        """Cancel before dispatch, or require queue confirmation after recovery.
+
+        Returns one of:
+
+        * ``"cancelled"``  -- row was cancelled (now or previously); no download.
+        * ``"missing"``    -- no row for this id; the peer should re-submit.
+        * ``"available"``  -- the row's import is already verified in the library;
+                             a cancel from the peer is too late, nothing to do.
+        * ``"active"``     -- the row's release is still being searched /
+                             imported; cancel is not offered while it is live.
+        * ``"confirmation"`` -- the row is paused at a handoff-restart error
+                             (the server died between queue add and client add)
+                             and the peer has not yet confirmed there is no
+                             pending download in the client. The HTTP layer
+                             must re-call with ``confirm_no_existing_download``
+                             once the operator has checked.
+        """
+        with self._lock:
+            items = self.settings.setdefault("integration_requests", [])
+            for item in items:
+                if item.get("id") != external_request_id:
+                    continue
+                status = item.get("status", "")
+                error = item.get("error", "")
+                if status == "cancelled":
+                    return "cancelled"
+                if status == "available":
+                    return "available"
+                if (error.startswith("The server restarted during download handoff.")
+                        and not confirm_no_existing_download):
+                    return "confirmation"
+                queue = [q for q in self.queue if q.external_request_id == external_request_id]
+                if any(q.state == "imported" for q in queue):
+                    return "available"
+                if status in ("dispatching", "downloading") or any(
+                        q.state in ("queued", "grabbed", "import-review") for q in queue):
+                    return "active"
+                item["status"] = "cancelled"
+                item["error"] = ""
+                item["updated_at"] = now_iso()
+                break
+            else:
+                return "missing"
+        self.save()
+        return "cancelled"
+
+    def recover_seerr_dispatches(self) -> None:
+        """Reconcile rows that were ``dispatching`` when the server died.
+
+        The dispatch pipeline writes the queue row and flips status; if the
+        process is killed in that window the row is stuck at ``dispatching``.
+        On startup, look up each such row's queue state and move it to the
+        truth that already happened:
+
+        * latest ``grabbed``     -> ``downloading`` (the client had it).
+        * latest ``imported``    -> ``available`` (the import verified).
+        * latest ``failed``      -> ``failed`` with the import detail.
+        * no row / no signal     -> ``failed`` with the handoff-restart
+                                     error so the peer can confirm and retry.
+
+        Called once at startup, before the request handler begins serving.
+        """
+        changed = False
+        with self._lock:
+            items = self.settings.get("integration_requests", [])
+            for item in items:
+                if item.get("status") != "dispatching":
+                    continue
+                rows = [q for q in self.queue
+                        if q.external_request_id == item.get("id")]
+                latest = rows[-1] if rows else None
+                if latest and latest.state == "grabbed":
+                    item["status"], item["error"] = "downloading", ""
+                elif latest and latest.state == "imported":
+                    item["status"], item["error"] = "available", ""
+                elif latest and latest.state in ("failed", "import-failed"):
+                    item["status"] = "failed"
+                    item["error"] = latest.detail or "ROMarr could not complete the request."
+                else:
+                    item["status"] = "failed"
+                    item["error"] = (
+                        "The server restarted during download handoff. "
+                        "Check the download client's queue and history before retrying.")
+                item["updated_at"] = now_iso()
+                changed = True
+        if changed:
+            self.save()
+
+    def latest_seerr_request(self) -> "SeerrRequest | None":
+        """Return the most recently updated integration row, or ``None``.
+
+        Used by the ``/api/v1/integration/requests/current`` endpoint so the
+        external platform can poll a single, most-fresh status in one call
+        without having to enumerate the full queue.
+        """
+        rows = self.settings.get("integration_requests", [])
+        if not isinstance(rows, list) or not rows:
+            return None
+        latest: dict = rows[0]
+        for row in rows[1:]:
+            if row.get("updated_at", "") > latest.get("updated_at", ""):
+                latest = row
+        return SeerrRequest(
+            external_request_id=str(latest.get("id", "")),
+            name=str(latest.get("name", "")),
+            platform=str(latest.get("platform", "")),
+            status=str(latest.get("status", "requested")),
+            assets=list(latest.get("assets") or []),
+            error=str(latest.get("error", "")),
+            created_at=str(latest.get("created_at", "")),
+            updated_at=str(latest.get("updated_at", "")),
+        )
 
 
 def to_jsonable(value: Any) -> Any:

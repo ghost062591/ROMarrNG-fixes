@@ -42,6 +42,7 @@ import logging
 import secrets
 import time
 from dataclasses import asdict, dataclass, field, fields
+from functools import lru_cache
 from datetime import datetime, timezone
 from urllib.parse import parse_qs, quote, urlsplit
 
@@ -52,12 +53,57 @@ def _now() -> str:
     return datetime.now(timezone.utc).isoformat(timespec="seconds")
 
 
+def url_candidates(raw: str) -> list[str]:
+    """Every absolute URL worth trying for a user-supplied address, in order.
+
+    A peer's public URL is typed or carried in an invitation, and plenty of
+    people paste `romarr.example.com` with no scheme. Handed straight to
+    `requests` that is a `MissingSchema` error -- the request never leaves,
+    and the operator reads "could not reach" for what was really "you forgot
+    https://". So normalize instead of refusing.
+
+    Rules:
+      * An explicit `http://` or `https://` is honoured as-is (one candidate).
+        Somebody who typed a scheme told us which one; guessing a second would
+        silently downgrade a deliberate choice.
+      * A scheme-less address yields **https first, then http** -- the secure
+        default, with the plain fallback for the LAN box that has no cert.
+        Trying both is what "make it work" means here: the caller probes in
+        order and keeps the first that answers.
+      * Anything else (empty, a bare path, a non-http scheme) yields nothing,
+        so the caller reports "no address" rather than constructing a URL that
+        cannot be right.
+    """
+    text = str(raw or "").strip()
+    if not text:
+        return []
+    lowered = text.lower()
+    if lowered.startswith(("http://", "https://")):
+        return [text]
+    # A scheme-less address. Reject an obvious non-host (a bare path or another
+    # scheme like ftp://) rather than gluing https:// onto it.
+    if "://" in lowered or text.startswith("/"):
+        return []
+    return [f"https://{text}", f"http://{text}"]
+
+
+def ensure_scheme(raw: str) -> str:
+    """The first candidate from `url_candidates`, or "" when there is none.
+
+    For the places that store or display ONE url (a peer row, an invitation
+    link) rather than probe: a scheme-less address becomes its https form, so
+    what is persisted is always a usable absolute URL.
+    """
+    candidates = url_candidates(raw)
+    return candidates[0] if candidates else ""
+
+
 # --- what a peer may see and do ---------------------------------------------
 
 #: How much of the shelf a peer is shown. Default is nothing: a fresh peer
 #: is useful for netplay alone, and sharing should be a decision rather
 #: than a consequence of peering.
-SCOPES = ("none", "platforms", "verified", "all")
+SCOPES = ("none", "platforms", "verified", "libraries", "all")
 
 #: What a peer may do with what it sees.
 #:
@@ -147,6 +193,25 @@ class Peer:
     #: are different statements; conflating them is how sharing becomes
     #: distribution.
     delegate_users: bool = False
+    #: Outbound, for scope "libraries": the library names (as Settings shows
+    #: them) this peer may see. A server with a "Kids" folder and a "Mine"
+    #: folder can share one and keep the other.
+    libraries: tuple[str, ...] = ()
+    #: Outbound: whether this peer may copy the portable emulators kept in
+    #: my emulators folder. Separate from `access` because "you may download
+    #: my games" and "you may install my tools" are different decisions.
+    share_emulators: bool = False
+    #: Outbound: whether this peer may keep its game saves here and read them
+    #: back (save sync). Off by default: a friend storing files on my server
+    #: is a decision, and my own devices are the case it exists for.
+    share_saves: bool = False
+    #: Inbound: whether I sync my saves with this peer. Off by default, so a
+    #: device only syncs with the ROMarr it was told to.
+    sync_saves: bool = False
+    #: Inbound: their address on my home network, tried before `url`. My own
+    #: desktop talks to my own server over the LAN at home and over the
+    #: internet away from it, with one relationship rather than two.
+    lan_url: str = ""
     confirmed: bool = False
     created: str = field(default_factory=_now)
 
@@ -159,6 +224,21 @@ class Peer:
         """
         return {"X-Peer-Id": self.peer_id, "X-Peer-Token": self.token}
 
+    def addresses(self) -> list[str]:
+        """Every base URL worth trying for this peer, home network first.
+
+        The LAN address is tried first because when it answers it is the
+        fast path, and when it does not (the laptop is away from home) the
+        public address follows. Duplicates are dropped so a peer whose LAN
+        and public addresses are the same is called once.
+        """
+        out: list[str] = []
+        for raw in (self.lan_url, self.url):
+            for candidate in url_candidates(raw):
+                if candidate not in out:
+                    out.append(candidate)
+        return out
+
     def may_see(self, game) -> bool:
         """Whether one game appears in this peer's projection."""
         if not self.confirmed or self.scope == "none":
@@ -168,13 +248,43 @@ class Peer:
         if self.scope == "verified":
             return bool(getattr(game, "verified", False))
         if self.scope == "platforms":
-            wanted = {p.lower() for p in self.platforms}
-            return str(getattr(game, "platform", "")).lower() in wanted
+            wanted = {platform_slug(p).casefold() for p in self.platforms}
+            return game_platform(game).casefold() in wanted
+        if self.scope == "libraries":
+            wanted = {str(name).strip().casefold() for name in self.libraries}
+            source = str(getattr(game, "source", "") or "").strip().casefold()
+            return bool(source) and source in wanted
         return False
 
 
 def new_peer_id() -> str:
     return secrets.token_hex(8)
+
+
+#: The most rows one page of a shared shelf carries. A friend's server pages
+#: through the rest, so a library past this size is shared whole rather than cut.
+SHELF_PAGE = 5000
+
+
+@lru_cache(maxsize=4096)
+def platform_slug(value: str) -> str:
+    """One name per platform: `3ds` and `Nintendo 3DS` are the same shelf.
+
+    A folder library names platforms by folder and RomM by display name, so
+    a server with both shared every console twice. A name `resolve` does not
+    know is kept as it was rather than dropped.
+    """
+    from .platforms import resolve
+
+    text = str(value or "").strip()
+    parsed = resolve(text) if text else None
+    return parsed.slug if parsed else text
+
+
+def game_platform(game) -> str:
+    """The canonical platform of a library row."""
+    return platform_slug(str(getattr(game, "platform_slug", "")
+                             or getattr(game, "platform", "") or ""))
 
 
 def new_token() -> str:
@@ -315,7 +425,10 @@ class Federation:
 
     def __init__(self, name: str = "ROMarr", url: str = ""):
         self.name = name
-        self.url = url
+        # Normalized once here: an operator who set "romarr.example.com" in
+        # Settings gets a usable absolute URL in every invitation link minted
+        # from it (parse_invite_link refuses a scheme-less origin outright).
+        self.url = ensure_scheme(url)
         self.peers: dict[str, Peer] = {}
         self._invites: dict[str, Invite] = {}
 
@@ -370,6 +483,9 @@ class Federation:
         url = str(url or "").strip().rstrip("/")
         if not url:
             raise ValueError("a RomM friend needs an address")
+        # Stored absolute: "romm.example.com" becomes "https://romm.example.com"
+        # so the RomM client is never handed a scheme-less base_url.
+        url = ensure_scheme(url)
         if not (username and password) and not token:
             raise ValueError("a RomM friend needs either a username and "
                              "password or an API token on their server")
@@ -427,7 +543,10 @@ class Federation:
             raise ValueError("that invitation secret is wrong")
 
         del self._invites[peer_id]          # single use, always
-        peer = Peer(peer_id=peer_id, name=name or "peer", url=url,
+        # Their URL arrived in a request body -- normalize before storing so a
+        # scheme-less address never becomes an un-sendable call later.
+        peer = Peer(peer_id=peer_id, name=name or "peer",
+                    url=ensure_scheme(url),
                     token=invite.secret, confirmed=False)
         self.peers[peer_id] = peer
         return peer
@@ -447,7 +566,8 @@ class Federation:
 
     def dump(self) -> list[dict]:
         """Every relationship, in a form that round-trips through JSON."""
-        return [{**asdict(p), "platforms": list(p.platforms)}
+        return [{**asdict(p), "platforms": list(p.platforms),
+                 "libraries": list(p.libraries)}
                 for p in self.peers.values()]
 
     def restore(self, rows) -> int:
@@ -459,6 +579,7 @@ class Federation:
                 continue
             data = {k: v for k, v in row.items() if k in known}
             data["platforms"] = tuple(data.get("platforms") or ())
+            data["libraries"] = tuple(data.get("libraries") or ())
             try:
                 peer = Peer(**data)
             except TypeError:
@@ -497,28 +618,35 @@ class Federation:
             return None
         return peer
 
-    def project(self, peer: Peer, games, limit: int = 5000) -> list[dict]:
-        """What this peer is allowed to see, in a shape that leaks nothing.
+    def project(self, peer: Peer, games, limit: int = SHELF_PAGE) -> list[dict]:
+        """The first page of what this peer may see; see `project_page`."""
+        return self.project_page(peer, games, limit=limit)[0]
+
+    def project_page(self, peer: Peer, games, offset: int = 0,
+                     limit: int = SHELF_PAGE) -> tuple[list[dict], int]:
+        """One page of what this peer is allowed to see, and how much there is.
 
         No filesystem paths, no library-server URLs, no internal ids, no
         credentials -- a title, a platform, and whether it is verified. The
         origin marker travels so a downstream peer can see the content is
-        not that server's to give.
+        not that server's to give. The total is what lets the peer ask for
+        the next page instead of taking the first one for the whole shelf.
         """
         out = []
+        total = 0
         for game in games:
             if not peer.may_see(game):
                 continue
-            out.append({
-                "title": getattr(game, "name", ""),
-                "platform": getattr(game, "platform", ""),
-                "year": getattr(game, "year", 0) or 0,
-                "verified": bool(getattr(game, "verified", False)),
-                "origin": self.name,
-            })
-            if len(out) >= limit:
-                break
-        return out
+            if offset <= total < offset + limit:
+                out.append({
+                    "title": getattr(game, "name", ""),
+                    "platform": game_platform(game),
+                    "year": getattr(game, "year", 0) or 0,
+                    "verified": bool(getattr(game, "verified", False)),
+                    "origin": self.name,
+                })
+            total += 1
+        return out, total
 
     # -- netplay -------------------------------------------------------------
     #
@@ -576,6 +704,11 @@ class Federation:
         """
         wanted = str(offer.get("sha1") or "").lower()
         title = str(offer.get("title") or "")
+
+        def platform_key(value):
+            return platform_slug(str(value or "")).casefold()
+
+        platform = platform_key(offer.get("platform"))
         if not wanted:
             return {"status": "missing",
                     "detail": "the invitation carried no hash, so the dump "
@@ -594,14 +727,15 @@ class Federation:
                               "the bytes match, but one side has not verified "
                               "this dump against a DAT",
                 }
-            if not by_title and str(getattr(game, "name", "")).lower() \
-                    == title.lower():
+            if (not by_title and str(getattr(game, "name", "")).casefold() == title.casefold()
+                    and (not platform or platform_key(getattr(game, "platform", "")) == platform)):
                 by_title = game
 
         if by_title is not None:
             return {
                 "status": "mismatch",
                 "title": getattr(by_title, "name", title),
+                "their_sha1": str(getattr(by_title, "sha1", "") or "").lower(),
                 "detail": "you both have this game and they are different "
                           "dumps -- netplay would desync within seconds, "
                           "which usually gets blamed on the connection",
@@ -617,6 +751,9 @@ class Federation:
              "kind": p.kind,
              "scope": p.scope, "platforms": list(p.platforms),
              "access": p.access, "delegate_users": p.delegate_users,
+             "libraries": list(p.libraries),
+             "share_emulators": p.share_emulators, "lan_url": p.lan_url,
+             "share_saves": p.share_saves, "sync_saves": p.sync_saves,
              "confirmed": p.confirmed, "created": p.created}
             for p in self.peers.values()
         ]

@@ -1,0 +1,21 @@
+<?xml version="1.0" encoding="utf-8"?>
+<package xmlns="http://schemas.microsoft.com/packaging/2015/06/nuspec.xsd">
+  <metadata>
+    <id>romarrng</id>
+    <version>0.15.0</version>
+    <title>ROMarrNG</title>
+    <authors>Snapetech</authors>
+    <projectUrl>https://github.com/snapetech-org/ROMarrNG</projectUrl>
+    <packageSourceUrl>https://github.com/snapetech-org/ROMarrNG/tree/main/packaging/chocolatey</packageSourceUrl>
+    <licenseUrl>https://github.com/snapetech-org/ROMarrNG/blob/main/LICENSE</licenseUrl>
+    <projectSourceUrl>https://github.com/snapetech-org/ROMarrNG</projectSourceUrl>
+    <bugTrackerUrl>https://github.com/snapetech-org/ROMarrNG/issues</bugTrackerUrl>
+    <requireLicenseAcceptance>false</requireLicenseAcceptance>
+    <tags>romarrng games roms portable</tags>
+    <summary>Find, verify and file games into your library</summary>
+    <description>ROMarrNG requests games, verifies them against DAT checksums, and organizes them into your existing library. The portable Windows desktop package is x64 and keeps settings in your local application data.</description>
+  </metadata>
+  <files>
+    <file src="tools\**" target="tools" />
+  </files>
+</package>

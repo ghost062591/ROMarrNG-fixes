@@ -59,7 +59,20 @@ Each disposition is retained so credit does not overstate what the fork changed.
 - [PR #47](https://github.com/BlizzHacker/romarr/pull/47) — “fix(ui): remove stray backslash line-continuations that break the web UI script,” opened upstream by [@p4xel](https://github.com/p4xel). Audit disposition: **Implemented/adapted**.
 - [issue #48](https://github.com/BlizzHacker/romarr/issues/48) — “Dashboard is completely non-interactive: invalid JS line-continuation backslashes in ui.py break the inline script,” opened upstream by [@MandoMain](https://github.com/MandoMain). Audit disposition: **Implemented/adapted**.
 
-_Attribution ledger refreshed 2026-11-09; 48 source records._
+_Historical issue/PR audit: 48 source records through 2026-11-09. Upstream synchronization snapshot added 2026-12-14._
+
+## Upstream synchronization snapshot (2026-12-14)
+
+- [Upstream commit `a0b1a0ac111a0401453cd49b55719ab0baff7cf9`](https://github.com/BlizzHacker/romarr/commit/a0b1a0ac111a0401453cd49b55719ab0baff7cf9) — upstream `main` synchronization snapshot, committed by [@BlizzHacker](https://github.com/BlizzHacker). ROMarrNG integrated the current upstream application tree, including desktop/mobile clients, additional integrations and download clients, UI improvements, and package definitions. The upstream project supplied this source; ROMarrNG independently reconciled it with the fork's SeerrNG API, authentication, state and packaging contracts. This credits the snapshot commit and does not claim that its committer authored every included change or contributed directly to ROMarrNG.
+
+The commit range contains many upstream changes. Existing source records above retain their individual issue/PR authors and dispositions; the upstream changelog and commit history remain the source for other upstream work not individually cited here.
+
+### Non-shipped or pending dispositions
+
+- Upstream Google Play, TestFlight/App Store, Microsoft Store, Unraid, Homebrew and other store identities and listings: **not adopted**. ROMarrNG has separate package identities; new store jobs are gated until fork-owned registrations and signing are ready.
+- Upstream OpenSSF compliance evidence, store submission claims, and maintainer/support channels: **not adopted** as ROMarrNG claims. They were removed or rewritten for this fork.
+- Upstream proposals and issue/PR ideas not explicitly selected in the migrated implementation: **not individually reviewed and not claimed as implemented**.
+- ROMarrNG SeerrNG integration contract and scoped provider authentication: **retained and maintained by this fork**; upstream generic integration behavior does not supersede the dedicated contract.
 
 ## Embedded Switch identification — additional format and design sources
 

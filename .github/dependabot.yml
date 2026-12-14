@@ -1,140 +1,87 @@
+# Version updates. Security updates for vulnerable dependencies are separate and
+# are already enabled in the repository settings.
+#
+# Updates are weekly, grouped, and capped so they cannot flood the six required
+# checks. `cooldown` waits a week after a release is published before proposing
+# it, which keeps a freshly compromised release from being offered immediately.
 version: 2
 updates:
-  - package-ecosystem: pip
+  - package-ecosystem: github-actions
     directory: /
     schedule:
       interval: weekly
       day: monday
-      time: "09:00"
-      timezone: America/Regina
+    open-pull-requests-limit: 3
     cooldown:
       default-days: 7
-    open-pull-requests-limit: 10
-    versioning-strategy: increase
     groups:
-      release-note-none-pip-minor-and-patch:
-        applies-to: version-updates
-        patterns:
-          - "*"
-        update-types:
-          - minor
-          - patch
-      release-note-none-pip-security:
-        applies-to: security-updates
-        patterns:
-          - "*"
-
-  - package-ecosystem: nuget
-    directory: /scripts/launchbox_proof
-    schedule:
-      interval: weekly
-      day: monday
-      time: "09:15"
-      timezone: America/Regina
-    cooldown:
-      default-days: 7
-    open-pull-requests-limit: 5
-    groups:
-      release-note-none-launchbox-proof-nuget-minor-and-patch:
-        applies-to: version-updates
-        patterns:
-          - "*"
-        update-types:
-          - minor
-          - patch
-      release-note-none-launchbox-proof-nuget-security:
-        applies-to: security-updates
-        patterns:
-          - "*"
-
-  - package-ecosystem: nuget
-    directory: /contrib/launchbox
-    schedule:
-      interval: weekly
-      day: monday
-      time: "09:30"
-      timezone: America/Regina
-    cooldown:
-      default-days: 7
-    open-pull-requests-limit: 5
-    groups:
-      release-note-none-launchbox-plugin-nuget-minor-and-patch:
-        applies-to: version-updates
-        patterns:
-          - "*"
-        update-types:
-          - minor
-          - patch
-      release-note-none-launchbox-plugin-nuget-security:
-        applies-to: security-updates
-        patterns:
-          - "*"
+      actions:
+        patterns: ["*"]
+    commit-message:
+      prefix: "ci(deps)"
 
   - package-ecosystem: docker
     directory: /
     schedule:
       interval: weekly
-      day: tuesday
-      time: "09:00"
-      timezone: America/Regina
+      day: monday
+    open-pull-requests-limit: 2
     cooldown:
       default-days: 7
-    open-pull-requests-limit: 5
-    groups:
-      release-note-none-docker-minor-and-patch:
-        applies-to: version-updates
-        patterns:
-          - "*"
-        update-types:
-          - minor
-          - patch
-      release-note-none-docker-security:
-        applies-to: security-updates
-        patterns:
-          - "*"
+    commit-message:
+      prefix: "chore(deps)"
 
-  - package-ecosystem: docker-compose
+  - package-ecosystem: docker
+    directory: /.clusterfuzzlite
+    schedule:
+      interval: weekly
+      day: monday
+    open-pull-requests-limit: 1
+    cooldown:
+      default-days: 7
+    commit-message:
+      prefix: "chore(deps)"
+
+  - package-ecosystem: pip
     directory: /
     schedule:
       interval: weekly
-      day: tuesday
-      time: "09:15"
-      timezone: America/Regina
+      day: monday
+    open-pull-requests-limit: 2
     cooldown:
       default-days: 7
-    open-pull-requests-limit: 5
     groups:
-      release-note-none-compose-minor-and-patch:
-        applies-to: version-updates
-        patterns:
-          - "*"
-        update-types:
-          - minor
-          - patch
-      release-note-none-compose-security:
-        applies-to: security-updates
-        patterns:
-          - "*"
+      python:
+        update-types: ["minor", "patch"]
+    commit-message:
+      prefix: "chore(deps)"
 
-  - package-ecosystem: github-actions
-    directory: /
+  - package-ecosystem: gradle
+    directory: /desktop/android
     schedule:
       interval: weekly
-      day: wednesday
-      time: "09:00"
-      timezone: America/Regina
+      day: monday
+    open-pull-requests-limit: 2
     cooldown:
       default-days: 7
-    open-pull-requests-limit: 10
     groups:
-      release-note-none-actions-minor-and-patch:
-        applies-to: version-updates
-        patterns:
-          - "*"
-        update-types:
-          - minor
-          - patch
-      release-note-none-actions-security:
-        applies-to: security-updates
-        patterns:
-          - "*"
+      android:
+        patterns: ["*"]
+    commit-message:
+      prefix: "chore(deps)"
+
+  - package-ecosystem: npm
+    directory: /docker/igir
+    schedule:
+      interval: weekly
+      day: monday
+    open-pull-requests-limit: 2
+    cooldown:
+      default-days: 7
+    commit-message:
+      prefix: "chore(deps)"
+
+  # NuGet is deliberately absent: the Windows desktop project targets Windows and
+  # cannot be restored on the Linux runners that Dependabot's dependency
+  # submission uses (NETSDK1100), which turned a check red. Its NuGet
+  # dependencies are covered by the OSV-Scanner pull request check instead.

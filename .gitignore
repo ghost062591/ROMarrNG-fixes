@@ -2,11 +2,13 @@ __pycache__/
 *.pyc
 .env
 .venv/
+.venv-windows/
 venv/
 .pytest_cache/
 
 # Live state and scratch artefacts that accumulate beside a deployed install.
 romarr.json
+!packaging/proxmox/json/romarr.json
 romarr.json.*
 *.log
 *.jsonl
@@ -14,6 +16,7 @@ romarr.json.*
 *.sqlite
 *.sqlite-*
 backends/
+!romarr/backends/
 .rom-hub/
 .env.*
 broken-downloads-*.json
@@ -28,3 +31,11 @@ scripts/launchbox_proof/obj/
 contrib/launchbox/bin/
 contrib/launchbox/obj/
 .claude/
+
+# Native desktop build intermediates
+desktop/windows/obj/
+romarr-browser-extension/
+
+romarr/_version.py
+
+romarr/_build_info.py

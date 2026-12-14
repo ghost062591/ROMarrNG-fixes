@@ -284,3 +284,158 @@ def test_the_hint_reaches_every_surface_that_reports_the_path(tmp_path, monkeypa
     assert s.health()["library_path_hint"]
     assert s.status()["library_path_hint"]
     assert s.libraries_status()[0]["path_hint"]
+
+
+def test_retrobat_uses_system_folders_and_keeps_switch_generations_separate(tmp_path):
+    from romarr.libraries import LIBRARY_TYPES, RetroBatLibrary
+
+    root = tmp_path / "RetroBat" / "roms"
+    root.mkdir(parents=True)
+    service = svc(tmp_path)
+    service.store.settings["library_layout"] = "nested"
+    service.store.settings["platform_folders"] = {"ngc": "romm-gamecube"}
+    cfg = service.store.put_item("libraries", {
+        "type": "retrobat", "path": str(root), "is_default": True,
+        "platform_folders": {"snes": "custom-snes"},
+    })
+    service.reload_libraries()
+    fields = {field["name"] for field in LIBRARY_TYPES["retrobat"]["fields"]}
+    assert "path" in fields and "url" not in fields and "layout" not in fields
+    assert service.test_library(cfg)["ok"]
+    retrobat = service.library_for("switch")[1]
+    assert isinstance(retrobat, RetroBatLibrary)
+
+    cases = [("ngc", "gamecube", "game.iso"),
+             ("genesis-slash-megadrive", "megadrive", "game.md"),
+             ("snes", "custom-snes", "game.sfc"),
+             ("switch", "switch", "game.nsp"),
+             ("switch-2", "switch-2", "game.nsp")]
+    for platform, folder, filename in cases:
+        source = tmp_path / filename
+        payload = platform.encode().ljust(8 * 1024 * 1024, b"\0") if platform == "ngc" else platform.encode()
+        source.write_bytes(payload)
+        result = service.adopt(str(source), platform)
+        assert result["ok"], result
+        assert (root / folder / filename).read_bytes() == payload
+    assert retrobat.count() == len(cases)
+
+
+def test_romm_test_library_warns_on_platform_binding_and_duplicate_folder_mismatch(tmp_path):
+    """Issue #154 minor: warn when RomM fs_slug bindings or disk folders diverge from platform_folders."""
+    from romarr.clients import Romm
+
+    root = tmp_path / "roms"
+    (root / "Sony - PSX").mkdir(parents=True)
+    service = svc(tmp_path)
+
+    class Resp:
+        def __init__(self, payload, status=200):
+            self._payload = payload
+            self.status_code = status
+            self.ok = status < 400
+            self.text = ""
+
+        def json(self):
+            return self._payload
+
+        def raise_for_status(self):
+            if self.status_code >= 400:
+                raise RuntimeError(self.status_code)
+
+    class FakeSession:
+        def __init__(self, platforms_payload):
+            self.platforms_payload = platforms_payload
+
+        def get(self, url, params=None, headers=None, timeout=None, verify=None):
+            if url.endswith("/api/platforms"):
+                return Resp(self.platforms_payload)
+            return Resp({"items": [], "total": 0})
+
+    class StubRomm(Romm):
+        def reachable(self):
+            return True
+
+    # 1. ROMarr sets Sony - PSX, RomM still binds psx -> psx, AND stray psx/ exists on disk.
+    (root / "psx").mkdir()
+    service.store.update_settings({"platform_folders": {"psx": "Sony - PSX"}})
+    cfg = {"id": "romm-1", "type": "romm", "url": "http://romm.example",
+           "api_token": "tok", "path": str(root)}
+    backend_mismatch = StubRomm(
+        type("Cfg", (), {"base_url": "http://romm.example", "timeout": 5, "username": "", "password": "", "api_token": "tok"})(),
+        session=FakeSession([{"slug": "psx", "fs_slug": "psx", "display_name": "PlayStation", "rom_count": 5}]),
+    )
+    import romarr.app as app_mod
+    orig_builder = app_mod.build_library_from_config
+    try:
+        app_mod.build_library_from_config = lambda _c: backend_mismatch
+        res1 = service.test_library(cfg)
+        assert res1["ok"] is True and res1["path_ok"] is True
+        assert "Sony - PSX" in res1["message"]
+        assert res1["warnings"]
+
+        # 2. RomM expects Sony - PSX, ROMarr has no platform_folders override.
+        (root / "psx").rmdir()
+        service.store.update_settings({"platform_folders": {}})
+        backend_romm_custom = StubRomm(
+            type("Cfg", (), {"base_url": "http://romm.example", "timeout": 5, "username": "", "password": "", "api_token": "tok"})(),
+            session=FakeSession([{"slug": "psx", "fs_slug": "Sony - PSX", "display_name": "PlayStation", "rom_count": 0}]),
+        )
+        app_mod.build_library_from_config = lambda _c: backend_romm_custom
+        res2 = service.test_library(cfg)
+        assert res2["ok"] is True
+        assert "Sony - PSX" in res2["message"]
+
+        # 3. Both aligned (platform_folders=Sony - PSX, RomM fs_slug=Sony - PSX, no stray psx/),
+        # plus empty sibling RomM platforms like nintendo-dsi must not cause false warnings.
+        (root / "Nintendo - DS").mkdir()
+        service.store.update_settings({"platform_folders": {"psx": "Sony - PSX", "nds": "Nintendo - DS"}})
+        backend_aligned = StubRomm(
+            type("Cfg", (), {"base_url": "http://romm.example", "timeout": 5, "username": "", "password": "", "api_token": "tok"})(),
+            session=FakeSession([
+                {"slug": "psx", "fs_slug": "Sony - PSX", "display_name": "PlayStation", "rom_count": 5},
+                {"slug": "nds", "fs_slug": "Nintendo - DS", "display_name": "Nintendo DS", "rom_count": 0},
+                {"slug": "nintendo-dsi", "fs_slug": "nintendo-dsi", "display_name": "Nintendo DSi", "rom_count": 0},
+            ]),
+        )
+        app_mod.build_library_from_config = lambda _c: backend_aligned
+        res3 = service.test_library(cfg)
+        assert res3 == {"ok": True, "path_ok": True, "message": "Connected"}
+    finally:
+        app_mod.build_library_from_config = orig_builder
+
+
+def test_status_names_the_library_that_takes_unmatched_platforms(tmp_path):
+    """Discord report: a RomM library with no platforms said "nothing routes
+    here". That is true while another library is the default, and the page has
+    to say which one really takes everything else, default ticked or not."""
+    (tmp_path / "folder").mkdir()
+    (tmp_path / "romm").mkdir()
+    s = svc(tmp_path)
+    for item in list(s.store.list_items("libraries")):
+        s.store.delete_item("libraries", item["id"])
+    s.store.put_item("libraries", {"type": "folder", "name": "Folder", "enable": True,
+                                   "path": str(tmp_path / "folder")})
+    s.store.put_item("libraries", {"type": "romm", "name": "RomM", "enable": True,
+                                   "url": "http://romm.example", "path": str(tmp_path / "romm")})
+    s.reload_libraries()
+    rows = {r["name"]: r for r in s.libraries_status()}
+    # Nothing marked default: the first enabled library takes every platform.
+    assert rows["Folder"]["catches_rest"] is True
+    assert rows["RomM"]["catches_rest"] is False
+
+    romm = next(i for i in s.store.list_items("libraries") if i["name"] == "RomM")
+    s.store.put_item("libraries", {**romm, "is_default": True})
+    s.reload_libraries()
+    rows = {r["name"]: r for r in s.libraries_status()}
+    assert rows["RomM"]["catches_rest"] is True
+    assert rows["Folder"]["catches_rest"] is False
+
+
+def test_the_platforms_help_no_longer_promises_any_platform():
+    """"Empty means any platform" was only true for the default library."""
+    from romarr.libraries import _COMMON_LIBRARY_FIELDS
+    field = next(f for f in _COMMON_LIBRARY_FIELDS if f["name"] == "platforms")
+    assert "any platform" not in field["help"]
+    assert "Default" in field["help"]
+    # The first-enabled fallback is a real case (test above), so say it.
+    assert "first enabled library when none is marked" in field["help"]

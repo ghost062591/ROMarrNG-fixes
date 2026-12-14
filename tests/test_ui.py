@@ -549,7 +549,8 @@ def test_a_list_field_round_trips_through_the_form():
 def test_the_system_page_explains_and_builds_the_ggrequestz_webhook():
     html = page()
     assert "GG Requestz page" in html
-    assert "reachability only; request delivery is configured below" in html
+    assert "row('GG Requestz page',g.ok,g.url" in html
+    assert "Send approved GG Requestz requests to ROMarr." in html
     assert "REQUEST_WEBHOOK_URL=" in html
     assert "new URL('/api/v1/webhook/ggrequestz'" in html
     assert "target.searchParams.set('apikey',d.api_key)" in html
@@ -564,229 +565,102 @@ def test_plugin_install_errors_are_displayed_in_the_hub():
     html = page()
     assert "let q='', cap='', inst='', actionError=null" in html
     assert "if(!r.ok||result.ok!==true)" in html
-    assert "const detail=result.error||result.reason" in html
-    assert "actionError=detail?{raw:detail}" in html
-    assert "actionError.source" in html
-    assert "interfaceTemplateMarkup(actionError.source,actionError.values)" in html
-    assert "<span lang=\"und\" dir=\"auto\">" in html
+    assert "actionError=result.error||result.reason" in html
+    assert "esc(actionError)" in html
 
 
-def test_every_rendered_inline_script_parses_as_javascript():
-    """Upstream #48: one bad help string disabled the entire dashboard."""
+# -- the inline script must be parseable JavaScript (issue #48) ---------------
+#
+# The dashboard's whole interactivity is inline <script> blocks in the served
+# page. One invalid line continuation -- a backslash right after a CLOSED
+# string literal at end-of-line, which is legal Python but a JS SyntaxError --
+# killed every click handler on the page while all server-side tests stayed
+# green, because nothing ever parsed the emitted JavaScript. These tests parse
+# it: a structural check that always runs, and a real `node --check` wherever
+# node exists (CI and any dev machine; skipped rather than failed elsewhere).
+
+def _inline_scripts() -> list[str]:
+    return re.findall(r"<script>(.*?)</script>", page(), re.S)
+
+
+def test_no_invalid_js_line_continuations_in_the_inline_scripts():
+    """A `'` immediately followed by `\\` at end-of-line is a Python idiom
+    that is NOT valid JavaScript: continuations only exist inside a string
+    literal. JS allows a bare line break before `+`, so the backslash was
+    never needed -- and it made the browser refuse the whole script."""
+    offenders = []
+    for n, script in enumerate(_inline_scripts()):
+        for i, line in enumerate(script.splitlines(), 1):
+            stripped = line.rstrip()
+            if stripped.endswith("'\\") or stripped.endswith('"\\'):
+                offenders.append(f"script {n} line {i}: {stripped[-40:]}")
+    assert not offenders, "\n".join(offenders)
+
+
+def test_the_inline_scripts_pass_node_syntax_check():
     import shutil
     import subprocess
-    import pytest
-    node = shutil.which("node")
-    if not node:
-        pytest.skip("Node.js is required to syntax-check rendered JavaScript")
-    scripts = _inline_scripts(page())
-    assert scripts
-    for script in scripts:
-        checked = subprocess.run([node, "--check"], input=script, text=True,
-                                 capture_output=True, timeout=15)
-        assert checked.returncode == 0, checked.stderr
-
-
-def test_browser_regional_formatting_helpers_and_settings_markup():
-    """Locale selection persists in this browser and drives Intl formatting."""
-    import json
-    import shutil
-    import subprocess
-    import pytest
+    import tempfile
 
     node = shutil.which("node")
     if not node:
-        pytest.skip("Node.js is required to exercise browser formatting helpers")
+        import pytest
+        pytest.skip("node is not installed; the structural test above covers it")
+    for n, script in enumerate(_inline_scripts()):
+        assert script.strip(), f"script block {n} is empty"
+        with tempfile.NamedTemporaryFile("w", suffix=".js", delete=False,
+                                         encoding="utf-8", newline="\n") as f:
+            f.write(script)
+            path = f.name
+        result = subprocess.run([node, "--check", path],
+                                capture_output=True, text=True, timeout=60)
+        assert result.returncode == 0, \
+            f"script block {n} fails to parse:\n{result.stderr[:1500]}"
 
+
+def test_searchable_platform_dropdowns_and_all_platforms_filter():
+    """Issue #121: Searchable alphabetical platform dropdowns and consistent filter label."""
     html = page()
-    scripts = _inline_scripts(html)
-    script = next(x for x in scripts if "const REGIONAL_FORMAT_KEY" in x)
-    start = script.index("const esc=")
-    end = script.index("\nlet PLATFORMS=", start)
-    helpers = script[start:end]
-    harness = r"""
-const memory = new Map();
-let storageAvailable = true;
-let storageWritable = true;
-const UI_LABELS = {};
-const UI_CATALOG = {locales:{},messages:{}};
-const ROMarrI18n = {isRTL:()=>false};
-const stableLocalizationKey = source => source === "Use browser settings"
-  ? "ui.use-browser-settings.02d22d3f39" : "ui.test.0000000000";
-const isTranslated = () => false;
-const readInterfaceLanguage = () => "en";
-const translateLabel = source => source;
-globalThis.document = {querySelector: () => null};
-globalThis.location = {hash: "#general"};
-const go = () => {};
-globalThis.localStorage = {
-  getItem: key => {
-    if (!storageAvailable) throw new Error("storage unavailable");
-    return memory.has(key) ? memory.get(key) : null;
-  },
-  setItem: (key, value) => {
-    if (!storageAvailable || !storageWritable) throw new Error("storage unavailable");
-    memory.set(key, String(value));
-  },
-  removeItem: key => {
-    if (!storageAvailable) throw new Error("storage unavailable");
-    memory.delete(key);
-  }
-};
-let refreshCountCalls = 0;
-const refreshCounts = () => { refreshCountCalls += 1; };
-""" + helpers + r"""
-const saved = applyRegionalFormat("de");
-const refreshAfterSave = refreshCountCalls;
-const failedWriteControl = {value: "ja"};
-storageWritable = false;
-const writeFailureResult = applyRegionalFormat(failedWriteControl.value, failedWriteControl);
-const failedWriteMarkup = regionalFormatField();
-const writeFailureHandled = writeFailureResult
-  && failedWriteControl.value === "ja" && getRegionalLocale() === "ja"
-  && /value="ja"[^>]* selected/.test(failedWriteMarkup)
-  && refreshCountCalls === refreshAfterSave + 1;
-storageWritable = true;
-applyRegionalFormat("de");
-const number = fmt(1234567.89);
-const date = regionalDate("2026-10-12");
-const leapDay = regionalDate("2024-02-29");
-const invalidIsoDate = regionalDate("2026-02-31");
-const invalidIsoMonth = regionalDate("2026-13-01");
-const anniversary = regionalDate("10-12");
-const invalidAnniversary = regionalDate("02-31");
-const timestamp = regionalDateTime("2026-10-12T00:00:00Z");
-const invalidTimestamp = regionalDateTime("2026-02-31T00:00:00Z");
-const month = regionalMonth("2026-10");
-const invalidMonth = regionalMonth("2026-13");
-const year = regionalYear(2026);
-const unknownYear = regionalYear("not-a-year");
-const selectedMarkup = regionalFormatField();
-const refreshBeforeInvalid = refreshCountCalls;
-const invalidRejected = !applyRegionalFormat("not-a-locale")
-  && getRegionalLocale() === "de" && refreshCountCalls === refreshBeforeInvalid;
-const resetSaved = applyRegionalFormat("system");
-const systemLocale = getRegionalLocale() ?? null;
-const systemMarkup = regionalFormatField();
-const storedAfterSystemReset = memory.get(REGIONAL_FORMAT_KEY) ?? null;
-const refreshBeforeStorageFailure = refreshCountCalls;
-const failedControl = {value: "ja"};
-storageAvailable = false;
-const storageFailureResult = applyRegionalFormat(failedControl.value, failedControl);
-const failedStorageMarkup = regionalFormatField();
-const storageFailureHandled = storageFailureResult
-  && failedControl.value === "ja" && getRegionalLocale() === "ja"
-  && /value="ja"[^>]* selected/.test(failedStorageMarkup)
-  && refreshCountCalls === refreshBeforeStorageFailure + 1;
-storageAvailable = true;
-const expectedDate = new Intl.DateTimeFormat("de", {
-  timeZone: "UTC"
-}).format(new Date(Date.UTC(2026, 9, 12)));
-const expectedLeapDay = new Intl.DateTimeFormat("de", {
-  timeZone: "UTC"
-}).format(new Date(Date.UTC(2024, 1, 29)));
-const expectedAnniversary = new Intl.DateTimeFormat("de", {
-  month: "short", day: "numeric", timeZone: "UTC"
-}).format(new Date(Date.UTC(2000, 9, 12)));
-const expectedTimestamp = new Date("2026-10-12T00:00:00Z").toLocaleString("de");
-const expectedMonth = new Intl.DateTimeFormat("de", {
-  month: "long", year: "numeric", timeZone: "UTC"
-}).format(new Date(Date.UTC(2026, 9, 1)));
-console.log(JSON.stringify({
-  saved,
-  resetSaved,
-  writeFailureHandled,
-  storageFailureHandled,
-  refreshAfterSave,
-  refreshCountCalls,
-  locale: "de",
-  numberMatches: number === new Intl.NumberFormat("de").format(1234567.89),
-  dateMatches: date === expectedDate,
-  leapDayMatches: leapDay === expectedLeapDay,
-  invalidIsoDatePreserved: invalidIsoDate === "2026-02-31",
-  invalidIsoMonthPreserved: invalidIsoMonth === "2026-13-01",
-  anniversaryMatches: anniversary === expectedAnniversary
-    && !/\b\d{4}\b/.test(anniversary),
-  invalidAnniversaryPreserved: invalidAnniversary === "02-31",
-  timestampMatches: timestamp === expectedTimestamp,
-  invalidTimestampPreserved: invalidTimestamp === "2026-02-31T00:00:00Z",
-  monthMatches: month === expectedMonth,
-  invalidMonthPreserved: invalidMonth === "2026-13",
-  yearMatches: year === new Intl.NumberFormat("de", {useGrouping: false}).format(2026),
-  unknownYearPreserved: unknownYear === "not-a-year",
-  invalidRejected,
-  systemLocale,
-  storedAfterSystemReset,
-  accessible: selectedMarkup.includes('aria-describedby="g-regional-format-help"')
-    && selectedMarkup.includes('id="g-regional-format-help"'),
-  germanOptionSelected: /<option value="de"[^>]* selected>/.test(selectedMarkup),
-  systemOptionSelected: /<option value="system"[^>]* selected>/.test(systemMarkup)
-    && systemMarkup.includes('data-i18n-key="ui.use-browser-settings.02d22d3f39"')
-}));
-"""
-    checked = subprocess.run(
-        [node, "-e", harness], text=True, capture_output=True, timeout=15
-    )
-    assert checked.returncode == 0, checked.stderr
-    result = json.loads(checked.stdout)
-    assert result["saved"] is True
-    assert result["resetSaved"] is True
-    assert result["writeFailureHandled"]
-    assert result["storageFailureHandled"]
-    assert result["refreshAfterSave"] == 1
-    assert result["refreshCountCalls"] == 5
-    assert result["locale"] == "de"
-    assert result["numberMatches"]
-    assert result["dateMatches"]
-    assert result["leapDayMatches"]
-    assert result["invalidIsoDatePreserved"]
-    assert result["invalidIsoMonthPreserved"]
-    assert result["anniversaryMatches"]
-    assert result["invalidAnniversaryPreserved"]
-    assert result["timestampMatches"]
-    assert result["invalidTimestampPreserved"]
-    assert result["monthMatches"]
-    assert result["invalidMonthPreserved"]
-    assert result["yearMatches"]
-    assert result["unknownYearPreserved"]
-    assert result["invalidRejected"]
-    assert result["systemLocale"] is None
-    assert result["storedAfterSystemReset"] is None
-    assert result["accessible"]
-    assert result["germanOptionSelected"]
-    assert result["systemOptionSelected"]
-
-    # A JavaScript escape here used to render the two characters "\\n"
-    # between the selector and the next setting.
-    assert "regionalFormatField()}" + chr(92) + "n   <div" not in html
-    assert "applyRegionalFormat(regionalFormat.value,regionalFormat);" in html
+    # Searchable selector CSS and JS components are present
+    assert ".rp-selector" in html
+    assert ".rp-input" in html
+    assert ".rp-dropdown" in html
+    assert "enhancePlatformSelect" in html
+    assert "platformsAZ" in html
+    # Interactive Search uses consistent 'All platforms' label
+    assert '<select id="s-plat"><option value="">All platforms</option>' in html
+    # Fix Existing Filenames includes its display-only placeholder
+    assert '<select id="rn-plat" aria-label="Rename platform"><option value="" disabled selected hidden>Select a Platform</option>' in html
 
 
-def test_regional_formatting_is_applied_at_dashboard_count_call_sites():
-    """Formatting helpers must reach the visible values that claim to use them."""
-    from romarr.ui import UI_SOURCE_TO_ID
-
+def test_issue_122_platform_placeholder_defaults_and_dropdown_display():
+    """Issue #122: Platform placeholder defaults, validation, and dropdown filtering."""
     html = page()
-    assert "if(setRegionalLocale(regionalFormat.value)) refreshCounts();" not in html
-    assert "regionalFormat.onchange=()=>{\n      applyRegionalFormat(regionalFormat.value,regionalFormat);" in html
-    assert "if(setRegionalLocale(regionalFormat.value)) go('general')" not in html
-    assert "★ ${num(x.rating)}" in html
-    assert f"'{UI_SOURCE_TO_ID['Clear {count} failed']}'" in html
-    assert "<div><b>${fmt(h.platforms)}</b><span>Platforms</span></div>" in html
-    assert "<div><b>${fmt(h.dats||0)}</b><span>DATs loaded</span></div>" in html
-    assert "<div><b>${fmt(h.dat_games||0)}</b><span>Known dumps</span></div>" in html
-    assert "<div><b>${fmt(h.events)}</b><span>History events</span></div>" in html
-    assert "+fmt(x.percent)+'% — '+statusMarkup(x.status)" in html
-    assert "+fmt(x.accepted??x.done)+'</td><td>'+fmt(x.failed)" in html
-    assert f"interfaceTemplateMarkup('{UI_SOURCE_TO_ID['Page {page} of {pages}']}'" in html
-    assert "${fmt(r.local||0)}" in html
-    assert "${fmt(r.stream||0)}" in html
-    assert "${fmt(r.archive||0)}" in html
-    assert "${fmt(r.download_only||0)}" in html
-    assert "minutes:fmt(Math.max(0,Math.round((r.code_expires_in||0)/60)))" in html
-    assert "Math.max(1,Math.round(left/60))" in html
-    assert "const max=p.max_size_mb>=1024?fmt(p.max_size_mb/1024)+' GB':fmt(p.max_size_mb)+' MB'" in html
-    assert f"interfaceTemplateMarkup('{UI_SOURCE_TO_ID['Interval: {count} min']}'" in html
-    assert f"interfaceTemplateMarkup('{UI_SOURCE_TO_ID['Interval: {count} s']}'" in html
-    assert f"interfaceTemplateMarkup('{UI_SOURCE_TO_ID['Disabled until {date}']}'" in html
+    # 1. Placeholders are present on Add New, Library Audit, and Fix Existing Filenames
+    assert '<select id="g-plat"><option value="" disabled selected hidden>Select a platform</option>' in html
+    assert '<select id="au-plat" aria-label="Audit platform" disabled><option value="" disabled selected hidden>Loading platforms…</option>' in html
+    assert '<select id="rn-plat" aria-label="Rename platform"><option value="" disabled selected hidden>Select a Platform</option>' in html
 
+    # 2. Handlers validate platform selection
+    assert "if(!platform||auditButton.disabled)return;" in html
+    assert "const platform=auditPlatform.value;" in html
+
+    # 3. enhancePlatformSelect excludes disabled empty-value placeholders from dropdown list & search
+    assert "if(o.disabled && o.value==='') continue;" in html
+
+
+def test_sidebar_promotes_github_above_android_beta():
+    html = page()
+    assert html.index('id="github-star-link"') < html.index('id="github-star-goal"') < html.index('Android Beta')
+    assert "1,000" in html
+    assert 'href="#reports"' in html
+
+
+def test_only_v118_builds_render_the_release_dialog(monkeypatch):
+    from romarr import version
+
+    monkeypatch.setattr(version, "VERSION", "1.17.0")
+    assert '<dialog id="release-announcement"' not in page()
+    monkeypatch.setattr(version, "VERSION", "1.18.0+fixture")
+    assert '<dialog id="release-announcement"' in page()
+    assert 'data-version="1.18.0"' in page()

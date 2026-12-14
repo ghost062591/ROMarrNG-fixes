@@ -1030,6 +1030,31 @@ def test_restore_round_trips_a_backup(server):
     assert "password" in json.loads(body)["warning"].lower()
 
 
+def test_restore_settings_are_serialized_with_update_launch(server):
+    """A restore must hold the same settings lock as update launching."""
+    base, service = server
+    service.store.settings["min_seeders"] = 7
+    status, backup, _ = get(base + "/api/v1/backup", key="testkey")
+    assert status == 200
+    service.store.settings["min_seeders"] = 1
+
+    class GuardedSettings(dict):
+        """Reject restore-time writes made without the updater lock."""
+
+        def update(self, values=(), **kwargs):
+            """Detect writes of the restored preference in the HTTP thread."""
+            if isinstance(values, dict) and values.get("min_seeders") == 7:
+                assert service._lock.locked(), (
+                    "restore changed settings outside the update launch lock")
+            return super().update(values, **kwargs)
+
+    service.store.settings = GuardedSettings(service.store.settings)
+    code, _, _ = get(base + "/api/v1/restore", key="testkey",
+                     method="POST", body=json.loads(backup))
+    assert code == 200
+    assert service.store.settings["min_seeders"] == 7
+
+
 def test_export_offers_csv(server):
     base, _ = server
     code, body, headers = get(base + "/api/v1/export?what=wanted&format=csv",
@@ -1065,108 +1090,19 @@ def test_ordinary_browsing_is_not_rate_limited(server):
     codes = [get(base + "/api/v1/game", key="testkey")[0] for _ in range(20)]
     assert set(codes) == {200}
 
+@pytest.mark.parametrize("during_headers", [True, False])
+def test_response_writer_closes_disconnected_browser(during_headers):
+    from types import SimpleNamespace
 
-def test_complete_game_bundle_is_authenticated_and_request_scoped(server, tmp_path, monkeypatch):
-    base, service = server
-    root = tmp_path / "library"
-    game = root / "ps5" / "Test Game"
-    for number in range(120):
-        path = game / "assets" / f"{number}.bin"
-        path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_bytes(b"game")
-    monkeypatch.setattr(service, "library_for", lambda _: ({"path": str(root)}, None))
-    monkeypatch.setattr(service, "library_view", lambda **_: {"items": [
-        {"id": str(game), "name": "Test Game", "platform": "ps5"},
-    ]})
-    service.store.put_seerr_request(SeerrRequest("seerr-1", "Test Game", "ps5"))
-    service.store.put_seerr_request(SeerrRequest("seerr-2", "Other Game", "ps5"))
-    route = base + "/api/v1/integration/requests/seerr-1/assets"
-    assert get(route)[0] == 401
-    status, body, _ = get(route, key="testkey")
-    assert status == 200
-    result = json.loads(body)
-    assert result["bundleSupported"] is True
-    [asset] = result["assets"]
-    download = route + "/" + asset["id"]
-    assert get(download)[0] == 401
-    status, body, headers = get(download, key="testkey")
-    assert status == 200
-    assert headers["Content-Type"] == "application/x-tar"
-    assert len(body) == asset["size"] == int(headers["Content-Length"])
-    with tarfile.open(fileobj=io.BytesIO(body)) as archive:
-        assert len(archive.getnames()) == 120
-        assert archive.extractfile("assets/119.bin").read() == b"game"
-    status, resumed, headers = get(download, key="testkey", byte_range="bytes=1024-2047")
-    assert status == 206
-    assert resumed == body[1024:2048]
-    assert headers["Content-Range"] == f"bytes 1024-2047/{len(body)}"
-    assert get(download, key="testkey", byte_range=f"bytes={len(body)}-")[0] == 416
-    assert get(download.replace("seerr-1", "seerr-2"), key="testkey")[0] == 404
+    def disconnected(*args):
+        raise BrokenPipeError("browser cancelled fetch")
 
-
-def test_seerr_request_views_do_not_return_host_paths(server, tmp_path, monkeypatch):
-    base, service = server
-    root = tmp_path / "private-library-root"
-    asset = root / "snes" / "Chrono Trigger.sfc"
-    asset.parent.mkdir(parents=True)
-    asset.write_bytes(b"rom")
-    monkeypatch.setattr(service, "library_for", lambda _: ({"path": str(root)}, None))
-    request = SeerrRequest(
-        "seerrng:path-privacy",
-        "Chrono Trigger",
-        "snes",
-        status="available",
-        assets=[str(asset)],
-    )
-    service.store.put_seerr_request(request)
-
-    for path in (
-        "/api/v1/integration/requests",
-        "/api/v1/integration/requests/current",
-        "/api/v1/integration/requests/seerrng:path-privacy",
-    ):
-        code, body, _ = get(base + path, key=service.auth.integration_key)
-        assert code == 200
-        assert str(root).encode() not in body
-        payload = json.loads(body)
-        row = payload["requests"][0] if isinstance(payload, dict) and "requests" in payload else payload
-        for field in SEERR_CONTRACT_V2["privacy"]["requestStatusForbiddenFields"]:
-            assert field not in row
-        assert row["deliverable"] is True
-
-
-def test_generic_external_request_contract_coexists_with_seerrng(server):
-    base, service = server
-    dispatched = threading.Event()
-
-    def request(game, platform, external_request_id=""):
-        dispatched.set()
-        return {"ok": False, "error": "no usable release"}
-
-    service.request = request
-    code, raw, _ = get(
-        base + "/api/v1/integration/requests", key="testkey", method="POST",
-        body={"name": "Chrono Trigger", "platform": "snes"},
-    )
-    assert code == 202
-    created = json.loads(raw)
-    assert created["request_id"].startswith("ext:")
-    assert created["name"] == "Chrono Trigger"
-    assert created["platform"] == "snes"
-    assert dispatched.wait(2)
-
-    code, raw, _ = get(
-        base + "/api/v1/integration/requests/current", key="testkey")
-    assert code == 200
-    assert json.loads(raw)["request_id"] == created["request_id"]
-
-    code, raw, _ = get(
-        base + "/api/v1/integration/requests", key="testkey")
-    assert code == 200
-    assert json.loads(raw)["requests"][0]["request_id"] == created["request_id"]
-
-    code, raw, _ = get(base + "/api/v1/integration/info", key="testkey")
-    assert code == 200
-    info = json.loads(raw)
-    assert info["name"] == "ROMarrNG"
-    assert info["supports_resume"] is True
+    handler_type = make_handler(None)
+    handler = handler_type.__new__(handler_type)
+    handler.close_connection = False
+    handler.send_response = lambda *args: None
+    handler.send_header = lambda *args: None
+    handler.end_headers = disconnected if during_headers else lambda: None
+    handler.wfile = SimpleNamespace(write=disconnected)
+    handler._json(200, {"ok": True})
+    assert handler.close_connection

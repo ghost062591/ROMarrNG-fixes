@@ -109,6 +109,8 @@ def _playwright():
     Deferred rather than top-level so `import romarr.app` does not pay the
     driver's import cost unless browser acquisition is used.
     """
+    if os.environ.get("ROMARR_ANDROID") == "1":
+        raise Unavailable("Headless Browser is not bundled with the Android app. Connect to a ROMarr server with browser support.")
     try:
         from playwright.sync_api import sync_playwright
     except ImportError as err:

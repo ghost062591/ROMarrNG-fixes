@@ -1,23 +1,17 @@
-## Summary
+## What and why
 
-<!-- Describe the change and its user impact. -->
+<!-- What changes, and the problem it solves. Link the issue: Fixes #123 -->
 
-## Merge
+## How it was verified
 
-Use `main` as the target. Open a pull request only when current GitHub rules require one; push directly
-when they allow it. Keep a pull request current with `main` only when those rules require it. Merge
-after the checks and approvals required by current rules are satisfied. An explicit maintainer's
-direction to merge is sufficient; no additional review or approval is required beyond those rules.
-Use any merge method enabled in GitHub.
+<!-- Tests added or changed, and anything you ran by hand. A bug fix needs a test that fails without it. -->
 
-## Release note
+- [ ] `python -m pytest tests/ -q` passes (or the failing tests are unrelated and named below)
+- [ ] New behaviour has tests; a bug fix has a regression test
+- [ ] No credentials, tokens, private URLs or personal data in the diff, tests or fixtures
+- [ ] Docs updated where behaviour or settings changed
+- [ ] Security-relevant changes (auth, open routes, archive extraction, plugins, secrets handling) are called out here and keep `SECURITY.md` accurate
 
-For any user-facing change, add one structured fragment under `release-notes/` describing it. A
-single fragment may cover related user-facing changes in the same pull request.
+## Notes for the reviewer
 
-- [ ] I added a validated release-note fragment under `release-notes/` for this user-facing change.
-- [ ] This change is internal-only and needs no release-note fragment.
-
-For internal-only work, select the second option or put `release-note: none` on its own line in
-the PR description. For direct pushes or merge checks that read commit messages, put the same
-marker on its own line in the commit message.
+<!-- Anything risky, anything deliberately left out, follow-ups. -->

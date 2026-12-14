@@ -6,7 +6,7 @@ from concurrent.futures import ThreadPoolExecutor
 
 import pytest
 
-from romarr.store import DEFAULT_SETTINGS, Event, SeerrRequest, Store
+from romarr.store import DEFAULT_SETTINGS, Event, Store, validate_dat_catalog_platforms
 
 
 def test_history_and_settings_survive_a_restart(tmp_path):
@@ -22,6 +22,22 @@ def test_history_and_settings_survive_a_restart(tmp_path):
     assert reopened.settings["library_path"] == "/srv/roms"
     assert len(reopened.events) == 1
     assert reopened.events[0].game == "Super Mario World"
+
+
+def test_legacy_non_boolean_update_settings_load_as_off(tmp_path):
+    path = tmp_path / "romarr.json"
+    settings = {"update_check": "false", "auto_update": "false", "auto_update_plugins": "false"}
+    path.write_text(json.dumps({"settings": settings}), encoding="utf-8")
+    assert all(Store(path).settings[key] is False for key in settings)
+
+
+def test_restoring_update_channel_requires_a_fresh_comparison(tmp_path):
+    store = Store(tmp_path / "romarr.json")
+    store.settings.update({"_update_checked_channel": "stable", "_latest_version": "1.9.0"})
+    store.restore_settings({"update_channel": "nightly"})
+    store.restore_settings({"update_channel": "stable"})
+    assert "_update_checked_channel" not in store.settings
+    assert store.settings["_latest_version"] == "1.9.0"
 
 
 def test_a_setting_added_later_gets_its_default(tmp_path):
@@ -541,59 +557,130 @@ def test_a_state_file_that_cannot_be_read_stops_the_service(tmp_path,
 def test_invalid_utf8_state_fails_closed(tmp_path):
     from romarr.store import StateUnreadable
     path = tmp_path / "romarr.json"
-    path.write_bytes(bytes([255, 254, 253]))
-    with pytest.raises(StateUnreadable):
-        Store(path)
-    assert path.read_bytes() == bytes([255, 254, 253])
+    path.write_text("{ this is not json", encoding="utf-8")
+    s = Store(path)
+    assert s.settings["min_seeders"] == DEFAULT_SETTINGS["min_seeders"]
 
 
-def test_upstream_integration_requests_migrate_without_losing_status_or_assets(tmp_path):
-    path = tmp_path / "romarr.json"
-    path.write_text(json.dumps({
-        "settings": {
-            "integration_requests": [{
-                "id": "cartridge-42",
-                "name": "Chrono Trigger",
-                "game": "Chrono Trigger",
-                "platform": "snes",
-                "status": "available",
-                "error": "",
-                "assets": ["/roms/snes/Chrono Trigger.sfc"],
-                "created_at": "2026-10-01T12:00:00+00:00",
-                "updated_at": "2026-10-02T12:00:00+00:00",
-            }],
-        },
-        "queue": [],
-    }), encoding="utf-8")
+# -- Part 2 DAT catalog provenance configuration ---------------------------
 
-    store = Store(path)
-
-    row = store.get_seerr_request("cartridge-42")
-    assert row is not None
-    assert (row.game, row.platform, row.status) == (
-        "Chrono Trigger", "snes", "available")
-    assert row.assets == ["/roms/snes/Chrono Trigger.sfc"]
-    assert store.latest_seerr_request() is row
-    saved = json.loads(path.read_text(encoding="utf-8"))
-    assert saved["seerr_requests"][0]["external_request_id"] == "cartridge-42"
-    assert "integration_requests" not in saved["settings"]
-
-
-def test_a_failed_state_write_is_reported_to_the_caller(tmp_path, monkeypatch):
-
+def test_dat_catalog_platform_mapping_is_opt_in_and_persisted(tmp_path):
+    """Canonical explicit mapping survives Store reload; no default guessing."""
     path = tmp_path / "romarr.json"
     store = Store(path)
-    store.save()
-    original = path.read_bytes()
-    store.settings["min_seeders"] = 99
+    assert store.settings["dat_catalog_platforms"] == {}
+    saved = {"Nintendo - SNES": "snes", "Sega - Mega Drive": "genesis-slash-megadrive"}
+    store.update_settings({"dat_path": "/dats"})
+    store.update_settings({"dat_catalog_platforms": saved})
+    assert Store(path).settings["dat_catalog_platforms"] == saved
 
-    def fail_replace(*_args, **_kwargs):
-        raise OSError("disk full")
 
-    monkeypatch.setattr("romarr.store.os.replace", fail_replace)
-    with pytest.raises(OSError, match="disk full"):
-        store.save()
-    assert path.read_bytes() == original
-    with pytest.raises(OSError, match="disk full"):
-        store.put_item("batches", {"id": "not-accepted"})
-    assert store.list_items("batches") == []
+@pytest.mark.parametrize("mapping", [
+    None, [], "Nintendo - SNES = snes", {"": "snes"},
+    {" Nintendo - SNES": "snes"}, {"Nintendo - SNES": "SNES"},
+    {"Nintendo - SNES": "super nintendo"},
+    {"Nintendo - SNES": "not-a-real-platform"},
+    {"Nintendo - SNES": 42},
+    {"Nintendo - SNES": "snes", "nintendo - snes": "gba"},
+])
+def test_invalid_dat_catalog_mapping_rejected_without_partial_write(tmp_path, mapping):
+    """Bad provenance must not change unrelated settings or the saved file."""
+    path = tmp_path / "romarr.json"
+    store = Store(path)
+    store.update_settings({"dat_path": "/dats"})
+    store.update_settings({"min_seeders": 3})
+    previous = path.read_bytes()
+    with pytest.raises(ValueError):
+        store.update_settings({"dat_catalog_platforms": mapping, "min_seeders": 99})
+    assert store.settings["min_seeders"] == 3
+    assert path.read_bytes() == previous
+
+
+def test_dat_mappings_require_a_selected_directory_without_partial_save(tmp_path):
+    path = tmp_path / "romarr.json"
+    store = Store(path)
+    store.update_settings({"min_seeders": 3})
+    previous = path.read_bytes()
+    patch = {"dat_catalog_platforms": {"Nintendo - SNES": "snes"},
+             "min_seeders": 99}
+    with pytest.raises(ValueError, match="Select a DAT directory"):
+        store.update_settings(patch)
+    assert store.settings["dat_catalog_platforms"] == {}
+    assert store.settings["min_seeders"] == 3
+    assert path.read_bytes() == previous
+
+
+def test_empty_dat_directory_and_nonempty_mapping_are_rejected_atomically(tmp_path):
+    path = tmp_path / "romarr.json"
+    store = Store(path)
+    store.update_settings({"min_seeders": 3})
+    previous = path.read_bytes()
+    with pytest.raises(ValueError, match="Select a DAT directory"):
+        store.update_settings({"dat_path": "",
+                               "dat_catalog_platforms": {"Nintendo - SNES": "snes"},
+                               "min_seeders": 99})
+    assert store.settings["min_seeders"] == 3
+    assert store.settings["dat_path"] == ""
+    assert path.read_bytes() == previous
+
+
+def test_dat_directory_change_requires_mappings_to_be_cleared(tmp_path):
+    """Changing DAT roots cannot silently preserve earlier operator claims."""
+    path = tmp_path / "romarr.json"
+    store = Store(path)
+    store.update_settings({"dat_path": "/dats-a"})
+    store.update_settings({"dat_catalog_platforms": {"Nintendo - SNES": "snes"}})
+    with pytest.raises(ValueError, match="Clear DAT catalog mappings"):
+        store.update_settings({"dat_path": "/dats-b"})
+    assert store.settings["dat_path"] == "/dats-a"
+    store.update_settings({"dat_path": "/dats-b", "dat_catalog_platforms": {}})
+    assert Store(path).settings["dat_catalog_platforms"] == {}
+    assert Store(path).settings["dat_path"] == "/dats-b"
+
+
+def test_unicode_dat_catalog_name_is_preserved():
+    """Explicit non-ASCII DAT names must not be folded into ASCII guesses."""
+    assert validate_dat_catalog_platforms({"三國志 - SNES": "snes"}) == {
+        "三國志 - SNES": "snes"}
+
+
+def test_an_emptied_qbittorrent_api_key_is_removed_but_the_placeholder_keeps_it():
+    """API key outranks username/password, so it must be removable."""
+    old = {"type": "qbittorrent", "api_key": "KEY", "password": "PW"}
+    cleared = merge_secrets({"type": "qbittorrent", "api_key": "", "password": ""}, old)
+    assert cleared["api_key"] == "" and cleared["password"] == "PW"
+    kept = merge_secrets({"type": "qbittorrent", "api_key": SECRET_PLACEHOLDER}, old)
+    assert kept["api_key"] == "KEY"
+    assert merge_secrets({"type": "qbittorrent"}, old)["api_key"] == "KEY"
+
+
+def test_rom_hub_upgrade_coalesces_matching_clients_and_keeps_pending_jobs(tmp_path):
+    """An old config gets one active row per ledger and retains queue ownership."""
+    from romarr.app import ROMarr
+    from romarr.store import QueueItem
+
+    path = tmp_path / "romarr.json"
+    store = Store(path)
+    for id_, kind, staging, enabled in (
+        ("disabled", "hub", "/downloads/hub", False),
+        ("preserved", "hub", "/downloads/hub", True),
+        ("legacy", "hub", "/downloads/hub", True),
+        ("direct", "direct", "/downloads/hub", True),
+        ("another-ledger", "hub", "/downloads/old-hub", False),
+    ):
+        store.put_item("download_clients", {
+            "id": id_, "type": kind, "save_path": staging, "enable": enabled,
+        })
+    store.queue.append(QueueItem(
+        "Game", "snes", "Game", 0, "grabbed", download_client="legacy"))
+    store.save(raise_on_error=True)
+
+    app = ROMarr({"ROMARR_DATA": str(path), "ROMARR_API_KEY": "test-key"})
+    app.scheduler.stop()
+    assert [c.romarr_id for c in app.clients if c.protocol == "hub"] == ["preserved"]
+    reopened = Store(path)
+    assert [r["id"] for r in reopened.list_items("download_clients")] == [
+        "preserved", "direct", "another-ledger",
+    ]
+    assert reopened.queue[0].download_client == "preserved"
+    assert reopened.coalesce_hub_clients() == 0

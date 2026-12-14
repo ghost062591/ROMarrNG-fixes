@@ -21,9 +21,7 @@ from __future__ import annotations
 
 import json
 import logging
-import re
-import ntpath
-from pathlib import PurePosixPath
+from pathlib import PurePosixPath, PureWindowsPath
 import xml.etree.ElementTree as ET
 from xml.dom import minidom
 from datetime import datetime, timezone
@@ -103,6 +101,8 @@ LAUNCHBOX_PLATFORMS = {
     "msx": "Microsoft MSX",
     "msx2": "Microsoft MSX2",
     "sharp-x68000": "Sharp X68000",
+    "pc-8800-series": "NEC PC-8801",
+    "pc-9800-series": "NEC PC-9801",
     "dos": "MS-DOS",
     "arcade": "Arcade",
     "philips-cd-i": "Philips CD-i",
@@ -133,6 +133,8 @@ ESDE_FOLDERS = {
     "jaguar": "atarijaguar",
     "philips-cd-i": "cdimono1",
     "sharp-x68000": "x68000",
+    "pc-8800-series": "pc88",
+    "pc-9800-series": "pc98",
     "vic-20": "vic20",
     "3do": "3do",
     "sfam": "snes",
@@ -153,6 +155,34 @@ def _pretty(root: ET.Element) -> str:
     raw = ET.tostring(root, encoding="utf-8")
     return minidom.parseString(raw).toprettyxml(indent="  ", encoding="utf-8") \
         .decode("utf-8")
+
+
+def mapped_rows(rows: list[dict], source: str, destination: str) -> list[dict]:
+    """Translate only files under a requested mount, even across OS styles."""
+    if not source and not destination:
+        return rows
+
+    def parse(value):
+        if PureWindowsPath(value).drive:
+            return PureWindowsPath(value)
+        return PurePosixPath(value)
+
+    old, new = parse(source), parse(destination)
+    if not old.is_absolute() or not new.is_absolute() or ".." in (*old.parts, *new.parts):
+        raise ValueError("Give an absolute server folder and an absolute device folder")
+    out = []
+    for row in rows:
+        path = parse(row["path"])
+        if type(path) is not type(old) or ".." in path.parts or not path.is_relative_to(old):
+            continue
+        relative = path.relative_to(old)
+        candidate = new.joinpath(*relative.parts)
+        if (candidate.anchor != new.anchor or not candidate.is_relative_to(new)
+                or candidate.parts[len(new.parts):] != relative.parts
+                or (isinstance(new, PureWindowsPath) and any(":" in part for part in relative.parts))):
+            continue
+        out.append({**row, "path": str(candidate)})
+    return out
 
 
 def to_launchbox(rows: list[dict]) -> str:
@@ -178,39 +208,15 @@ def to_launchbox(rows: list[dict]) -> str:
         ET.SubElement(game, "ID").text = str(row.get("id") or "")
         if row.get("region"):
             ET.SubElement(game, "Region").text = str(row["region"])
-        notes = str(row.get("notes") or "")
-        details = []
-        if row.get("desc"):
-            details.append(str(row["desc"]))
-        if row.get("released"):
-            details.append(f"Released: {row['released']}")
-        if row.get("genres"):
-            details.append("Genres: " + ", ".join(map(str, row["genres"])))
-        if row.get("matched_by"):
-            details.append("ROMarr match: " + str(row["matched_by"]))
-        if details:
-            notes = "\n".join(part for part in (notes, *details) if part)
-        if notes:
-            ET.SubElement(game, "Notes").text = notes
-        if row.get("desc"):
-            ET.SubElement(game, "Overview").text = str(row["desc"])
-        if row.get("released"):
-            ET.SubElement(game, "ReleaseDate").text = str(row["released"])
-        if row.get("genres"):
-            ET.SubElement(game, "Genres").text = ", ".join(
-                str(value) for value in row["genres"] if str(value))
-        if row.get("cover"):
-            ET.SubElement(game, "FrontImage").text = str(row["cover"])
-        # ROMarr knows something LaunchBox has no field for: whether the file
-        # verified against a DAT. It goes in Notes rather than being dropped,
-        # because it is the most useful thing in the row.
+        # The portable LaunchBox Notes field retains these even when a
+        # particular importer does not offer a native tag collection.
+        notes = [str(row["notes"])] if row.get("notes") else []
         if row.get("verified"):
-            existing = game.find("Notes")
-            note = f"ROMarr: {row['verified']}"
-            if existing is None:
-                ET.SubElement(game, "Notes").text = note
-            else:
-                existing.text = f"{existing.text}\n{note}"
+            notes.append(f"ROMarr: {row['verified']}")
+        if row.get("tags"):
+            notes.append("ROMarr tags: " + ", ".join(row["tags"]))
+        if notes:
+            ET.SubElement(game, "Notes").text = "\n".join(notes)
         written += 1
     log.info("LaunchBox export: %d of %d rows had a path", written, len(rows))
     return _pretty(root)
@@ -238,28 +244,17 @@ def to_gamelist(rows: list[dict]) -> str:
         game = ET.SubElement(root, "game")
         ET.SubElement(game, "path").text = f"./{relative}"
         ET.SubElement(game, "name").text = str(row.get("title") or name)
-        if row.get("desc"):
-            ET.SubElement(game, "desc").text = str(row["desc"])
-        if row.get("region"):
-            ET.SubElement(game, "region").text = str(row["region"])
-        if row.get("cover_path"):
-            ET.SubElement(game, "image").text = str(row["cover_path"])
-        if row.get("genres"):
-            ET.SubElement(game, "genre").text = ", ".join(map(str, row["genres"]))
-        if row.get("released"):
-            released = str(row["released"])
-            match = re.fullmatch(r"(\d{4})-(\d{2})-(\d{2}).*", released)
-            if match:
-                ET.SubElement(game, "releasedate").text = (
-                    f"{match.group(1)}{match.group(2)}{match.group(3)}T000000")
-        try:
-            rating = float(row.get("rating") or 0)
-            source = str(row.get("metadata_source") or "").lower()
-            maximum = 5.0 if source == "rawg" else 10.0
-            if rating > 0:
-                ET.SubElement(game, "rating").text = f"{max(0.0, min(1.0, rating / maximum)):.3f}"
-        except (TypeError, ValueError):
-            pass
+        # Optional elements, in EmulationStation's own order. Media paths
+        # are only written when a row carries them (a scraped folder
+        # library, #542); ES-DE finds its media by file name instead.
+        for tag in ("desc", "image", "thumbnail", "marquee", "releasedate",
+                    "developer", "genre", "region"):
+            value = str(row.get(tag) or "")
+            if tag == "desc" and row.get("tags"):
+                label = "ROMarr tags: " + ", ".join(row["tags"])
+                value = f"{value}\n{label}" if value else label
+            if value:
+                ET.SubElement(game, tag).text = value
     return _pretty(root)
 
 
@@ -280,12 +275,8 @@ def to_playnite(rows: list[dict]) -> str:
                 "romPath": str(row.get("path") or ""),
                 "id": str(row.get("id") or ""),
                 "verified": str(row.get("verified") or ""),
-                "description": str(row.get("desc") or ""),
-                "releaseDate": str(row.get("released") or ""),
-                "genres": [str(value) for value in (row.get("genres") or [])],
-                "rating": float(row.get("rating") or 0),
-                "coverPath": str(row.get("cover_path") or ""),
-                "matchedBy": str(row.get("matched_by") or ""),
+                **({"libraryKey": str(row["library_key"])} if row.get("library_key") else {}),
+                **({"tags": list(row["tags"])} if row.get("tags") else {}),
             }
             for row in rows if row.get("path")
         ],

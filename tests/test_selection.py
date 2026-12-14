@@ -46,7 +46,7 @@ def test_longer_alias_wins_over_shorter_substring():
 
 
 def test_unknown_platform_is_none_not_a_guess():
-    assert resolve("Unknown future console") is None
+    assert resolve("PlayStation 6") is None
     assert resolve("") is None
 
 
@@ -63,15 +63,8 @@ def test_unknown_platform_is_none_not_a_guess():
 # ceiling, NES extensions and an NES import route, and every one of those is
 # wrong in a way nothing downstream can detect.
 
-def test_recent_machines_do_not_resolve_to_older_console_prefixes():
-    """A shorter alias must not swallow the longer name that contains it.
-
-    "PlayStation Vita" contains "playstation" (a PSX alias). Its explicit
-    registration must resolve to Vita -- 34 Vita rows previously answered
-    as PS1. "Nintendo Switch" is the same trap against the
-    NES alias "nintendo", and it is asserted separately below because Switch
-    IS now modelled: it must resolve to its own platform, never to NES.
-    """
+def test_longer_console_names_resolve_to_their_own_platform():
+    """Sony handhelds and Switch must never resolve to PS1 or NES."""
     assert resolve("PlayStation Vita").slug == "psvita"
     # Switch is modelled (issue #23): its name contains "nintendo", an NES
     # alias, so the resolution has to reach the switch platform and not the
@@ -602,6 +595,24 @@ def test_a_full_size_cartridge_dump_is_never_penalised_for_being_large():
         assert score(biggest, "some game", by_slug(slug)) > 0, slug
 
 
+def test_an_unknown_size_of_zero_is_not_rejected_as_too_small():
+    """Sources that publish no size -- an RSS feed, MiNERVA's search API --
+    report 0. That means UNKNOWN, not "3 bytes"; treating it as a real floor
+    rejection silenced an entire indexer whose title matches were perfect.
+    A sizeless release with a clean title must survive scoring."""
+    snes = by_slug("snes")
+    unknown = rel("Chrono Trigger (USA)", size=0, seeders=1)
+    assert score(unknown, "chrono trigger", snes) > 0
+
+
+def test_a_real_too_small_release_is_still_rejected():
+    """The floor still fires for a size that is genuinely tiny -- only the
+    literal unknown (0) is exempt."""
+    snes = by_slug("snes")
+    tiny = rel("Chrono Trigger (USA)", size=1024, seeders=1)  # 1KB, below floor
+    assert score(tiny, "chrono trigger", snes) < 0
+
+
 def test_a_retranslation_is_penalised_like_a_translation():
     """"Chrono Trigger (Retranslated)" is a real RetroWithin title. The junk
     marker was the exact word "translation", so every other form of the word --
@@ -636,16 +647,17 @@ def test_every_platform_declares_a_ceiling_matched_to_its_medium():
         "package": 513 * GB,
     }
     # Cards one order past the cartridge-era norm. Capped per platform
-    # because the ceiling differs by an order of magnitude between them:
+    # because capacities differ across generations:
     # NDS and 3DS topped out at 8GB, while Switch shipped 32GB cards -- so
     # a single number would either reject real Switch dumps or admit four
     # times the largest NDS/3DS game ever made.
-    big_cards = {"nds": 8 * GB, "3ds": 8 * GB, "switch": 32 * GB}
+    big_cards = {"nds": 8 * GB, "3ds": 8 * GB, "switch": 32 * GB,
+                 "switch-2": 128 * GB, "psvita": 16 * GB}
     # Blu-ray, one medium past every disc the DISC limit was written for: a
     # PS3 dual-layer disc is 50GB and the biggest title in the catalogue
     # measures 44.8GB, so a 16GB ceiling would reject the platform's own
     # games. Capped anyway, and well under the 300GB a PC repack reaches.
-    big_discs = {"ps3": 64 * GB, "wiiu": 32 * GB}
+    big_discs = {"ps3": 64 * GB, "wiiu": 32 * GB, "ps4": 256 * GB, "ps5": 256 * GB}
     for p in PLATFORMS:
         assert p.max_size > 0, p.slug
         if p.slug in big_cards:
@@ -732,3 +744,145 @@ def test_a_romset_or_anthology_is_refused_too():
                   "SNES Game Collection 2024",
                   "Super Mario Anthology"):
         assert score(rel(title, size=8_000_000), "super mario world", snes) < 0, title
+
+
+@pytest.mark.parametrize(("title", "file_path", "expected"), [
+    ("Game.nsp", "", "switch"),
+    ("Game (Switch).xci", "", "switch"),
+    ("Game (Nintendo Switch 2).nsp", "", "switch-2"),
+    ("Game [Switch2]", "", "switch-2"),
+    ("Game.xcz", "Collection/Nintendo - Switch 2/Game.xcz", "switch-2"),
+])
+def test_infer_switch_generations(title, file_path, expected):
+    from romarr.selection import infer_platform
+
+    release = Release(title=title, download_url="", size=0, seeders=0,
+                      indexer="test", categories=(), protocol="torrent",
+                      torrent_file_path=file_path)
+    assert infer_platform(release).slug == expected
+
+
+@pytest.mark.parametrize(("title", "expected"), [
+    ("The Legend of Zelda Tears of the Kingdom [0100F2C0115B6000][v0].nup", "switch"),
+    ("Donkey Kong Bananza (Nintendo Switch 2) [040074A01BF12000].nup", "switch-2"),
+    ("Donkey Kong Bananza [040074A01BF12000][Switch 2] (NUP)", "switch-2"),
+])
+def test_infer_switch_generation_of_a_nup(title, expected):
+    """.nup belongs to both consoles, so it resolves exactly like .nsp does."""
+    from romarr.selection import infer_platform
+
+    release = Release(title=title, download_url="", size=0, seeders=0,
+                      indexer="test", categories=(), protocol="torrent")
+    assert infer_platform(release).slug == expected
+
+
+# Frozen release titles for the NUP ranking rule. A NUP is a decrypted dump in
+# one file: RomM reads it, but nothing installs it, so an equal NSP or XCI must
+# win whatever the seeders say, and a NUP must still be taken when alone.
+_TOTK = "The Legend of Zelda Tears of the Kingdom [0100F2C0115B6000][v0]"
+_BANANZA = "Donkey Kong Bananza [040074A01BF12000][v0]"
+_SWITCH_GB = 16 * 1024 ** 3
+
+
+@pytest.mark.parametrize("nsp_seeders", [1, 5, 50])
+@pytest.mark.parametrize(("slug", "base", "wanted", "nsp", "nup"), [
+    ("switch", _TOTK, "the legend of zelda tears of the kingdom", " (NSP)", " (NUP)"),
+    ("switch", _TOTK, "the legend of zelda tears of the kingdom", ".nsp", ".nup"),
+    ("switch", _TOTK, "the legend of zelda tears of the kingdom", ".xci", ".nup"),
+    ("switch-2", _BANANZA, "donkey kong bananza", " (NSP)", " (NUP)"),
+    ("switch-2", _BANANZA, "donkey kong bananza", ".nsp", ".nup"),
+])
+def test_an_installable_switch_release_beats_a_nup(slug, base, wanted, nsp, nup,
+                                                    nsp_seeders):
+    platform = by_slug(slug)
+    installable = rel(base + nsp, size=_SWITCH_GB, seeders=nsp_seeders)
+    container = rel(base + nup, size=_SWITCH_GB, seeders=50)
+
+    assert best_release([container, installable], wanted, platform) is installable
+    assert best_release([installable, container], wanted, platform) is installable
+
+
+@pytest.mark.parametrize("slug", ["switch", "switch-2"])
+@pytest.mark.parametrize("suffix", [".nup", " (NUP)", " [nup]"])
+def test_a_lone_nup_is_still_taken(slug, suffix):
+    """A tag with no extension has no +60 to absorb the penalty, which stops at 1."""
+    container = rel(_TOTK + suffix, size=_SWITCH_GB, seeders=1)
+
+    assert score(container, "the legend of zelda tears of the kingdom", by_slug(slug)) > 0
+    assert best_release([container], "the legend of zelda tears of the kingdom",
+                        by_slug(slug)) is container
+
+
+def test_two_tagged_nups_keep_the_usual_ordering():
+    """The "(NUP)" tag is Switch evidence, so a tagged NUP earns the title-match
+    bonus and a busy one stays above the floor: seeders decide, not size."""
+    switch = by_slug("switch")
+    quiet = rel(_TOTK + " (NUP)", size=_SWITCH_GB, seeders=2)
+    busy = rel(_TOTK + " (NUP)", size=_SWITCH_GB + 1024, seeders=30)
+
+    assert score(busy, "the legend of zelda tears of the kingdom", switch) \
+        > score(quiet, "the legend of zelda tears of the kingdom", switch) >= 1
+    assert best_release([quiet, busy], "the legend of zelda tears of the kingdom",
+                        switch) is busy
+
+
+def test_two_nup_files_keep_the_usual_ordering():
+    """With the extension the penalty never reaches the floor, so it is the
+    same for both and seeders decide as they do for any other release."""
+    switch = by_slug("switch")
+    busy = rel(_TOTK + ".nup", size=_SWITCH_GB, seeders=30)
+    quiet = rel(_TOTK + ".nup", size=_SWITCH_GB, seeders=2)
+
+    assert score(busy, "the legend of zelda tears of the kingdom", switch) \
+        > score(quiet, "the legend of zelda tears of the kingdom", switch)
+    assert best_release([quiet, busy], "the legend of zelda tears of the kingdom",
+                        switch) is busy
+
+
+def test_a_nup_is_never_chosen_for_a_snes_request():
+    """Same trap as '(NSP)': the title matches, the container is a Switch dump."""
+    snes = by_slug("snes")
+    container = rel("Super Mario World (NUP)", size=2 * 1024 * 1024)
+    cart = rel("Super Mario World (USA).sfc", size=512 * 1024)
+
+    assert score(container, "super mario world", snes) < 0
+    assert best_release([container, cart], "super mario world", snes) is cart
+
+
+def test_switch_release_scoring_distinguishes_the_two_consoles():
+    from romarr.platforms import resolve
+    from romarr.selection import judge
+
+    switch, switch2 = resolve("Nintendo Switch"), resolve("Nintendo Switch 2")
+    for native, foreign, marker in ((switch, switch2, "Switch"),
+                                    (switch2, switch, "Nintendo Switch 2")):
+        release = rel(f"Example Game ({marker}).nsp", size=1024 * 1024)
+        assert judge(release, "Example Game", native).points >= 0
+        assert judge(release, "Example Game", foreign).points < 0
+
+
+@pytest.mark.parametrize("platform", ["switch", "switch-2"])
+def test_installable_tag_outranks_nup_extension_in_both_orders(platform):
+    """Format preference applies equally to tags and real extensions."""
+    from romarr.selection import best_release
+    from romarr.platforms import by_slug
+    installable = rel("Example Game (NSP)", seeders=1)
+    container = rel("Example Game.nup", seeders=50)
+    for pair in ([installable, container], [container, installable]):
+        assert best_release(pair, "Example Game", by_slug(platform)) == installable
+
+
+def test_protocol_preference_ranks_eligible_releases_and_falls_back():
+    from romarr.profiles import ReleaseProfile
+
+    platform = resolve("snes")
+    torrent = rel("Super Metroid (USA) [SNES]", seeders=20)
+    usenet = rel("Super Metroid (USA) [SNES]", seeders=0, protocol="usenet",
+                 url="https://example.test/release.nzb")
+    wrong_game = rel("Chrono Trigger (USA) [SNES]", seeders=0, protocol="usenet",
+                     url="https://example.test/other.nzb")
+    preference = ReleaseProfile.from_settings({"preferred_protocol": "usenet"})
+    releases = [wrong_game, torrent, usenet]
+    assert best_release(releases, "Super Metroid", platform) is torrent
+    assert best_release(releases, "Super Metroid", platform, profile=preference) is usenet
+    assert best_release([wrong_game, torrent], "Super Metroid", platform, profile=preference) is torrent

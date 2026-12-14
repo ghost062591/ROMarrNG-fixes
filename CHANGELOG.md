@@ -1,5 +1,30 @@
 # Changelog
 
+## [0.15.0] - Unreleased
+
+### User-facing changes
+
+#### Added
+
+- **Desktop and mobile clients:** Integrated current upstream Android, Apple, Windows, and Chrome companion apps under ROMarrNG-owned package names and support links. Apple and store signing/publication remain disabled until fork-owned listings are registered.
+- **Packages:** Added and adapted AUR, Nix, Scoop, Chocolatey, Flatpak, winget, NAS, appliance, and Helm packaging definitions. Release automation now renders fork-owned versions, image references, and checksums from ROMarrNG assets.
+- **Integrations:** Added upstream connection providers, download clients, library utilities, and UI improvements while keeping SeerrNG's provider-scoped API key, request contract, idempotency, and DAT verification behavior.
+
+#### Changed
+
+- **Fork identity:** Updated project documentation, app identifiers, package publishers, GHCR references, support links, and release destinations to ROMarrNG. Upstream store IDs and publishing accounts are not used.
+- **SeerrNG:** Preserved the dedicated integration API and documented its security and compatibility behavior; generic upstream integration routes remain compatible behind the scoped ROMarrNG gate.
+
+#### Upstream attribution
+
+The current upstream source snapshot was committed by [@BlizzHacker](https://github.com/BlizzHacker) to [upstream ROMarr commit `a0b1a0ac111a0401453cd49b55719ab0baff7cf9`](https://github.com/BlizzHacker/romarr/commit/a0b1a0ac111a0401453cd49b55719ab0baff7cf9). The upstream project supplied the imported clients, integrations, package definitions, and application changes; ROMarrNG independently adapted and verified them. This source credit does not imply direct contribution to, endorsement of, or participation in ROMarrNG. Other previously reviewed upstream issues and pull requests remain recorded in [UPSTREAM_ATTRIBUTION.md](UPSTREAM_ATTRIBUTION.md).
+
+### Non-shipped items
+
+- Google Play, Apple App Store/TestFlight, Microsoft Store, and third-party catalog publication are not claimed as available. Their ROMarrNG identities are pending and workflows remain gated.
+- Upstream proposals not explicitly selected during synchronization are not claimed as implemented.
+
+
 ## [0.14.26] - 2026-12-14
 
 ### User-facing changes

@@ -1,0 +1,24 @@
+pkgname=romarrng
+pkgver=0.15.0
+_upstream_version=0.15.0
+pkgrel=1
+pkgdesc='Find, verify and file games into your library'
+arch=('any')
+url='https://github.com/snapetech-org/ROMarrNG'
+license=('MIT')
+depends=('bash' 'python' 'python-requests' 'libarchive')
+optdepends=('7zip: import 7z and split RAR archives')
+source=("$pkgname-$_upstream_version.tar.gz::https://github.com/snapetech-org/ROMarrNG/archive/refs/tags/v$_upstream_version.tar.gz"
+        'romarrng')
+sha256sums=('0000000000000000000000000000000000000000000000000000000000000000' '7d83a4f7b47cb5064677284563742c73e63cba1097bc774df288b974b5eebd8e')
+
+package() {
+  cd "$srcdir/ROMarrNG-$_upstream_version"
+  install -d "$pkgdir/usr/lib/romarr" "$pkgdir/usr/bin"
+  cp -a romarr "$pkgdir/usr/lib/romarr/"
+  printf '__version__ = "%s"\n' "$_upstream_version" > "$pkgdir/usr/lib/romarr/romarr/_version.py"
+  sed -e 's|@romarr_lib@|/usr/lib/romarr|g' -e 's|@romarr_python@|/usr/bin/python|g' \
+    "$srcdir/romarrng" > "$pkgdir/usr/bin/romarrng"
+  chmod 755 "$pkgdir/usr/bin/romarrng"
+  install -Dm644 LICENSE "$pkgdir/usr/share/licenses/$pkgname/LICENSE"
+}

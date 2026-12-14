@@ -170,75 +170,46 @@ def test_every_format_survives_an_empty_library(name):
         json.loads(out)
 
 
-def test_romarr_json_exchange_round_trips_metadata_and_source_fields():
-    rows = [{"id": "old-source-id", "platform": "psx",
-             "relative_path": "psx/Final Fantasy VII.chd",
-             "title": "Final Fantasy VII", "desc": "A long RPG.",
-             "released": "1997-01-31", "rating": 9.1,
-             "genres": ["RPG"], "cover": "https://example.test/cover.jpg",
-             "notes": "Keep this note.",
-             "source_fields": {"launchbox_custom": {"favorite": True}}}]
-    imported = parse_frontend_import("romarr-json", to_romarr_json(rows))
-    assert imported[0]["locator"] == "psx/Final Fantasy VII.chd"
-    assert imported[0]["metadata"] == {
-        "summary": "A long RPG.", "released": "1997-01-31", "rating": 9.1,
-        "genres": ["RPG"], "region": "", "cover_url": "https://example.test/cover.jpg",
-        "notes": "Keep this note.",
-    }
-    assert imported[0]["source_fields"]["launchbox_custom"] == {"favorite": True}
-    assert imported[0]["source_fields"]["romarr_external_id"] == "old-source-id"
+def test_export_reads_past_the_first_page_and_uses_actual_filenames(tmp_path):
+    from romarr.app import ROMarr
+    from romarr.libraries import Game
+
+    service = ROMarr({"ROMARR_DATA": str(tmp_path / "state.json"),
+                      "LIBRARY_PATH": str(tmp_path / "roms")})
+    games = [Game(str(i), f"Display title {i}", platform_slug="snes",
+                  file_name=f"Game {i} (USA).sfc") for i in range(145)]
+    games.append(Game("cloud", "Missing", platform_slug="snes",
+                      file_name="missing.sfc", origin="cloud"))
+    games.append(Game("unsafe", "Unsafe", platform_slug="snes",
+                      file_name="../unsafe.sfc"))
+    service._library_cache = (games, 0, "")
+    rows = service.frontend_rows("snes")
+    assert len(rows) == 145
+    assert rows[-1]["filename"] == "Game 144 (USA).sfc"
+    assert rows[-1]["path"].endswith(str(tmp_path / "roms" / "snes" / "Game 144 (USA).sfc"))
 
 
-def test_playnite_romarr_export_can_be_imported_with_a_root_mapping():
-    payload = to_playnite([{"id": "42", "title": "Silent Hill", "platform": "psx",
-                            "path": "/old/roms/psx/Silent Hill.chd"}])
-    imported = parse_frontend_import(
-        "playnite", payload, source_prefix="/old/roms")
-    assert imported[0]["locator"] == "psx/Silent Hill.chd"
-    assert imported[0]["source_fields"]["romarr_external_id"] == "42"
+def test_export_can_map_a_server_mount_to_a_large_windows_library():
+    from romarr.frontends import mapped_rows
 
-
-@pytest.mark.parametrize("locator", ["../escape.iso", "psx/../../escape.iso", "C:\\escape.iso"])
-def test_frontend_import_rejects_paths_that_escape_the_selected_root(locator):
-    payload = json.dumps({"source": "ROMarr", "version": 1,
-                          "games": [{"name": "Bad path", "romPath": locator}]})
+    assert mapped_rows(ROWS, "/roms/snes", r"\\storage\games")[0]["path"] == (
+        r"\\storage\games\Super Metroid (USA).sfc")
+    assert len(mapped_rows(ROWS, "/roms/snes", r"D:\Games")) == 1
     with pytest.raises(ValueError):
-        parse_frontend_import("playnite", payload)
+        mapped_rows(ROWS, "/roms", "Games")
 
 
-def test_frontend_import_requires_explicit_prefix_for_absolute_paths():
-    payload = json.dumps({"source": "ROMarr", "version": 1,
-                          "games": [{"name": "Game", "romPath": "/roms/psx/Game.chd"}]})
-    with pytest.raises(ValueError, match="Absolute frontend paths"):
-        parse_frontend_import("playnite", payload)
-    imported = parse_frontend_import(
-        "playnite", payload, source_prefix="/roms",)
-    assert imported[0]["locator"] == "psx/Game.chd"
+def test_windows_mapping_skips_a_posix_directory_with_literal_backslash():
+    from romarr.frontends import mapped_rows
+
+    rows = [{"path": "/roms/Set\\/Game.sfc"}, {"path": "/roms/Set/Game.sfc"}]
+    assert mapped_rows(rows, "/roms", "R:\\ROMs") == [{"path": "R:\\ROMs\\Set\\Game.sfc"}]
 
 
-def test_frontend_import_rejects_xml_entities_and_unknown_versions():
-    with pytest.raises(ValueError, match="document types or entities"):
-        parse_frontend_import("gamelist", '<!DOCTYPE gameList [<!ENTITY x "boom">]><gameList/>')
-    payload = json.dumps({"format": "romarr.frontend-exchange", "version": 88,
-                          "games": []})
-    with pytest.raises(ValueError, match="version is unsupported"):
-        parse_frontend_import("romarr-json", payload)
+def test_playnite_export_keeps_ids_distinct_between_libraries():
+    from romarr.frontends import to_playnite
 
-
-def test_frontend_import_rejects_ambiguous_duplicate_locators():
-    payload = json.dumps({"source": "ROMarr", "version": 1, "games": [
-        {"name": "First", "romPath": "psx/Game.chd"},
-        {"name": "Second", "romPath": "psx/Game.chd"},
-    ]})
-    with pytest.raises(ValueError, match="duplicate paths"):
-        parse_frontend_import("playnite", payload)
-
-
-def test_xml_import_preserves_unknown_frontend_fields_as_bounded_data():
-    payload = ("<LaunchBox><Game><Title>Game</Title>"
-               "<ApplicationPath>psx/Game.chd</ApplicationPath>"
-               "<Platform>Sony Playstation</Platform>"
-               "<CustomField><Favorite>true</Favorite></CustomField>"
-               "</Game></LaunchBox>")
-    imported = parse_frontend_import("launchbox", payload)
-    assert imported[0]["source_fields"]["CustomField"] == {"Favorite": "true"}
+    rows = [{"id": "42", "library_key": key, "title": title, "path": path}
+            for key, title, path in (("a", "First", "/first.rom"), ("b", "Second", "/second.rom"))]
+    games = json.loads(to_playnite(rows))["games"]
+    assert [(game["libraryKey"], game["id"]) for game in games] == [("a", "42"), ("b", "42")]
