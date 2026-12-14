@@ -22,6 +22,7 @@ Find games, verify ROMs, and import them into your library.
 [![r/arr](https://img.shields.io/badge/Reddit-r%2Farr-FF4500?logo=reddit&logoColor=white)](https://www.reddit.com/r/arr)
 
 [![Android APK](https://img.shields.io/badge/Android-Download_APK-2EA043?style=for-the-badge&logo=android&logoColor=white)](https://github.com/snapetech-org/ROMarrNG/releases/latest)
+**Chrome & ChromeOS:** [ROMarrNG Companion](docs/CHROME.md) can scan pages and optionally send links to your server. Its ZIP ships with ROMarrNG releases; it is not listed in either store yet.
 
 **If ROMarrNG saves you time, [give it a ⭐ on GitHub](https://github.com/snapetech-org/ROMarrNG/stargazers).** Stars are how other self-hosters find it.
 
@@ -192,7 +193,7 @@ The separated vector icon ([`romarr-icon.svg`](docs/img/brand/romarr-icon.svg)) 
 | **macOS, Linux & SteamOS** | Desktop PCs, MacBooks, Steam Deck & Handhelds (Non-Server) | [Standalone Desktop Launcher](docs/INSTALL.md#macos-linux--steamos-standalone-launcher-non-server-users): run `./scripts/start-desktop.sh` |
 | **Android & Handhelds** | Android 7+ on ARM64/x86_64 | APK build support; Google Play is not configured. See [Android setup](docs/ANDROID.md). |
 | **Proxmox LXC** | A Proxmox host | [LXC installer](docs/INSTALL.md#proxmox-lxc) |
-| **Chrome / ChromeOS** | A running ROMarr server | [Install the web app or server-launcher extension](docs/CHROME.md). Online connection required. |
+| **Chrome / ChromeOS** | Standalone or with a ROMarrNG server | [ROMarrNG Companion](docs/CHROME.md#romarrng-companion) — scan pages, crawl same-origin listings, download links locally, hash selected libraries, or send links to ROMarrNG (`POST /api/v1/release/push`). The release ZIP is not store-listed yet. |
 | **Linux/macOS source checkout** | Development or an existing Python host | [Source instructions](docs/INSTALL.md#from-source) |
 | **Home Assistant add-on** | A Home Assistant installation | [Add-on instructions](docs/INSTALL.md#home-assistant); this packaging needs more field testing. |
 | **Package Submissions** | Community Catalogs (TrueNAS, CasaOS, Flathub) | [Submission Directory & Registry Guides](docs/SUBMISSIONS.md) |
