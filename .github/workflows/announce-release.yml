@@ -1,6 +1,8 @@
 name: Announce published release
 
 on:
+  release:
+    types: [published]
   workflow_dispatch:
     inputs:
       release_tag:
@@ -17,13 +19,13 @@ permissions:
   actions: read
 
 concurrency:
-  group: release-announcement-${{ inputs.release_tag }}
+  group: release-announcement-${{ github.event.release.tag_name || inputs.release_tag }}
   queue: max
   cancel-in-progress: false
 
 jobs:
   announce:
-    if: github.ref == 'refs/heads/main'
+    if: github.ref == 'refs/heads/main' || (github.event_name == 'release' && github.event.action == 'published')
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     steps:
@@ -37,7 +39,7 @@ jobs:
       - name: Validate the published release and prepare its notes
         env:
           GH_TOKEN: ${{ github.token }}
-          RELEASE_TAG: ${{ inputs.release_tag }}
+          RELEASE_TAG: ${{ github.event.release.tag_name || inputs.release_tag }}
         shell: bash
         run: |
           set -euo pipefail
