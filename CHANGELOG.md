@@ -6,7 +6,7 @@
 
 #### Added
 
-- **Packages:** ROMarrNG adds Android, Apple, Windows, Chrome clients plus AUR, Nix, Scoop, Chocolatey, Flatpak, winget, NAS, appliance, and Helm packages. Store publication remains gated until fork-owned listings exist. [@BlizzHacker](https://github.com/BlizzHacker) contributed [upstream commit a0b1a0ac](https://github.com/BlizzHacker/romarr/commit/a0b1a0ac111a0401453cd49b55719ab0baff7cf9); ROMarrNG adapted it.
+- **Packages:** Adds Android, Apple, Windows, Chrome clients and AUR, Nix, Scoop, Chocolatey, Flatpak, winget, NAS, appliance, Helm packages. Android plugins now start with bundled server dependencies. Store listings await fork accounts. [@BlizzHacker](https://github.com/BlizzHacker) contributed [commit](https://github.com/BlizzHacker/romarr/commit/a0b1a0ac111a0401453cd49b55719ab0baff7cf9); ROMarrNG adapted it.
 - **Integrations:** ROMarrNG adds connection providers, download clients, library utilities, and interface updates. SeerrNG's provider key, request contract, idempotency, and DAT verification remain supported. [@BlizzHacker](https://github.com/BlizzHacker) contributed [upstream commit a0b1a0ac](https://github.com/BlizzHacker/romarr/commit/a0b1a0ac111a0401453cd49b55719ab0baff7cf9); ROMarrNG adapted it.
 - **Downloads:** Completed downloads can now use VirusTotal SHA-256 reports to check archive contents and companion files before import. Detections are quarantined with their private snapshot; incomplete checks stay blocked. [@BlizzHacker](https://github.com/BlizzHacker) contributed the upstream idea in [PR #169](https://github.com/BlizzHacker/romarr/pull/169); ROMarrNG independently adapted it.
 
