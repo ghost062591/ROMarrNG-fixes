@@ -37,7 +37,7 @@ def main() -> int:
         expected = (
             "type=raw,value="
             + alias
-            + ",enable=${{ (github.event_name == 'workflow_dispatch' && inputs.release_tag != '') }}"
+            + ",enable=${{ (github.event_name == 'workflow_dispatch' && inputs.release_tag != '' && !contains(inputs.release_tag, '-')) || (github.event_name == 'release' && !contains(github.event.release.tag_name, '-')) }}"
         )
         configured = [
             line.strip()
@@ -51,7 +51,7 @@ def main() -> int:
             problems.append(f"Docker workflow still contains obsolete publisher reference: {obsolete}")
     if "name=ghcr.io/${GITHUB_REPOSITORY,,}" not in workflow:
         problems.append("Docker workflow must publish to the current repository's GHCR package")
-    if "group: docker-${{ inputs.release_tag != '' && 'stable-releases' || github.run_id }}" not in workflow:
+    if "group: docker-${{ (inputs.release_tag != '' || github.event_name == 'release') && 'stable-releases' || github.run_id }}" not in workflow:
         problems.append("Explicit release builds must share a serialized stable-release queue")
     if "queue: max" not in workflow:
         problems.append("Docker workflow must preserve queued builds instead of replacing them")

@@ -42,3 +42,4 @@ def test_published_release_builds_images_and_stable_aliases():
     assert "scripts/release/release_cli.py resolve --tag \"$TAG\"" in workflow
     assert "type=raw,value=latest" in workflow
     assert "github.event_name == 'release' && !contains(github.event.release.tag_name, '-')" in workflow
+    assert "(inputs.release_tag != '' || github.event_name == 'release') && 'stable-releases'" in workflow

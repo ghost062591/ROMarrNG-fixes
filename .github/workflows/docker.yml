@@ -34,7 +34,7 @@ on:
 # Keep every compatible hosted build. Explicit stable releases share a queue so
 # an older publish cannot overwrite aliases after a newer release.
 concurrency:
-  group: docker-${{ inputs.release_tag != '' || github.event_name == 'release' && 'stable-releases' || github.run_id }}
+  group: docker-${{ (inputs.release_tag != '' || github.event_name == 'release') && 'stable-releases' || github.run_id }}
   queue: max
   cancel-in-progress: false
 
