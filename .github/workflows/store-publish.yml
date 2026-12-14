@@ -72,7 +72,6 @@ jobs:
           with zipfile.ZipFile(path) as archive:
               manifest = json.loads(archive.read("manifest.json"))
               assert manifest["name"] == "ROMarrNG Companion"
-              assert "njocldebnlelmbaolckbcagpjmlmeemg" not in archive.read("manifest.json").decode()
               assert "ROMarrNG" in manifest["description"]
           print(f"Validated {path}")
           PY

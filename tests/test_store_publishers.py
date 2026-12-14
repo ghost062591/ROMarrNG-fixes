@@ -150,4 +150,5 @@ def test_store_publish_workflow_guards_prereleases_and_uses_pinned_shas():
     assert "vars.ROMARRNG_ENABLE_STORE_PUBLISH == 'true'" in wf
     assert "contents: write" in wf
     assert "romarrng-chrome-companion-${{ needs.build-extension-zip.outputs.version }}" in wf
-    assert "njocldebnlelmbaolckbcagpjmlmeemg" in wf
+    assert cws.DEFAULT_PUBLISHER_ID == ""
+    assert cws.DEFAULT_ITEM_ID == ""
