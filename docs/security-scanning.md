@@ -18,9 +18,11 @@ intentionally refreshed so new vulnerabilities can fail an unchanged revision.
 `.trivyignore.yaml` contains one path-scoped, expiring configuration exception:
 DS-0002 for the two Dockerfiles' root ownership bootstrap. The entrypoint drops
 to PUID/PGID, and native image tests verify the running service's UID. No package
-vulnerability is waived. Two source-level Semgrep annotations explain the local
-health probe's explicit certificate pin and DAT SHA-1's nonsecurity checksum
-purpose; integrity authentication uses SHA-256 separately.
+vulnerability is waived. Source-level Semgrep annotations explain the local
+health probe's explicit certificate pin, DAT SHA-1's nonsecurity checksum
+purpose, and test-only loopback TLS requests using generated certificates;
+production certificate verification stays enabled. Integrity authentication
+uses SHA-256 separately.
 
 `--ci` ignores implicit Trivy scanner settings and loads this explicit exception.
 Use `TRIVY_OFFLINE=1` only after databases are cached. Local diagnostic overrides

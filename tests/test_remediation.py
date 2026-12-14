@@ -60,7 +60,7 @@ def request(base, path, body=None, key=None, headers=None, method=None):
     data = json.dumps(body).encode() if body is not None else None
     req = urllib.request.Request(base+path, data=data, headers=heads, method=method)
     try:
-        response = urllib.request.urlopen(req, timeout=4)
+        response = urllib.request.urlopen(req, timeout=4)  # nosemgrep: python.lang.security.audit.dynamic-urllib-use-detected.dynamic-urllib-use-detected -- `base` is created by the local test fixture, bound to 127.0.0.1, and never comes from a request.
     except urllib.error.HTTPError as e:
         response = e
     with response:
@@ -293,7 +293,7 @@ def tls_fixture(tmp_path):
     from cryptography.hazmat.primitives import hashes, serialization
     from cryptography.hazmat.primitives.asymmetric import rsa
     from datetime import datetime, timedelta, timezone
-    key = rsa.generate_private_key(public_exponent=65537,key_size=2048)
+    key = rsa.generate_private_key(public_exponent=65537,key_size=3072)
     name=x509.Name([x509.NameAttribute(NameOID.COMMON_NAME,"localhost")])
     cert=(x509.CertificateBuilder().subject_name(name).issuer_name(name).public_key(key.public_key()).serial_number(1)
           .not_valid_before(datetime.now(timezone.utc)-timedelta(days=1)).not_valid_after(datetime.now(timezone.utc)+timedelta(days=1)).sign(key,hashes.SHA256()))
@@ -316,14 +316,14 @@ def test_stalled_tls_handshake_cannot_block_other_clients(tmp_path):
     t=threading.Thread(target=httpd.serve_forever,kwargs={"poll_interval":.02},daemon=True); t.start()
     stalled=socket.create_connection(httpd.server_address,timeout=1)
     threading.Event().wait(.15)
-    clientctx=ssl._create_unverified_context()
+    clientctx=ssl._create_unverified_context()  # nosemgrep: python.lang.security.unverified-ssl-context.unverified-ssl-context -- This client exercises the bounded local TLS server with its self-signed test certificate; it sends no credentials and never leaves loopback.
     try:
         with clientctx.wrap_socket(socket.create_connection(httpd.server_address,timeout=2),server_hostname="localhost") as healthy:
             healthy.sendall(b"GET / HTTP/1.0\r\n\r\n")
             assert b"200" in healthy.recv(4096)
     finally:
         stalled.close()
-    with urllib.request.urlopen(f"https://127.0.0.1:{httpd.server_port}",context=clientctx,timeout=2) as r:
+    with urllib.request.urlopen(f"https://127.0.0.1:{httpd.server_port}",context=clientctx,timeout=2) as r:  # nosemgrep: python.lang.security.audit.dynamic-urllib-use-detected.dynamic-urllib-use-detected -- The URL uses the test server's ephemeral loopback port and a self-signed certificate created by this test.
         assert r.status==200
     httpd.shutdown(); httpd.server_close(); t.join(2)
 
@@ -572,7 +572,7 @@ def test_native_tls_secure_cookie_and_health_certificate_pin(tmp_path):
         client = ssl.create_default_context(cafile=str(cert))
         req = urllib.request.Request(f"https://localhost:{httpd.server_port}/api/v1/login",
             data=json.dumps({"password":"correct-password"}).encode(), headers={"Content-Type":"application/json"})
-        with urllib.request.urlopen(req, context=client, timeout=3) as response:
+        with urllib.request.urlopen(req, context=client, timeout=3) as response:  # nosemgrep: python.lang.security.audit.dynamic-urllib-use-detected.dynamic-urllib-use-detected -- `req` targets the local TLS test server and trusts only its generated certificate.
             assert response.status == 200
             assert "; Secure" in response.headers["Set-Cookie"]
         other = tmp_path/"other"; other.mkdir()
