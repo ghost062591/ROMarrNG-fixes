@@ -1,0 +1,213 @@
+name: Build ROMarrNG browser package
+
+on:
+  pull_request:
+    paths:
+      - 'desktop/chrome-companion/**'
+      - 'scripts/stores/**'
+      - 'tests/test_chrome_companion.py'
+      - 'tests/test_store_publishers.py'
+      - '.github/workflows/store-publish.yml'
+  push:
+    branches: [main]
+    paths:
+      - 'desktop/chrome-companion/**'
+      - 'scripts/stores/**'
+      - 'tests/test_chrome_companion.py'
+      - 'tests/test_store_publishers.py'
+      - '.github/workflows/store-publish.yml'
+  release:
+    types: [published]
+  workflow_dispatch:
+    inputs:
+      version:
+        description: 'Optional numeric companion version (for example 0.15.1)'
+        required: false
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  build-extension-zip:
+    name: Build and validate ROMarrNG Companion ZIP
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    outputs:
+      version: ${{ steps.version.outputs.value }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v6.2.0
+        with:
+          python-version: '3.13'
+      - name: Select package version
+        id: version
+        env:
+          RELEASE_TAG: ${{ github.event.release.tag_name }}
+          INPUT_VERSION: ${{ inputs.version }}
+        run: |
+          ver="${INPUT_VERSION:-${RELEASE_TAG#v}}"
+          ver="${ver#v}"
+          if [ -z "$ver" ]; then
+            ver="$(python3 -c 'import json; print(json.load(open("desktop/chrome-companion/manifest.json"))["version"])')"
+          fi
+          if ! [[ "$ver" =~ ^[0-9]+(\.[0-9]+){0,3}$ ]]; then
+            echo "Invalid numeric extension version: $ver" >&2
+            exit 1
+          fi
+          echo "value=$ver" >> "$GITHUB_OUTPUT"
+      - name: Build deterministic package
+        env:
+          PACKAGE_VERSION: ${{ steps.version.outputs.value }}
+        run: |
+          python3 scripts/stores/publish_chrome_store.py \
+            --version "$PACKAGE_VERSION" \
+            --output "$RUNNER_TEMP/romarrng-chrome-companion-$PACKAGE_VERSION.zip" \
+            --dry-run
+          python3 - "$RUNNER_TEMP/romarrng-chrome-companion-$PACKAGE_VERSION.zip" <<'PY'
+          import json, sys, zipfile
+          path = sys.argv[1]
+          with zipfile.ZipFile(path) as archive:
+              manifest = json.loads(archive.read("manifest.json"))
+              assert manifest["name"] == "ROMarrNG Companion"
+              assert "ROMarrNG" in manifest["description"]
+          print(f"Validated {path}")
+          PY
+      - name: Upload package artifact
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.0
+        with:
+          name: romarrng-chrome-companion-${{ steps.version.outputs.value }}
+          path: ${{ runner.temp }}/romarrng-chrome-companion-${{ steps.version.outputs.value }}.zip
+          retention-days: 30
+
+  attach-release-asset:
+    name: Attach Companion ZIP to the ROMarrNG release
+    if: github.event_name == 'release' && !github.event.release.prerelease
+    needs: build-extension-zip
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: romarrng-chrome-companion-${{ needs.build-extension-zip.outputs.version }}
+          path: ${{ runner.temp }}/companion
+      - name: Attach package to GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ github.event.release.tag_name }}
+        run: gh release upload "$RELEASE_TAG" "$RUNNER_TEMP/companion/romarrng-chrome-companion-${RELEASE_TAG#v}.zip" --repo "$GITHUB_REPOSITORY" --clobber
+
+  chrome-and-edge:
+    name: Submit to configured fork-owned browser stores
+    if: github.event_name == 'release' && !github.event.release.prerelease && vars.ROMARRNG_ENABLE_STORE_PUBLISH == 'true'
+    needs: build-extension-zip
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    environment: release
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v6.2.0
+        with:
+          python-version: '3.13'
+      - name: Submit to configured Chrome Web Store listing
+        env:
+          ROMARRNG_CWS_PUBLISHER_ID: ${{ secrets.ROMARRNG_CWS_PUBLISHER_ID }}
+          ROMARRNG_CWS_ITEM_ID: ${{ secrets.ROMARRNG_CWS_ITEM_ID }}
+          ROMARRNG_CWS_CLIENT_ID: ${{ secrets.ROMARRNG_CWS_CLIENT_ID }}
+          ROMARRNG_CWS_CLIENT_SECRET: ${{ secrets.ROMARRNG_CWS_CLIENT_SECRET }}
+          ROMARRNG_CWS_REFRESH_TOKEN: ${{ secrets.ROMARRNG_CWS_REFRESH_TOKEN }}
+          RELEASE_TAG: ${{ github.event.release.tag_name }}
+        run: python3 scripts/stores/publish_chrome_store.py --version "${RELEASE_TAG#v}" --output "$RUNNER_TEMP/romarrng-chrome-companion.zip"
+      - name: Submit to configured Edge Add-ons listing
+        env:
+          ROMARRNG_EDGE_PRODUCT_ID: ${{ secrets.ROMARRNG_EDGE_PRODUCT_ID }}
+          ROMARRNG_EDGE_CLIENT_ID: ${{ secrets.ROMARRNG_EDGE_CLIENT_ID }}
+          ROMARRNG_EDGE_API_KEY: ${{ secrets.ROMARRNG_EDGE_API_KEY }}
+        run: python3 scripts/stores/publish_edge_addons.py --zip "$RUNNER_TEMP/romarrng-chrome-companion.zip"
+
+  chocolatey:
+    name: Submit fork-owned Chocolatey package
+    if: github.event_name == 'release' && !github.event.release.prerelease && vars.ROMARRNG_ENABLE_STORE_PUBLISH == 'true'
+    runs-on: windows-latest
+    timeout-minutes: 120
+    environment: release
+    env:
+      ROMARRNG_CHOCOLATEY_API_KEY: ${{ secrets.ROMARRNG_CHOCOLATEY_API_KEY }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Pack fork package
+        shell: pwsh
+        run: choco pack packaging/chocolatey/romarr.nuspec --outputdirectory "$env:RUNNER_TEMP\choco"
+      - name: Push to Chocolatey
+        if: env.ROMARRNG_CHOCOLATEY_API_KEY != ''
+        shell: pwsh
+        run: |
+          $pkg = Get-ChildItem "$env:RUNNER_TEMP\choco\*.nupkg" | Select-Object -First 1
+          if (-not $pkg) { throw 'Chocolatey package was not built' }
+          choco push $pkg.FullName --source https://push.chocolatey.org/ --api-key $env:ROMARRNG_CHOCOLATEY_API_KEY
+
+  winget:
+    name: Submit fork-owned Winget package update
+    if: github.event_name == 'release' && !github.event.release.prerelease && vars.ROMARRNG_ENABLE_STORE_PUBLISH == 'true'
+    runs-on: windows-latest
+    timeout-minutes: 55
+    environment: release
+    steps:
+      - name: Submit ROMarrNG package update
+        shell: pwsh
+        env:
+          ROMARRNG_WINGET_GITHUB_TOKEN: ${{ secrets.ROMARRNG_WINGET_GITHUB_TOKEN }}
+          RELEASE_TAG: ${{ github.event.release.tag_name }}
+        run: |
+          if ([string]::IsNullOrWhiteSpace($env:ROMARRNG_WINGET_GITHUB_TOKEN)) {
+            Write-Host '::notice::ROMARRNG_WINGET_GITHUB_TOKEN not set; skipping Winget submission.'
+            exit 0
+          }
+          $ver = $env:RELEASE_TAG.TrimStart('v')
+          $url = "https://github.com/snapetech-org/ROMarrNG/releases/download/$($env:RELEASE_TAG)/ROMarrNG-$ver-win-x64.zip"
+          winget install --id Microsoft.WingetCreate --accept-package-agreements --accept-source-agreements --silent
+          wingetcreate update Snapetech.ROMarrNG --version $ver --urls $url --token $env:ROMARRNG_WINGET_GITHUB_TOKEN --submit
+
+  aur:
+    name: Submit fork-owned AUR package update
+    if: github.event_name == 'release' && !github.event.release.prerelease && vars.ROMARRNG_ENABLE_STORE_PUBLISH == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    environment: release
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Push to ROMarrNG AUR package
+        env:
+          ROMARRNG_AUR_SSH_PRIVATE_KEY: ${{ secrets.ROMARRNG_AUR_SSH_PRIVATE_KEY }}
+          RELEASE_TAG: ${{ github.event.release.tag_name }}
+        run: |
+          if [ -z "$ROMARRNG_AUR_SSH_PRIVATE_KEY" ]; then
+            echo "::notice::ROMARRNG_AUR_SSH_PRIVATE_KEY not set; skipping AUR submission."
+            exit 0
+          fi
+          mkdir -p ~/.ssh && chmod 700 ~/.ssh
+          printf '%s\n' "$ROMARRNG_AUR_SSH_PRIVATE_KEY" > ~/.ssh/aur_ed25519
+          chmod 600 ~/.ssh/aur_ed25519
+          ssh-keyscan -t ed25519,rsa aur.archlinux.org >> ~/.ssh/known_hosts 2>/dev/null
+          GIT_SSH_COMMAND="ssh -i ~/.ssh/aur_ed25519 -o StrictHostKeyChecking=yes" \
+            git clone ssh://aur@aur.archlinux.org/romarrng.git "$RUNNER_TEMP/aur-repo"
+          cp packaging/aur/PKGBUILD packaging/aur/.SRCINFO packaging/aur/romarr "$RUNNER_TEMP/aur-repo/"
+          cd "$RUNNER_TEMP/aur-repo"
+          git config user.name "ROMarrNG Release Bot"
+          git config user.email "release-bot@romarrng.app"
+          git add PKGBUILD .SRCINFO romarr
+          if ! git diff --cached --quiet; then
+            git commit -m "Update romarrng to ${RELEASE_TAG#v}"
+            GIT_SSH_COMMAND="ssh -i ~/.ssh/aur_ed25519 -o StrictHostKeyChecking=yes" git push origin master
+          else
+            echo "AUR package already up to date."
+          fi

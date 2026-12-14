@@ -20,7 +20,10 @@ every caller treats that as "no opinion", never as "wrong".
 from __future__ import annotations
 
 import pathlib
+import re
 from dataclasses import dataclass
+
+from . import nup
 
 #: The Nintendo logo both Game Boy and GBA carry, and the boot ROM checks. Its
 #: first bytes are enough to separate them from everything else here.
@@ -174,6 +177,51 @@ def identify(head: bytes) -> Sniffed | None:
 HEAD_BYTES = 0x9600
 
 
+def _read_iso_system_cnf(handle) -> str:
+    """Read SYSTEM.CNF from a 2048-byte-sector ISO9660 image (bounded, best-effort)."""
+    try:
+        handle.seek(0x8000)
+        pvd = handle.read(2048)
+        if len(pvd) < 190 or pvd[1:6] != b"CD001":
+            return ""
+        root_lba = int.from_bytes(pvd[158:162], "little")
+        root_len = int.from_bytes(pvd[166:170], "little")
+        if root_lba == 0 or root_len == 0:
+            return ""
+        read_len = min(root_len, 16 * 2048)
+        handle.seek(root_lba * 2048)
+        dir_data = handle.read(read_len)
+        pos = 0
+        while pos + 33 < len(dir_data):
+            rec_len = dir_data[pos]
+            if rec_len == 0:
+                pos = ((pos // 2048) + 1) * 2048
+                continue
+            name_len = dir_data[pos + 32]
+            name = dir_data[pos + 33:pos + 33 + name_len].decode("ascii", errors="ignore").upper()
+            if name.split(";")[0] == "SYSTEM.CNF":
+                file_lba = int.from_bytes(dir_data[pos + 2:pos + 6], "little")
+                file_len = min(int.from_bytes(dir_data[pos + 10:pos + 14], "little"), 4096)
+                handle.seek(file_lba * 2048)
+                return handle.read(file_len).decode("ascii", errors="ignore")
+            pos += rec_len
+    except OSError:
+        return ""
+    return ""
+
+
+def _identify_chd(path) -> Sniffed | None:
+    """Identify a CHD's media family from its header without decompressing."""
+    from .chd_header import DVD, GDROM, chd_media
+
+    media = chd_media(path)
+    if media == GDROM:
+        return Sniffed("dc", "CHD GD-ROM header (Dreamcast)")
+    if media == DVD:
+        return Sniffed("ps2", "CHD DVD header")
+    return None
+
+
 def identify_file(path) -> Sniffed | None:
     """`identify` for something on disk, reading only the opening window.
 
@@ -181,13 +229,42 @@ def identify_file(path) -> Sniffed | None:
     a zipped ROM is the normal shipping form and its own header says nothing
     about which machine the game is for.
     """
-    if pathlib.Path(str(path)).suffix.lower() in _ARCHIVE_SUFFIXES:
+    suffix = pathlib.Path(str(path)).suffix.lower()
+    if suffix in _ARCHIVE_SUFFIXES:
         return identify_archive(path)
+    if suffix == ".nup":
+        return _identify_nup(path)
+    if suffix == ".chd":
+        return _identify_chd(path)
     try:
         with open(path, "rb") as handle:
-            return identify(handle.read(HEAD_BYTES))
+            head = handle.read(HEAD_BYTES)
+            result = identify(head)
+            if result is not None and result.platform == "psx" and _at(head, 0x8001, b"CD001"):
+                cnf = _read_iso_system_cnf(handle)
+                if re.search(r"(?m)^\s*BOOT2\s*=", cnf, re.IGNORECASE):
+                    return Sniffed("ps2", "ISO9660 PLAYSTATION with PS2 SYSTEM.CNF (BOOT2)")
+                if re.search(r"(?m)^\s*BOOT\s*=", cnf, re.IGNORECASE):
+                    return Sniffed("psx", "ISO9660 PLAYSTATION with PS1 SYSTEM.CNF (BOOT)")
+            return result
     except OSError:
         return None
+
+
+def _identify_nup(path) -> Sniffed | None:
+    """A NUP container's console, from its validated package records.
+
+    Only a Switch 2 (0x04) title ID is an opinion. A 0x01 ID is shared by
+    Switch games and Switch 2 Editions, and an invalid file is no evidence of
+    anything, so both are silence.
+    """
+    try:
+        header = nup.read_header(path)
+    except (nup.NupError, OSError):
+        return None
+    if header.is_switch2:
+        return Sniffed("switch-2", f"NUP title ID {header.primary.title_id} (Switch 2)")
+    return None
 
 
 def disagrees_with(path, platform_slug: str) -> Sniffed | None:
@@ -292,7 +369,7 @@ def _identify_via_bsdtar(path) -> Sniffed | None:
     """
     import subprocess
 
-    from .library import bsdtar_path, has_supported_bsdtar_signature
+    from .library import bsdtar_path, bsdtar_pattern
 
     if not has_supported_bsdtar_signature(path):
         return None
@@ -316,7 +393,8 @@ def _identify_via_bsdtar(path) -> Sniffed | None:
 
     proc = None
     try:
-        proc = subprocess.Popen([tool, "-xOf", str(path), member],
+        proc = subprocess.Popen([tool, "-xOf", str(path),
+                                 bsdtar_pattern(member)],
                                 stdout=subprocess.PIPE,
                                 stderr=subprocess.DEVNULL)
         head = proc.stdout.read(HEAD_BYTES)

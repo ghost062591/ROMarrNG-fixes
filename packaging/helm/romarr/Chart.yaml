@@ -1,0 +1,26 @@
+apiVersion: v2
+name: romarr
+description: The *arr for games. Request a title and ROMarr searches your indexers through Prowlarr, grabs the best release and files it into RomM, Gaseous, Retrom or a plain folder tree.
+type: application
+# The chart's own version. Bump it on any change to this folder.
+version: 0.1.6
+# The ROMarr release this chart installs by default; kept in step with the
+# other store packages by tests/test_packaging.py.
+appVersion: "0.15.0"
+home: https://github.com/snapetech-org/ROMarrNG
+icon: https://raw.githubusercontent.com/snapetech-org/ROMarrNG/main/website/assets/romarr-icon-512.png
+sources:
+  - https://github.com/snapetech-org/ROMarrNG
+keywords:
+  - rom
+  - games
+  - emulation
+  - arr
+  - prowlarr
+  - romm
+maintainers:
+  - name: Snapetech
+    url: https://github.com/snapetech-org
+annotations:
+  artifacthub.io/license: MIT
+  artifacthub.io/category: integration-delivery

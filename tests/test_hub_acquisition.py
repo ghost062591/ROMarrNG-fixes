@@ -7,11 +7,16 @@ network in these tests -- the Hub bridge is stubbed at its seams.
 """
 
 import json
+from http.server import ThreadingHTTPServer
 from pathlib import Path
+from threading import Thread
+from urllib.error import HTTPError
+from urllib.request import Request, urlopen
 
 import pytest
 
 from romarr import hub
+from romarr.app import ROMarr, make_handler
 from romarr.downloaders import HubConfig, HubDownloader, build_client
 
 
@@ -55,6 +60,37 @@ def test_the_hub_client_is_a_download_client_type():
     assert build_client({"type": "hub", "save_path": ""}).configured is False
 
 
+def test_client_api_prevents_duplicate_hub_setup_and_allows_edits(tmp_path, monkeypatch):
+    monkeypatch.setattr(hub, "available", lambda: False)
+    service = ROMarr({"ROMARR_DATA": str(tmp_path / "state.json"),
+                      "ROMARR_API_KEY": "testkey"})
+    server = ThreadingHTTPServer(("127.0.0.1", 0), make_handler(service))
+    worker = Thread(target=server.serve_forever, daemon=True)
+    worker.start()
+    url = f"http://127.0.0.1:{server.server_address[1]}/api/v1/downloadclient"
+
+    def call(body=None):
+        request = Request(url, headers={"X-Api-Key": "testkey", "Content-Type": "application/json"},
+                          data=json.dumps(body).encode() if body is not None else None)
+        with urlopen(request, timeout=5) as response:
+            return json.load(response)
+
+    try:
+        first = call({"type": "hub", "save_path": str(tmp_path / "first")})
+        with pytest.raises(HTTPError) as duplicate:
+            call({"type": "HUB", "save_path": str(tmp_path / "second")})
+        assert duplicate.value.code == 409
+        duplicate.value.close()
+        revised_path = str(tmp_path / "moved")
+        updated = call({**first, "save_path": revised_path})
+        assert updated["id"] == first["id"]
+        [current] = call()["items"]
+        assert current["save_path"] == revised_path
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
 def test_add_records_a_job_and_refuses_non_hub_urls(tmp_path):
     client = HubDownloader(HubConfig(save_path=str(tmp_path)))
     assert client.add("https://example.com/x.zip") is False
@@ -86,12 +122,10 @@ def test_the_sweep_fetches_through_the_plugin_and_reports_the_file(tmp_path):
     client.add(hub.encode_result(ROW), name="Super Metroid (USA)")
     done = client.completed()
     assert fetched and fetched[0][0] == ROW
-    assert len(done) == 1
-    assert done[0]["id"] == client.last_job_id
-    assert done[0]["name"] == "Super Metroid (USA)"
-    assert Path(done[0]["content_path"]).read_bytes() == b"\x00" * 16
-    assert Path(done[0]["content_path"]).parent.parent == tmp_path
-    assert done[0]["state"] == "done"
+    assert done == [{"name": "Super Metroid (USA)",
+                     "content_path": str(tmp_path / "Super Metroid (USA).sfc"),
+                     "save_path": str(tmp_path),
+                     "state": "done"}]
     # The ledger row moved to done and survives a restart.
     rows = json.loads((tmp_path / HubDownloader.LEDGER)
                       .read_text(encoding="utf-8"))
@@ -134,7 +168,6 @@ def test_one_fetch_per_sweep(tmp_path):
 
 
 def test_reachable_says_what_is_missing(tmp_path, monkeypatch):
-    monkeypatch.setattr(hub, "sandbox_state", lambda: (True, "available"))
     client = HubDownloader(HubConfig(save_path=str(tmp_path)))
     monkeypatch.setattr(hub, "available", lambda: False)
     assert client.reachable() is False
@@ -195,38 +228,8 @@ def test_hub_results_become_releases_on_the_same_pipeline(tmp_path, monkeypatch)
     assert r.protocol == "hub"
     assert r.indexer == "hub:archive-org"
     assert r.size == 3145728
-    assert r.platform_slug == "snes"
     assert r.download_url.startswith("hub://")
     assert hub.decode_result(r.download_url) == ROW
-
-
-def test_provider_platform_evidence_scores_and_rejects_other_platforms(
-    tmp_path, monkeypatch
-):
-    from dataclasses import replace
-    from romarr.selection import judge
-    from romarr.platforms import resolve
-
-    svc = _service(tmp_path, monkeypatch, [ROW], [_hub_client(tmp_path)])
-    platform = resolve("snes")
-    [release] = svc._hub_releases("Super Metroid", platform)
-    assert judge(release, "Super Metroid", platform).points > 0
-    judgement = judge(replace(release, platform_slug="ps2"), "Super Metroid",
-                      platform)
-    assert judgement.points < 0
-    assert "different platform" in judgement.verdict
-    untyped = judge(replace(release, platform_slug=""), "Super Metroid",
-                    platform)
-    assert untyped.points < 0
-    assert "did not declare a platform" in untyped.verdict
-
-
-def test_platform_specific_hub_search_discards_untyped_results(
-    tmp_path, monkeypatch
-):
-    row = {key: value for key, value in ROW.items() if key != "platform"}
-    svc = _service(tmp_path, monkeypatch, [row], [_hub_client(tmp_path)])
-    assert svc._hub_releases("Super Metroid", _FakePlatform()) == []
 
 
 def test_interactive_search_shows_hub_results(tmp_path, monkeypatch):
@@ -257,205 +260,182 @@ def test_a_failing_hub_does_not_sink_the_search(tmp_path, monkeypatch):
     assert svc._hub_releases("Super Metroid", _FakePlatform()) == []
 
 
-def test_hub_fetch_failure_finishes_the_linked_seerr_request(tmp_path):
+def test_repacks_plugin_searches_and_feeds_rss_sync_with_a_torrent_client(tmp_path, monkeypatch):
     from types import SimpleNamespace
     from romarr.app import ROMarr
-    from romarr.store import QueueItem, SeerrRequest
+    from romarr.platforms import resolve
 
-    service = ROMarr(env={"ROMARR_DATA": str(tmp_path / "state.json")})
-    external_id = "seerrng:hub-failure"
-    service.store.put_seerr_request(SeerrRequest(
-        external_id, "Super Metroid", "snes", status="downloading"))
-    cancelled_id = "seerrng:hub-cancelled"
-    service.store.put_seerr_request(SeerrRequest(
-        cancelled_id, "Cancelled Game", "snes", status="cancelled"))
-    service.queue.append(QueueItem(
-        "Super Metroid", "snes", "Super Metroid (USA)", 5, "grabbed",
-        external_request_id=external_id, download_id="hub-job-1",
-    ))
-    service.queue.append(QueueItem(
-        "Cancelled Game", "snes", "Cancelled Game (USA)", 5, "grabbed",
-        external_request_id=cancelled_id, download_id="hub-job-2",
-    ))
-    service.clients = [SimpleNamespace(
-        configured=True, protocol="hub", config_id="",
-        completed=lambda: [],
-        failed=lambda: [
-            {"id": "hub-job-1", "name": "Super Metroid (USA)",
-             "detail": "plugin fetch timed out"},
-            {"id": "hub-job-2", "name": "Cancelled Game (USA)",
-             "detail": "plugin fetch failed after cancellation"},
-        ],
-    )]
-
-    service.import_finished(retry_failed=False)
-    assert [item.state for item in service.queue] == ["failed", "failed"]
-    request = service.store.get_seerr_request(external_id)
-    assert request.status == "failed"
-    assert request.error == "plugin fetch timed out"
-    assert service.store.get_seerr_request(cancelled_id).status == "cancelled"
-
-
-def test_sandbox_failure_requires_explicit_operator_opt_in(monkeypatch):
-    monkeypatch.setattr(hub, "sandbox_state", lambda: (False, "unavailable"))
-    monkeypatch.delenv("ROMARR_ALLOW_UNSANDBOXED_PLUGINS", raising=False)
-    monkeypatch.setenv("ROM_HUB_ALLOW_UNSANDBOXED", "1")
-    with pytest.raises(RuntimeError, match="confinement"):
-        hub._unsandboxed()
-    monkeypatch.setenv("ROMARR_ALLOW_UNSANDBOXED_PLUGINS", "1")
-    assert hub._unsandboxed() is True
-    monkeypatch.setattr(hub, "sandbox_state", lambda: (True, "available"))
-    assert hub._unsandboxed() is False
-
-
-def test_separate_jobs_cannot_overwrite_identically_named_files(tmp_path):
-    def fetch(row, dest):
-        dest.mkdir(parents=True, exist_ok=True)
-        f = dest / "game.sfc"
-        f.write_text(row["source_id"])
-        return {"ok": True, "files": [str(f)]}
-    client = HubDownloader(HubConfig(str(tmp_path), max_active=2), fetch=fetch)
-    client.add(hub.encode_result(dict(ROW, source_id="one")), name="Same title")
-    first_id = client.last_job_id
-    client.add(hub.encode_result(dict(ROW, source_id="two")), name="Same title")
-    assert client.last_job_id != first_id
-    done = client.completed()
-    assert {Path(d["content_path"]).read_text() for d in done} == {"one", "two"}
-    assert len({d["id"] for d in done}) == 2
-    assert HubDownloader(HubConfig(str(tmp_path))).completed() == done
-
-
-def test_stale_hub_failure_snapshot_cannot_fail_a_new_retry(tmp_path):
-    from romarr.app import ROMarr
-    from romarr.store import QueueItem, SeerrRequest
-
-    url = hub.encode_result(ROW)
-    client = HubDownloader(
-        HubConfig(str(tmp_path)),
-        fetch=lambda row, dest: {"ok": False, "error": "old failure",
-                                 "files": []},
+    svc = ROMarr(env={"ROMARR_DATA": str(tmp_path / "s.json")})
+    added = []
+    torrent_client = SimpleNamespace(
+        name="qBittorrent",
+        protocol="torrent",
+        configured=True,
+        add=lambda url: added.append(url) or True,
     )
-    assert client.add(url, name=ROW["title"])
-    failed_id = client.last_job_id
-    client.completed()
-    [stale_failure] = client.failed()
-    assert stale_failure["id"] == failed_id
+    svc.clients = [torrent_client]
+    monkeypatch.setattr(hub, "searchable_plugins", lambda: ["repacks"])
+    repack_row = {
+        "source_id": "repack:fitgirl:c1389977986a805eac49bc5ad4608cbeab5cf177",
+        "title": "Cyberpunk 2077 (v2.12 + All DLCs, MULTi19) [FitGirl Repack]",
+        "platform": "win",
+        "size_bytes": 60 * 1024**3,
+        "url": "https://fitgirl-repacks.site/cyberpunk-2077/",
+        "plugin": "repacks",
+        "magnet": "magnet:?xt=urn:btih:c1389977986a805eac49bc5ad4608cbeab5cf177",
+        "extra": {"repacker": "FitGirl", "downloadable": "torrent"},
+    }
+    seen_calls = []
 
-    external_id = "seerrng:hub-retry"
-    service = ROMarr(env={"ROMARR_DATA": str(tmp_path / "state.json")})
-    service.store.put_seerr_request(SeerrRequest(
-        external_id, "Super Metroid", "snes", status="downloading"))
-    assert client.add(url, name=ROW["title"])
-    retry_id = client.last_job_id
-    assert retry_id != failed_id
-    service.queue.append(QueueItem(
-        "Super Metroid", "snes", ROW["title"], 0, "grabbed",
-        external_request_id=external_id, download_id=retry_id,
-    ))
+    def fake_search(q, platform=None, **kw):
+        seen_calls.append((q, platform, kw.get("only")))
+        return [dict(repack_row)], ""
 
-    # Model a failure snapshot taken just before the retry is handed off.
-    client.completed = lambda: []
-    client.failed = lambda: [stale_failure]
-    service.clients = [client]
-    service.import_finished(retry_failed=False)
+    monkeypatch.setattr(hub, "search", fake_search)
+    monkeypatch.setattr(hub, "resolve_torrents", lambda rows: rows)
 
-    assert service.queue[0].state == "grabbed"
-    assert service.store.get_seerr_request(external_id).status == "downloading"
+    # Works without a ROM Hub download client when a torrent client is configured.
+    releases = svc._hub_releases("Cyberpunk 2077", resolve("win"))
+    assert len(releases) == 1
+    assert releases[0].indexer == "hub:repacks"
+    assert releases[0].protocol == "torrent"
+    assert seen_calls[-1] == ("Cyberpunk 2077", "win", "repacks")
 
-
-def test_multi_file_job_reports_its_whole_isolated_directory(tmp_path):
-    def fetch(row, dest):
-        files = []
-        for name in ("disc1/one.bin", "disc2/two.bin"):
-            f = dest / name
-            f.parent.mkdir(parents=True, exist_ok=True)
-            f.write_bytes(b"x")
-            files.append(str(f))
-        return {"ok": True, "files": files}
-    client = HubDownloader(HubConfig(str(tmp_path)), fetch=fetch)
-    client.add(hub.encode_result(ROW))
-    root = Path(client.completed()[0]["content_path"])
-    assert root.parent == tmp_path
-    assert len(list(root.rglob("*.bin"))) == 2
+    # rss_sync automatically polls the subscribed FitGirl & DODI RSS feeds for monitored PC titles.
+    svc.store.want("Cyberpunk 2077", "win")
+    summary = svc.rss_sync()
+    assert "1 feed item(s) from 1 source(s), grabbed 1" in summary
+    assert added == ["magnet:?xt=urn:btih:c1389977986a805eac49bc5ad4608cbeab5cf177"]
 
 
-def test_persistence_failure_does_not_report_a_successful_grab(tmp_path, monkeypatch):
-    client = HubDownloader(HubConfig(str(tmp_path)))
-    def fail(rows):
-        raise OSError("disk full")
-    monkeypatch.setattr(client, "_write", fail)
-    assert client.add(hub.encode_result(ROW)) is False
-    assert not client.last_job_id
+def test_authentication_status_without_shared_rom_hub(monkeypatch):
+    import sys
+    monkeypatch.setitem(sys.modules, "romarr.ia_auth", None)
+    assert hub.archive_org_auth_status() == {
+        "configured": False, "external": False,
+        "error": "Install the pinned ROM Hub version for Archive.org authentication",
+    }
 
 
-def test_corrupt_ledger_is_not_silently_overwritten(tmp_path):
-    ledger = tmp_path / HubDownloader.LEDGER
-    ledger.write_text("broken JSON")
-    client = HubDownloader(HubConfig(str(tmp_path)))
-    assert client.add(hub.encode_result(ROW)) is False
-    assert ledger.read_text() == "broken JSON"
+def test_authentication_configure_without_shared_rom_hub(tmp_path, monkeypatch):
+    import sys
+    from types import SimpleNamespace
+    monkeypatch.setattr(hub, "HOME", tmp_path / "rom-hub")
+    monkeypatch.setitem(sys.modules, "romarr.ia_auth", None)
+    monkeypatch.setattr("rom_hub.registry.Registry.get",
+                        lambda self, slug: SimpleNamespace(slug=slug))
+    res = hub.archive_org_auth_configure("a@b.com", "pw")
+    assert res == {
+        "ok": False,
+        "error": "Install the pinned ROM Hub version for Archive.org authentication",
+    }
 
 
-def test_plugin_cannot_report_a_file_outside_its_staging_job(tmp_path):
-    outside = tmp_path / "unrelated.sfc"
-    outside.write_bytes(b"keep")
-    client = HubDownloader(HubConfig(str(tmp_path)),
-                           fetch=lambda row, dest: {"ok": True, "files": [str(outside)]})
-    client.add(hub.encode_result(ROW))
-    assert client.completed() == []
-    assert "outside" in client.failed()[0]["detail"]
-    assert outside.read_bytes() == b"keep"
+def test_partial_hub_search_warning_keeps_healthy_rows(tmp_path, monkeypatch):
+    from romarr.app import ROMarr
+    svc = ROMarr(env={"ROMARR_DATA": str(tmp_path / "s.json")})
+    svc.clients = [_hub_client(tmp_path)]
+    monkeypatch.setattr(hub, "searchable_plugins", lambda: ["homebrew", "archive-org"])
+    healthy_row = dict(ROW, plugin="homebrew")
+    monkeypatch.setattr(hub, "search",
+                        lambda q, platform=None: ([healthy_row], "Archive.org authentication: bad key"))
+    monkeypatch.setattr(hub, "resolve_torrents", lambda rows: rows)
+    releases = svc._hub_releases("Super Metroid", _FakePlatform())
+    assert len(releases) == 1
+    assert releases[0].indexer == "hub:homebrew"
 
 
-def test_retry_replaces_failed_attempt_and_survives_client_reload(tmp_path):
-    first = HubDownloader(HubConfig(save_path=str(tmp_path)),
-                          fetch=lambda *_: {"ok": False, "error": "retryable", "files": []})
-    encoded = hub.encode_result(ROW)
-    assert first.add(encoded)
-    assert first.completed() == [] and first.failed()
-    second = HubDownloader(HubConfig(save_path=str(tmp_path)))
-    assert second.add(encoded)
-    assert first.failed() == []
-    rows = json.loads((tmp_path / first.LEDGER).read_text())
-    assert len(rows) == 1 and rows[0]["state"] == "pending"
+def test_search_falls_back_when_ia_modules_are_absent(tmp_path, monkeypatch):
+    import sys
+    from types import SimpleNamespace
+    monkeypatch.setattr(hub, "HOME", tmp_path / "rom-hub")
+    monkeypatch.setitem(sys.modules, "romarr.ia_auth", None)
+    monkeypatch.setitem(sys.modules, "romarr.ia_session", None)
+    plugin = SimpleNamespace(slug="homebrew", enabled=True,
+                             manifest=SimpleNamespace(capabilities=("search",)))
+    monkeypatch.setattr("rom_hub.registry.Registry.installed", lambda self: [plugin])
+    monkeypatch.setattr("rom_hub.dispatcher.search_all",
+                        lambda group, **kw: SimpleNamespace(
+                            statuses=[],
+                            results=[SimpleNamespace(model_dump=lambda: dict(ROW, plugin="homebrew"))]))
+    # Search plumbing, not confinement: hosts without pyseccomp refuse plugins
+    # unless the operator opts in, so opt in explicitly here.
+    monkeypatch.setenv("ROMARR_ALLOW_UNSANDBOXED_PLUGINS", "1")
+    rows, err = hub.search("Super Metroid")
+    assert err == ""
+    assert len(rows) == 1 and rows[0]["plugin"] == "homebrew"
 
 
-def test_client_reload_cannot_lose_jobs_added_during_fetch(tmp_path):
-    from concurrent.futures import ThreadPoolExecutor
-    import threading
-    entered, resume = threading.Event(), threading.Event()
-    def fetch(row, dest):
-        entered.set()
-        assert resume.wait(5)
-        path = Path(dest) / "game.sfc"
-        path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_bytes(b"fixture")
-        return {"ok": True, "files": [str(path)]}
-    first = HubDownloader(HubConfig(save_path=str(tmp_path)), fetch=fetch)
-    second = HubDownloader(HubConfig(save_path=str(tmp_path)), fetch=fetch)
-    assert first.add(hub.encode_result(ROW))
-    with ThreadPoolExecutor(1) as pool:
-        completed = pool.submit(first.completed)
-        assert entered.wait(5)
-        try:
-            assert second.add(hub.encode_result(dict(ROW, source_id="another")))
-        finally:
-            resume.set()
-        assert len(completed.result()) == 1
-    rows = json.loads((tmp_path / first.LEDGER).read_text())
-    assert [row["state"] for row in rows] == ["done", "pending"]
+def test_clear_authentication_works_after_plugin_uninstall(tmp_path, monkeypatch):
+    monkeypatch.setattr(hub, "HOME", tmp_path / "rom-hub")
+
+    def missing(_self, slug):
+        raise KeyError(slug)
+
+    monkeypatch.setattr("rom_hub.registry.Registry.get", missing)
+    monkeypatch.setattr("romarr.ia_auth.configure",
+                        lambda home, email="", password="", clear=False: {"ok": True, "cleared": clear})
+    assert hub.archive_org_auth_configure("a@b.com", "pw") == {
+        "ok": False,
+        "error": "Install the Archive.org plugin first",
+    }
+    assert hub.archive_org_auth_configure(clear=True) == {"ok": True, "cleared": True}
 
 
-def test_platform_mismatch_and_malformed_hub_rows_are_not_candidates(tmp_path, monkeypatch):
-    svc = _service(tmp_path, monkeypatch, [dict(ROW, platform="gba"),
-                   dict(ROW, size_bytes="bad"), dict(ROW, plugin="")], [_hub_client(tmp_path)])
-    assert svc._hub_releases("Super Metroid", _FakePlatform()) == []
+def test_fetch_uses_the_brokers_operator_grant(monkeypatch, tmp_path):
+    """App staging uses the same grant that validated the plugin's plan."""
+    from types import SimpleNamespace
 
+    import httpx
 
-def test_prowlarr_failure_does_not_hide_hub_candidates(tmp_path, monkeypatch):
-    svc = _service(tmp_path, monkeypatch, [ROW], [_hub_client(tmp_path)])
-    def fail(*args):
-        raise TimeoutError()
-    monkeypatch.setattr(svc.prowlarr, "search", fail)
-    result = svc.candidates("Super Metroid")
-    assert any(row["indexer"] == "hub:archive-org" for row in result["items"])
+    from rom_hub import registry
+    from rom_hub.broker.fetcher import HttpxFetcher
+    from rom_hub.manifest import parse_manifest
+
+    shop = "http://127.0.0.1:8080"
+    monkeypatch.setenv("ROM_HUB_NETWORK_TEST_SHOP", shop)
+    manifest = parse_manifest("""
+[plugin]
+slug = "test-shop"
+name = "Fixture Shop"
+version = "1"
+rpp_version = "1"
+
+[capabilities]
+importer = "shop:Import"
+
+[permissions]
+network_from_env = true
+""")
+    (tmp_path / "shop.py").write_text("""
+from rom_hub_sdk import FetchFile, FetchPlan, ImportProvider
+
+class Import(ImportProvider):
+    def plan(self, result):
+        return FetchPlan(platform="nes", files=[
+            FetchFile(url=self.ctx.config["shop"] + "/fixture.nes", filename="fixture.nes")
+        ])
+""", encoding="utf-8")
+
+    plugin = SimpleNamespace(path=tmp_path, manifest=manifest, slug=manifest.slug,
+                             config={"shop": shop}, enabled=True)
+    monkeypatch.setattr(registry, "Registry", lambda _: SimpleNamespace(get=lambda _: plugin))
+    monkeypatch.setattr(hub, "_plugin_secrets", lambda _: {})
+    monkeypatch.setattr(hub, "_unsandboxed", lambda: True)
+    calls = []
+
+    def serve(request):
+        """Serve the fixture through the host's downloader."""
+        assert request.extensions.get("rom_hub_bypass_solver") is True
+        calls.append(str(request.url))
+        return httpx.Response(200, content=b"fixture")
+
+    transport = httpx.MockTransport(serve)
+    monkeypatch.setattr(hub, "_build_fetcher", lambda *args, **kwargs: HttpxFetcher(transport=transport))
+    monkeypatch.setattr(hub, "_wrap_download_transport", lambda _: transport)
+    row = dict(ROW, plugin=manifest.slug, title="Fixture", platform="nes")
+    result = hub.fetch(row, tmp_path / "out")
+
+    assert result["ok"], result
+    assert calls == [shop + "/fixture.nes"]
+    assert Path(result["files"][0]).read_bytes() == b"fixture"

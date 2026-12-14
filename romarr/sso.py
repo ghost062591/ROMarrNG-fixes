@@ -106,7 +106,7 @@ def trusted_peer(peer: str, allowed) -> bool:
             if address in ipaddress.ip_network(entry, strict=False):
                 return True
         except ValueError:
-            log.warning("ignoring unparseable trusted proxy network")
+            log.warning("ignoring an unparseable trusted proxy entry (check the trusted proxy list)")
     return False
 
 
@@ -117,6 +117,8 @@ class Identity:
     email: str = ""
     groups: tuple[str, ...] = ()
     reason: str = ""
+    subject: str = ""
+    role_groups: tuple[str, ...] = ()
 
 
 class ForwardAuth:

@@ -10,7 +10,7 @@ The rule the rest of this file exists to protect:
 UNKNOWN means "not in the DAT you loaded". That is the normal state for
 homebrew, for translations, for a hack, and for anything released after your
 DAT was published. Treating it as a problem would make ROMarr refuse most of
-what people actually own. BAD_DUMP is different and specific: a file with a matching legacy CRC but a conflicting stronger checksum. That one is worth stopping for -- and
+what people actually own. BAD_DUMP means the evidence identifies a dump whose SHA-1 disagrees. That one is worth stopping for -- and
 still worth letting the operator override, because they may well know exactly
 why their Pokemon ROM does not match No-Intro.
 """
@@ -31,7 +31,7 @@ from romarr.dat import (BAD_DUMP, UNKNOWN, VERIFIED, DatIndex, header_size,
 NES_ROM = b"\x4e\x45\x53\x1a" + b"\xa5" * 4096
 
 
-def dat_for(name: str, blob: bytes) -> DatIndex:
+def dat_for(name: str, blob: bytes, *, sha1: str = "") -> DatIndex:
     """A DAT recording `blob` the way No-Intro records it.
 
     These fixtures carry a 16-byte iNES header, and ROMarr strips a copier
@@ -45,7 +45,7 @@ def dat_for(name: str, blob: bytes) -> DatIndex:
     index = DatIndex()
     index.add(parse_dat(f"""<?xml version="1.0"?>
 <datafile><header><name>Test</name></header>
-<game name="{name}"><rom name="{name}.nes" size="{len(payload)}" crc="{crc}" sha1="{hashlib.sha1(payload).hexdigest()}"/></game>
+<game name="{name}"><rom name="{name}.nes" size="{len(payload)}" crc="{crc}" sha1="{sha1}"/></game>
 </datafile>"""))
     return index
 
@@ -92,10 +92,8 @@ def test_an_unknown_rom_imports_without_being_forced(service, tmp_path):
 
 def test_a_bad_dump_is_refused_until_the_operator_says_otherwise(service, tmp_path):
     svc, lib = service
-    # Same size as the known ROM, different contents: a hash mismatch, which
-    # is the only thing that earns a refusal.
-    svc.dats = dat_for("Real Game", NES_ROM)
-    path = drop(tmp_path, "Real Game.nes", NES_ROM[:16] + crc_collision(NES_ROM[16:]))
+    path = drop(tmp_path, "Real Game.nes", b"\x4e\x45\x53\x1a" + b"\x5a" * 4096)
+    svc.dats = dat_for("Real Game", path.read_bytes(), sha1="a" * 40)
 
     got = svc.adopt(str(path), "nes")
 
@@ -108,8 +106,8 @@ def test_a_bad_dump_is_refused_until_the_operator_says_otherwise(service, tmp_pa
 
 def test_a_bad_dump_imports_when_forced_and_is_recorded_as_forced(service, tmp_path):
     svc, lib = service
-    svc.dats = dat_for("Real Game", NES_ROM)
-    path = drop(tmp_path, "Real Game.nes", NES_ROM[:16] + crc_collision(NES_ROM[16:]))
+    path = drop(tmp_path, "Real Game.nes", b"\x4e\x45\x53\x1a" + b"\x5a" * 4096)
+    svc.dats = dat_for("Real Game", path.read_bytes(), sha1="a" * 40)
 
     got = svc.adopt(str(path), "nes", force=True)
 
@@ -198,3 +196,120 @@ def test_importing_twice_does_not_silently_duplicate(service, tmp_path):
     assert again["refused"][0]["needs_force"] is False, (
         "already-present is not a verification problem and must not offer a "
         "force override")
+
+
+# --- the header's opinion ---------------------------------------------------
+
+def test_a_header_mismatch_imports_and_says_so(service, tmp_path):
+    """The operator picked Switch for a Switch 2 NUP. Their choice stands, and
+    the result carries the header's opinion for the page to show."""
+    from tests.nup_builder import Pkg, build_nup
+    svc, lib = service
+    path = drop(tmp_path, "Bananza.nup", build_nup([Pkg(0x040074A01BF12000)]))
+
+    got = svc.adopt(str(path), "switch")
+
+    assert got["ok"] is True, got
+    assert got["header_says"] == "switch-2"
+    assert "040074A01BF12000" in got["header_detail"]
+    assert (lib / "switch" / "Bananza.nup").exists()
+
+
+def test_an_agreeing_header_adds_no_warning(service, tmp_path):
+    from tests.nup_builder import Pkg, build_nup
+    svc, _ = service
+    path = drop(tmp_path, "Bananza.nup", build_nup([Pkg(0x040074A01BF12000)]))
+
+    got = svc.adopt(str(path), "switch-2")
+
+    assert got["ok"] is True, got
+    assert "header_says" not in got
+
+
+def _run_adopt_in_node(response: dict) -> str:
+    """Run the Manual Import page's adopt() against one canned response and
+    return what it wrote into the row's status cell."""
+    import json
+    import shutil
+    import subprocess
+
+    from romarr import ui
+
+    node = shutil.which("node")
+    if not node:
+        pytest.skip("node is not installed")
+    start = ui.JS.index("const headerPill=")
+    end = ui.JS.index("$('#miscan').onclick=", start)
+    script = f"""
+const esc = s => String(s ?? '');
+const j = async () => ({json.dumps(response)});
+const cells = {{
+  '.mi-go': {{ disabled: false, remove() {{}} }},
+  '.mi-st': {{ innerHTML: '', textContent: '' }},
+  '.mi-pf': {{ value: 'switch', disabled: false }},
+}};
+const row = {{ dataset: {{ path: '/downloads/x.nup' }}, querySelector: s => cells[s] }};
+{ui.JS[start:end]}
+adopt(row, false).then(() => console.log(cells['.mi-st'].innerHTML))
+  .catch(err => {{ console.error(err); process.exit(1); }});
+"""
+    res = subprocess.run([node, "-"], input=script, encoding="utf-8", capture_output=True, text=True, timeout=15)
+    assert res.returncode == 0, res.stderr
+    return res.stdout
+
+
+def test_the_page_shows_the_header_warning_after_an_import():
+    """The scan row's badge alone is not enough: the platform can be changed
+    after the scan, and the import result is the last thing the operator sees."""
+    shown = _run_adopt_in_node({
+        "ok": True, "imported": [{"forced": False}], "refused": [],
+        "header_says": "switch-2",
+        "header_detail": "NUP title ID 040074A01BF12000 (Switch 2)"})
+
+    assert "imported" in shown
+    assert "header says switch-2" in shown
+    assert "NUP title ID 040074A01BF12000 (Switch 2)" in shown
+
+
+def test_the_page_shows_no_badge_when_the_header_agrees():
+    shown = _run_adopt_in_node({"ok": True, "imported": [{"forced": False}], "refused": []})
+
+    assert "imported" in shown
+    assert "header says" not in shown
+
+
+@pytest.mark.parametrize("platform, filename", [
+    ("vic-20", "Test.20"),
+    ("atari7800", "Test.bin"),
+    ("gamegear", "Test.sms"),
+])
+def test_manual_import_supports_nointro_extension_aliases(service, tmp_path, platform, filename):
+    svc, _ = service
+    path = drop(tmp_path, filename, bytes(range(256)) * 4)
+    result = svc.adopt(str(path), platform)
+    assert result["ok"], result
+    assert Path(result["imported"][0]["file"]).suffix == path.suffix
+
+
+def test_manual_import_reports_the_verified_disc_sha1(service, tmp_path, monkeypatch):
+    from romarr.compressatorium import MatchResult
+
+    svc, _ = service
+    digest = "b" * 40
+    path = drop(tmp_path, "Original Name.rvz")
+    with path.open("r+b") as handle:
+        handle.truncate(8 * 1024 * 1024)
+
+    class DiscService:
+        def match_file(self, requested):
+            assert Path(requested) == path.resolve()
+            return MatchResult(requested, matched=True, dat="Redump",
+                               game="Disc Title", file_hash=digest,
+                               match_type="dolphin_disc_sha1")
+
+    monkeypatch.setattr(svc, "_disc_match_client", lambda platform: DiscService())
+    result = svc.adopt(str(path), "ngc")
+    assert result["ok"], result
+    assert result["imported"][0]["verdict"] == VERIFIED
+    assert result["imported"][0]["disc_sha1"] == digest
+    assert Path(result["imported"][0]["file"]).suffix == ".rvz"

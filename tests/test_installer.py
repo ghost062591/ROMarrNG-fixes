@@ -30,12 +30,20 @@ UPDATE = ROOT / "proxmox" / "ct" / "update.sh"
 README = ROOT / "README.md"
 
 
+def _documented_proxmox_install():
+    """Follow the README link to the install command a user actually sees."""
+    assert "docs/INSTALL.md#proxmox-lxc" in README.read_text(encoding="utf-8")
+    guide = (ROOT / "docs" / "INSTALL.md").read_text(encoding="utf-8")
+    section = guide.split("## Proxmox LXC", 1)[1].split("\n## ", 1)[0]
+    return section
+
+
 def test_the_installer_exists_where_the_readme_says_it_does():
     """The whole of issue #2 in one assertion, at the level we control."""
     command = re.search(
         r"raw\.githubusercontent\.com/([\w.-]+/[\w.-]+)/([\w.-]+)/(\S+?\.sh)",
-        README.read_text(encoding="utf-8"))
-    assert command, "README no longer documents a raw installer URL"
+        _documented_proxmox_install())
+    assert command, "Linked install guide no longer documents a raw installer URL"
     repo, branch, path = command.groups()
     assert repo == "snapetech-org/ROMarrNG", f"README points at {repo}"
     assert branch == "main"
@@ -103,6 +111,16 @@ def test_the_installer_verifies_the_service_actually_answers():
         "a failed start must say where to look")
 
 
+def test_the_lxc_update_adds_the_install_marker_before_restarting():
+    """Give existing units the same update guidance as a fresh LXC install."""
+    body = UPDATE.read_text(encoding="utf-8")
+    marker = "Environment=ROMARR_INSTALL_METHOD=lxc"
+    assert marker in CT.read_text(encoding="utf-8")
+    install = body.index("/etc/systemd/system/romarr.service.d/10-romarr-install-method.conf")
+    assert body.index(marker) < install < body.index("systemctl daemon-reload")
+    assert body.index("systemctl daemon-reload") < body.index("systemctl stop romarr")
+
+
 def test_the_update_path_preserves_state():
     """romarr.json holds the API key and the password hash; .env holds every
     credential. An update that loses them is a reinstall."""
@@ -142,9 +160,9 @@ def test_the_documented_command_resolves():
     """
     import urllib.request
 
-    text = README.read_text(encoding="utf-8")
+    text = _documented_proxmox_install()
     url = re.search(r"https://raw\.githubusercontent\.com/\S+?\.sh", text)
-    assert url, "README no longer documents an installer URL"
+    assert url, "Linked install guide no longer documents an installer URL"
     with urllib.request.urlopen(url.group(0), timeout=20) as response:
         assert response.status == 200
         assert b"ROMarr" in response.read()
@@ -184,6 +202,23 @@ def test_the_update_says_what_it_changed():
         "update.sh does not report the version it moved you from and to")
 
 
+@pytest.mark.parametrize("version", ["1.21.0", "1.21.0-beta.1", "0.0.0+unknown"])
+def test_update_reports_version_from_installed_metadata(tmp_path, version):
+    """Read the version file written by both release and Nightly LXC installs."""
+    bash = shutil.which("bash")
+    if not bash:
+        pytest.skip("bash not available")
+    package = tmp_path / "romarr"
+    package.mkdir()
+    (package / "_version.py").write_text(f'__version__ = "{version}"\n', encoding="utf-8")
+    source = UPDATE.read_text(encoding="utf-8")
+    version_at = source[source.index("version_at() {"):].split("\n}\n", 1)[0] + "\n}"
+    result = subprocess.run([bash, "-c", version_at + '\nversion_at "$1"',
+                             "version_at", str(tmp_path)],
+                            check=True, capture_output=True, text=True)
+    assert result.stdout.strip() == version
+
+
 def test_the_update_can_go_backwards():
     """An update that can only go forwards is a gamble, not an update."""
     body = UPDATE.read_text(encoding="utf-8")
@@ -206,3 +241,29 @@ def test_both_proxmox_scripts_agree_on_the_variable_names():
     for legacy in ("ROMM_URL=", "ROMM_LIBRARY=", "ROMM_USERNAME="):
         assert legacy not in community, (
             f"{legacy} is the alias, not the documented name")
+
+
+def test_the_template_matches_the_host_architecture():
+    """Issue #66: an amd64 host was handed the arm64 template.
+
+    The pick was "newest debian-13-standard", and with both architectures on
+    offer the newest was an arm64 build, so the container that got created
+    could never start.
+    """
+    bash = shutil.which("bash")
+    if not bash:
+        pytest.skip("bash not available")
+    body = CT.read_text(encoding="utf-8")
+    func = re.search(r"^pick_template\(\) \{.*?^\}", body, re.S | re.M)
+    assert func, "pick_template() is gone from the installer"
+    listing = (
+        "system          debian-12-standard_12.12-1_amd64.tar.zst\n"
+        "system          debian-13-standard_13.1-2_amd64.tar.zst\n"
+        "system          debian-13-standard_13.6-1_arm64.tar.zst\n"
+    )
+    for arch, want in (("amd64", "debian-13-standard_13.1-2_amd64.tar.zst"),
+                       ("arm64", "debian-13-standard_13.6-1_arm64.tar.zst")):
+        script = f"OSVERSION=13 ARCH={arch}\n{func.group(0)}\npick_template\n"
+        done = subprocess.run([bash, "-c", script], input=listing,
+                              capture_output=True, text=True)
+        assert done.stdout.strip() == want, (arch, done.stdout, done.stderr)

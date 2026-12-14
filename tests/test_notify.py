@@ -1,6 +1,6 @@
 """Notifications, and the one thing they say that others cannot.
 
-Eight providers is a table, not eight clients -- almost every one is an HTTP
+Nine providers is a table, not nine clients -- almost every one is an HTTP
 POST with a differently-shaped body. The tests that matter are the ones about
 the *message*: Radarr tells you it grabbed something, and ROMarr can tell you
 what it weighed, because the scorer already explained itself.
@@ -42,7 +42,7 @@ def conn(kind, **kw):
 
 @pytest.mark.parametrize("kind", sorted(NOTIFIERS))
 def test_every_provider_sends_something(kind, sent):
-    Notifier([conn(kind, token="t", chat_id="1", user="u")]).send(
+    Notifier([conn(kind, token="t", chat_id="1", user="u", channel="1")]).send(
         Message(ON_GRAB, "Chrono Trigger (USA)"))
     assert len(sent) == 1, f"{kind} sent nothing"
     assert sent[0]["url"], kind
@@ -243,8 +243,97 @@ def test_only_the_url_field_carries_the_provider_hint():
     assert notify.FIELD_LABELS["url"] == "URL"
 
 
-def test_discord_supplies_the_documented_client_user_agent(sent):
-    from romarr.app import VERSION
-    Notifier([conn("discord")]).send(Message(ON_GRAB, "Test"))
-    assert sent[0]["headers"]["User-Agent"] == (
-        f"DiscordBot (https://github.com/snapetech-org/ROMarrNG, {VERSION})")
+def test_discord_webhook_uses_wait_and_disables_implicit_mentions(sent):
+    Notifier([conn("discord")]).send(Message(ON_GRAB, "@everyone hello"))
+    assert "wait=true" in sent[0]["url"]
+    payload = json.loads(sent[0]["data"])
+    assert payload["allowed_mentions"] == {"parse": []}
+    assert "User-Agent" in sent[0]["headers"]
+
+
+def test_discord_wait_parameter_is_not_duplicated(sent):
+    Notifier([conn("discord", url="https://discord.test/hook?wait=false")]).send(
+        Message(ON_GRAB, "hello"))
+    assert sent[0]["url"].count("wait=") == 1
+
+
+def test_test_button_shows_json_reason_from_a_403(monkeypatch):
+    import io
+    import urllib.error
+
+    def forbidden(request, timeout):
+        raise urllib.error.HTTPError(
+            request.full_url, 403, "Forbidden", {},
+            io.BytesIO(b'{"message":"Unknown Webhook","code":10015}'))
+    monkeypatch.setattr(notify.urllib.request, "urlopen", forbidden)
+    ok, message = notify.send_test({
+        "type": "discord",
+        "url": "https://discord.com/api/webhooks/1/secret"})
+    assert not ok
+    assert "HTTP 403" in message
+    assert "Unknown Webhook" in message
+
+
+@pytest.mark.parametrize("body, detail", [
+    (b"Webhook blocked: unauthorized sender\nContact the administrator",
+     "Webhook blocked: unauthorized sender Contact the administrator"),
+    (b'{"error":"signature required"}', '{"error":"signature required"}'),
+    (b"x" * 5000, "x" * 240),
+])
+def test_test_button_retains_bounded_webhook_failure_details(monkeypatch, body, detail):
+    import io
+    import urllib.error
+
+    def rejected(request, timeout):
+        raise urllib.error.HTTPError(
+            request.full_url, 403, "Forbidden", {}, io.BytesIO(body))
+    monkeypatch.setattr(notify.urllib.request, "urlopen", rejected)
+    ok, message = notify.send_test({
+        "type": "webhook", "url": "https://webhook.test/private"})
+    assert not ok
+    assert message == "Not delivered: the endpoint answered HTTP 403 — " + detail
+
+
+def test_import_failure_digest_counts_reasons_and_preserves_single_message():
+    from romarr.notify import failed, import_digest
+
+    first = failed("Test Game", "already present")
+    second = failed("Other Game", "already present")
+    third = failed("Third Game", "could not read source")
+    assert import_digest([first]) is first
+    message = import_digest([first, second, third])
+    assert message.event == first.event
+    assert message.title == "3 import failures in one scan"
+    assert "2 × already present" in message.body
+    assert "1 × could not read source" in message.body
+
+
+# --- Notifiarr (competitor gap map #9) ---------------------------------------
+
+def test_notifiarr_posts_a_passthrough_embed(sent):
+    Notifier([{"type": "notifiarr", "name": "n", "token": "abc-123",
+               "channel": "735481457153277994"}]).send(
+        Message(ON_IMPORT, "Imported Chrono Trigger", body="Verified against No-Intro",
+                reasons=("+50 good dump",), platform="snes"))
+    assert sent[0]["url"] == notify.NOTIFIARR_URL + "abc-123"
+    payload = json.loads(sent[0]["data"])
+    assert payload["notification"]["name"] == "ROMarr"
+    discord = payload["discord"]
+    assert discord["ids"]["channel"] == 735481457153277994
+    assert discord["color"] == notify.NOTIFIARR_COLOURS[ON_IMPORT]
+    assert discord["text"]["title"] == "Imported Chrono Trigger"
+    titles = [f["title"] for f in discord["text"]["fields"]]
+    assert titles == ["Platform", "Why"]
+
+
+@pytest.mark.parametrize("cfg", [{"token": "", "channel": "1"},
+                                 {"token": "k", "channel": ""},
+                                 {"token": "k", "channel": "#games"}])
+def test_notifiarr_refuses_without_key_or_numeric_channel(sent, cfg):
+    assert notify._notifiarr(cfg, Message(ON_GRAB, "X")) is False
+    assert sent == []
+    assert "Notifiarr needs" in notify._last.reason
+
+
+def test_notifiarr_key_never_reaches_a_log_line():
+    assert "abc" not in notify._safe(notify.NOTIFIARR_URL + "abc")

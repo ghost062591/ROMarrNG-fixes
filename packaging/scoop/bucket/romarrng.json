@@ -1,0 +1,22 @@
+{
+    "version": "0.15.0",
+    "description": "Find, verify and file games into your library",
+    "homepage": "https://github.com/snapetech-org/ROMarrNG",
+    "license": "MIT",
+    "architecture": {
+        "64bit": {
+            "url": "https://github.com/snapetech-org/ROMarrNG/releases/download/v0.15.0/ROMarrNG-0.15.0-win-x64.zip",
+            "hash": "0000000000000000000000000000000000000000000000000000000000000000",
+            "extract_dir": "ROMarrNG-0.15.0-win-x64"
+        }
+    },
+    "bin": [
+        "ROMarrNG.exe"
+    ],
+    "shortcuts": [
+        [
+            "ROMarrNG.exe",
+            "ROMarrNG"
+        ]
+    ]
+}

@@ -97,7 +97,7 @@ def test_successful_catalogue_reload_invalidates_missing_name_cache(tmp_path, mo
     path = root / "mystery.nsp"
     before = backend._folder_game("id", path, path.name, resolve("switch"), "first")
     assert before["name"] == "mystery"
-    monkeypatch.setattr(app, "build_titled_index", lambda: index())
+    monkeypatch.setattr(app, "build_titled_index", lambda **_kwargs: index())
     service.reload_titled()
     after = backend._folder_game("id", path, path.name, resolve("switch"), "second")
     assert after["name"] == "The Legend of Zelda: Breath of the Wild"

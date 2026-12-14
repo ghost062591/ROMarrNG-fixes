@@ -803,8 +803,8 @@ requests==2.34.2 \
     # via
     #   -r requirements.in
     #   python-socketio
-rom-hub @ https://github.com/BlizzHacker/rom-hub/archive/8e46348783546ee03b00e2c933155ba60d29619d.tar.gz#sha256=b5f927ebba7a47391c03d2f8e2d62bf294c92cfe98fd9a1c23ffe790891bd864 \
-    --hash=sha256:b5f927ebba7a47391c03d2f8e2d62bf294c92cfe98fd9a1c23ffe790891bd864
+rom-hub @ https://github.com/BlizzHacker/rom-hub/archive/985ddf50373dc42fcab578ee2792537f02333814.tar.gz#sha256=3e783a5d43b946113b1e87a5494622cf44dd5c463df1f420b1635ef41b27a8fd \
+    --hash=sha256:3e783a5d43b946113b1e87a5494622cf44dd5c463df1f420b1635ef41b27a8fd
     # via -r requirements.in
 simple-websocket==1.1.0 \
     --hash=sha256:4af6069630a38ed6c561010f0e11a5bc0d4ca569b36306eb257cd9a192497c8c \

@@ -319,7 +319,7 @@ def build_index(cache_dir: Optional[str | Path] = None,
     """
     index = TitleDBIndex()
     versions = fetch_versions(cache_dir)
-    if versions:
+    if isinstance(versions, dict):
         for tid, history in versions.items():
             tid_norm = str(tid).strip().lower()
             if not re.fullmatch(r"[0-9a-f]{16}", tid_norm):
@@ -327,19 +327,17 @@ def build_index(cache_dir: Optional[str | Path] = None,
             index.add(SwitchTitle(
                 title_id=tid_norm,
                 versions=history if isinstance(history, dict) else {}))
-        # TitleDB records patch histories under application IDs as well as
-        # update IDs. Keep the raw application history for lookup and expose
-        # their union under the actual patch ID for acquisition.
         for title in list(index.by_id.values()):
             if title.kind != "base":
                 continue
             patch_id = f"{int(title.title_id, 16) + 0x800:016x}"
-            existing = index.by_id.get(patch_id)
+            existing = index.lookup_by_id(patch_id)
             history = dict(existing.versions) if existing else {}
-            history.update({v: date for v, date in title.versions.items()
-                            if str(v).isdigit() and int(v) > 0})
+            for value, date in title.versions.items():
+                if re.fullmatch(r"[0-9]{1,10}", str(value)) and 0 < int(value) <= 0xFFFFFFFF:
+                    history.setdefault(str(value), date)
             if history:
-                index.add(SwitchTitle(title_id=patch_id, versions=history))
+                index.add(SwitchTitle(patch_id, versions=history))
         log.info("TitleDB: indexed %d Switch title IDs", len(index))
     else:
         log.warning("TitleDB: versions.json unavailable; Switch validation "
@@ -374,18 +372,15 @@ def load_names_into(index: TitleDBIndex,
     for tid, row in data.items():
         if not isinstance(row, dict):
             continue
+        # Region catalogues are keyed by eShop product ID; the row carries the title ID.
         tid_norm = str(row.get("id") or tid).strip().lower()
-        if not re.fullmatch(r"[0-9a-f]{16}", tid_norm):
-            continue
-        if not isinstance(row, dict):
-            continue
-        if tid_norm in seen:
+        if not re.fullmatch(r"[0-9a-f]{16}", tid_norm) or tid_norm in seen:
             continue
         seen.add(tid_norm)
         name = str(row.get("name") or "").strip()
         try:
             size = max(0, int(row.get("size") or 0))
-        except (ValueError, TypeError):
+        except (ValueError, TypeError, OverflowError):
             size = 0
         existing = index.by_id.get(tid_norm)
         title = SwitchTitle(
@@ -401,8 +396,8 @@ def load_names_into(index: TitleDBIndex,
         index.add(title)
         if name:
             named += 1
-    index.names_loaded = True
-    index.region = region
+    index.names_loaded = named > 0
+    index.region = region if named else ""
     log.info("TitleDB: %d titles named from %s", named, region)
     return named
 

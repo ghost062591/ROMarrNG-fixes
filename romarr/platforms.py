@@ -36,7 +36,7 @@ PACKAGE = "package"
 class Platform:
     """An acquisition and library format; playback is a separate capability."""
 
-    slug: str                      # RomM's fs_slug -- the library folder name
+    slug: str                      # stable ROMarr ID; romm_fs_slug maps folder names
     name: str                      # human label
     extensions: tuple[str, ...]    # ROM extensions, most-preferred first
     aliases: tuple[str, ...] = field(default=())
@@ -139,7 +139,7 @@ PLATFORMS: tuple[Platform, ...] = (
     Platform("genesis-slash-megadrive", "Sega Genesis / Mega Drive",
              (".md", ".gen", ".smd", ".bin"),
              ("genesis", "mega drive", "megadrive", "sega genesis",
-              "sega mega drive/genesis"),
+              "sega mega drive/genesis", "mega drive & genesis", "mega drive genesis", "sega mega drive & genesis"),
              max_size=32 * MB),
     Platform("sms", "Sega Master System", (".sms",),
              ("master system", "sega master system/mark iii"),
@@ -212,25 +212,27 @@ PLATFORMS: tuple[Platform, ...] = (
              ("playstation 3", "ps3"),
              max_size=64 * GB, media=DISC,
              directory_layout=("PS3_GAME/USRDIR/EBOOT.BIN", "PS3_GAME/PARAM.SFO")),
-    Platform("ps4", "PlayStation 4", (".pkg",),
-             ("sony playstation 4", "playstation 4", "ps4"),
+    # Acquisition and library organization only. Playback is external.
+    Platform("ps4", "Sony PlayStation 4", (".pkg",),
+             ("playstation 4", "sony playstation 4", "ps4"),
              max_size=512 * GB, media=PACKAGE,
              directory_layout=("eboot.bin", "sce_sys/param.sfo"),
              requires_platform_label=True),
-    Platform("ps5", "PlayStation 5", (".pkg",),
-             ("sony playstation 5", "playstation 5", "ps5"),
+    Platform("ps5", "Sony PlayStation 5", (".pkg",),
+             ("playstation 5", "sony playstation 5", "ps5"),
              max_size=512 * GB, media=PACKAGE,
              directory_layout=("eboot.bin", "sce_sys/param.json"),
              requires_platform_label=True),
-    Platform("psvita", "PlayStation Vita", (".vpk",),
-             ("sony playstation vita", "playstation vita", "ps vita", "vita"),
+    Platform("psvita", "Sony PlayStation Vita", (".vpk", ".pkg", ".zip"),
+             ("playstation vita", "sony playstation vita", "ps vita", "vita"),
              max_size=16 * GB, media=PACKAGE,
              directory_layout=("eboot.bin", "sce_sys/param.sfo"),
-             requires_platform_label=True),
+             native_markers=("psv",), requires_platform_label=True),
     Platform("psp", "Sony PlayStation Portable",
              (".cso", ".iso", ".chd", ".pbp"),
              ("playstation portable", "psp"),
-             max_size=4 * GB, media=DISC),
+             max_size=4 * GB, media=DISC,
+             native_markers=("psx2psp", "ps12psp")),
     Platform("saturn", "Sega Saturn",
              (".chd", ".cue", ".bin", ".iso", ".ccd", ".mds"),
              ("sega saturn",), max_size=2 * GB, media=DISC),
@@ -273,12 +275,18 @@ PLATFORMS: tuple[Platform, ...] = (
     # Nintendo Switch uses TitleDB for validation instead of DAT files, since
     # NoIntro/Redump do not publish Switch DATs. Switch games come as .nsp
     # (digital/eShop) or .xci (cartridge dump) files, identified by their
-    # 16-character title ID.
+    # 16-character title ID. A .nup packs a decrypted dump into one file; it
+    # is listed last and `selection` ranks it below the installable formats.
     Platform("switch", "Nintendo Switch",
-             (".nsp", ".xci", ".nca", ".xcz", ".nsz"),
+             (".nsp", ".xci", ".nca", ".xcz", ".nsz", ".nup"),
              ("nintendo switch", "switch"),
              max_size=32 * GB, media=CARTRIDGE,
-             native_markers=("eshop", "nsp", "xci")),
+             native_markers=("eshop", "nsp", "xci", "nsw", "nup")),
+    Platform("switch-2", "Nintendo Switch 2",
+             (".nsp", ".xci", ".xcz", ".nsz", ".nup"),
+             ("switch 2", "switch2"),
+             max_size=128 * GB, media=CARTRIDGE,
+             native_markers=("eshop", "nsp", "xci", "nup")),
     # The two Xbox generations are separate folders in RomM and separate
     # machines to every emulator, so they are separate here. Naming them is
     # also what lets `selection` tell them apart: "xbox" is a foreign-platform
@@ -464,6 +472,20 @@ PLATFORMS: tuple[Platform, ...] = (
     Platform("sharp-x68000", "Sharp X68000",
              (".m3u", ".dim", ".xdf", ".d88", ".zip"),
              ("x68000", "sharp x 68000"), max_size=256 * MB, media=COMPUTER),
+    # NEC's two Japanese home-computer lines, under RomM's (IGDB's) slugs so a
+    # RomM library and a `pc88`/`pc98` folder land on the same platform.
+    # Extensions are what QUASI88 and Neko Project II Kai open.
+    Platform("pc-8800-series", "NEC PC-88",
+             (".d88", ".88d", ".u88", ".t88", ".cmt", ".m3u", ".zip"),
+             ("pc88", "pc-88", "pc 88", "pc8801", "pc-8801", "nec pc-88",
+              "nec pc-8801", "pc-8800 series"),
+             max_size=256 * MB, media=COMPUTER),
+    Platform("pc-9800-series", "NEC PC-98",
+             (".hdi", ".fdi", ".d98", ".98d", ".hdm", ".nfd", ".nhd", ".thd",
+              ".hdd", ".fdd", ".tfd", ".d88", ".m3u", ".zip"),
+             ("pc98", "pc-98", "pc 98", "pc9801", "pc-9801", "nec pc-98",
+              "nec pc-9801", "pc-9800 series"),
+             max_size=2 * GB, media=COMPUTER),
     # -- home computers Archive.org holds in bulk ---------------------------
     #
     # Extensions here were sampled from the collections themselves rather than
@@ -492,8 +514,8 @@ PLATFORMS: tuple[Platform, ...] = (
     # 15,557 is a hundred-odd games lost to a missing four characters.
     Platform("atari8bit", "Atari 8-bit",
              (".atr", ".xfd", ".xex", ".car", ".atx", ".cas", ".bin", ".zip"),
-             ("atari 8 bit computer", "atari 800", "atari 400", "atari xl",
-              "atari xe", "atari8bit"),
+             ("atari 8 bit computer", "atari 8 bit family", "atari 800",
+              "atari 400", "atari xl", "atari xe", "atari8bit"),
              max_size=16 * MB, media=COMPUTER),
     Platform("atari-st", "Atari ST",
              (".st", ".msa", ".stx", ".dim", ".ipf", ".zip"),
@@ -513,7 +535,7 @@ PLATFORMS: tuple[Platform, ...] = (
              ("palm", "palmos", "palm pilot"), max_size=32 * MB, media=COMPUTER),
 
     Platform("dos", "MS-DOS", (".dosz", ".zip", ".dos", ".img", ".chd"),
-             ("ms-dos", "ms dos", "pc dos"), max_size=2 * GB, media=COMPUTER,
+             ("ms-dos", "ms dos", "pc dos", "pc compatibles", "ibm pc", "ibm pc compatibles", "ibm"), max_size=2 * GB, media=COMPUTER,
              archive_is_the_rom=True,
              # `dos` and `pc` are in FOREIGN_PLATFORM_MARKERS because they mean
              # "this is a PC port" for every console. Here they are the
@@ -683,3 +705,15 @@ def platform_for_file(filename: str) -> Platform | None:
             if lowered.endswith(ext):
                 return platform
     return None
+
+
+def romm_fs_slug(slug: str) -> str:
+    """Translate stable ROMarr/IGDB identifiers to RomM's folder names."""
+    return {"genesis-slash-megadrive": "genesis"}.get(slug, slug)
+
+
+def same_machine(slug_a: str, slug_b: str) -> bool:
+    """Whether two platform slugs represent the same system in different regions."""
+    if slug_a == slug_b:
+        return True
+    return {slug_a.lower(), slug_b.lower()} in ({"nes", "famicom"}, {"snes", "sfam"})

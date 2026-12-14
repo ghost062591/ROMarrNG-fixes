@@ -1,0 +1,12 @@
+[Desktop Entry]
+Type=Application
+Name=ROMarrNG
+GenericName=Game Library Manager
+Comment=ROMarrNG requests, finds, verifies and organizes your game library
+Exec=romarr-desktop
+Icon=org.snapetech.ROMarrNG
+Terminal=false
+Categories=Game;
+Keywords=roms;emulation;retro;games;library;arr;romm;emudeck;
+StartupNotify=true
+StartupWMClass=org.snapetech.ROMarrNG

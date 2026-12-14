@@ -1,5 +1,31 @@
 # Changelog
 
+## [0.15.0] - 2026-12-14
+
+### User-facing changes
+
+#### Added
+
+- **Browser:** ROMarrNG Companion scans pages, crawls same-origin catalogs, hashes selected local libraries, and can send links to your server. [@BlizzHacker](https://github.com/BlizzHacker) and [@badkid](https://github.com/badkid) contributed upstream [PR #684](https://github.com/BlizzHacker/romarr/pull/684) and [PR #686](https://github.com/BlizzHacker/romarr/pull/686); ROMarrNG independently adapted it.
+- **Packages:** ROMarrNG releases include a Chrome Companion ZIP; store submissions remain disabled until fork-owned listings are ready. [@BlizzHacker](https://github.com/BlizzHacker) and [@badkid](https://github.com/badkid) contributed upstream [PR #687](https://github.com/BlizzHacker/romarr/pull/687) and [PR #688](https://github.com/BlizzHacker/romarr/pull/688); ROMarrNG independently adapted them.
+- **Packages:** Adds Android, Apple, Windows and Chrome clients plus AUR, Nix, Scoop, Chocolatey, Flatpak, winget, NAS, appliance and Helm packages. Android plugins include server dependencies. [@BlizzHacker](https://github.com/BlizzHacker) contributed [upstream commit](https://github.com/BlizzHacker/romarr/commit/a0b1a0ac111a0401453cd49b55719ab0baff7cf9); ROMarrNG adapted it. Store listings await fork accounts.
+- **Integrations:** ROMarrNG adds connection providers, download clients, library utilities, and interface updates. SeerrNG's provider key, request contract, idempotency, and DAT verification remain supported. [@BlizzHacker](https://github.com/BlizzHacker) contributed [upstream commit a0b1a0ac](https://github.com/BlizzHacker/romarr/commit/a0b1a0ac111a0401453cd49b55719ab0baff7cf9); ROMarrNG adapted it.
+- **Downloads:** Completed downloads can now use VirusTotal SHA-256 reports to check archive contents and companion files before import. Detections are quarantined with their private snapshot; incomplete checks stay blocked. [@BlizzHacker](https://github.com/BlizzHacker) contributed the upstream idea in [PR #169](https://github.com/BlizzHacker/romarr/pull/169); ROMarrNG independently adapted it.
+
+#### Changed
+
+- **Packages:** Updated application identifiers, package publishers, GHCR references, support links, and release destinations to ROMarrNG. Store submissions remain disabled until fork-owned listings and credentials are configured; upstream store IDs and publishing accounts are not used.
+- **Validation:** The macOS jobs run on hosted runners, but their failures no longer block the cross-platform workflow; Linux and Windows remain required. [@BlizzHacker](https://github.com/BlizzHacker) and [@badkid](https://github.com/badkid) contributed upstream [PR #689](https://github.com/BlizzHacker/romarr/pull/689); ROMarrNG independently adapted it.
+
+#### Fixed
+
+- **Sign In:** Sign-in errors and Steam results now render without a missing HTML-escaping import. [@BlizzHacker](https://github.com/BlizzHacker) committed the fix upstream in [ROMarr commit a0b1a0ac111a0401453cd49b55719ab0baff7cf9](https://github.com/BlizzHacker/romarr/commit/a0b1a0ac111a0401453cd49b55719ab0baff7cf9); ROMarrNG independently adapted it.
+- **Compatibility:** Fixed multi-file DAT checks, directory package layouts, Switch identity in folder libraries, PlayStation classification, frontend metadata imports, and catalog backups. [@BlizzHacker](https://github.com/BlizzHacker) contributed [upstream commit a0b1a0ac](https://github.com/BlizzHacker/romarr/commit/a0b1a0ac111a0401453cd49b55719ab0baff7cf9); ROMarrNG independently adapted and verified it.
+
+#### Security
+
+- **Browser:** Companion decodes HTML entities in one pass and rejects download links with embedded credentials. [@BlizzHacker](https://github.com/BlizzHacker) and [@badkid](https://github.com/badkid) contributed upstream [CodeQL alert #252](https://github.com/BlizzHacker/romarr/security/code-scanning/252) and [PR #690](https://github.com/BlizzHacker/romarr/pull/690); ROMarrNG independently adapted the fixes.
+
 ## [0.14.27] - 2026-12-14
 
 ### User-facing changes

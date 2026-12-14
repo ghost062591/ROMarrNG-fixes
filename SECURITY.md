@@ -92,7 +92,11 @@ install; the only way off is explicit.
 - Forward-auth deployments are already claimed. First-run claims are serialized
   so exactly one contender obtains the administrator session.
 
-Exactly thirteen routes answer without a credential, and no others (this count is
+Constant public assets (`/favicon.ico`, `/favicon.svg`, `/manifest.webmanifest`,
+`/service-worker.js`, `/app-icon-192.png`, `/app-icon-512.png`) contain no user
+data. The service worker does not intercept requests or cache responses.
+
+Exactly fifteen routes answer without a credential, apart from constant static assets (this count is
 asserted against the code, not maintained by hand):
 
 | Route | Why |
@@ -107,9 +111,13 @@ asserted against the code, not maintained by hand):
 | `/api/v1/setup` | First-run claim. Open only while unclaimed; `409` after. |
 | `/api/health` | Container health checks have no credential to offer. |
 | `/api/v1/connect/steam/return` | Steam's OpenID redirect. It *cannot* carry the session cookie — see below. |
+| `/oidc/login` | Starts the OIDC round trip. There is no session yet — getting one is the point. Its only output is a redirect to the IdP plus three short-lived http-only cookies. |
+| `/oidc/callback` | The IdP's redirect back. Cross-site by nature, so the `SameSite=Strict` session cookie does not ride it; it authenticates with the state/nonce/PKCE cookies instead — see below. |
 | `/api/v1/peer/accept` | A peer redeeming an invitation you minted. Carries the one-time secret or the claim code. |
 | `/api/v1/peer/shelf` | A peer reading what you share. Requires peer id + token. |
-| `/api/v1/peer/netplay` | A peer proposing a session. Requires peer id + token. |
+| `/api/v1/peer/saves` | A linked ROMarr syncing its game saves. Requires peer id + token, and only answers a peer you allowed to keep saves here. |
+| `/api/v1/peer/netplay`, `/api/v1/peer/netplay/invite` | A peer proposing a session. Requires peer id + token. |
+| `/api/v1/cloud/oauth/callback` | Google's or Microsoft's redirect back from a built-in cloud sign-in that uses this ROMarr's own address. Cross-site by nature, so the `SameSite=Strict` session cookie does not ride it; it completes only a sign-in this ROMarr started, matched by its single-use, unguessable `state` (with PKCE), and its query string is kept out of the access log. |
 
 **The three peer routes are open to the *session* gate and closed to
 everyone without a peer credential.** They are called by another server,
@@ -127,6 +135,18 @@ would make federation impossible. Each authenticates differently instead:
   in constant time. An unconfirmed peer authenticates as nobody, and a
   confirmed peer with the default `scope: none` sees an empty shelf, so
   neither route leaks anything by existing.
+- `/api/v1/peer/saves` requires the same peer id + token pair, and answers
+  `403` unless you ticked "They may keep their saves here" for that peer
+  (off by default). Paths are checked against the saves and states folders
+  only, uploads are capped at 128 MiB, and a save it replaces is backed up
+  first, so a linked ROMarr can never delete or silently overwrite one.
+  Protected by `tests/test_save_sync.py`:
+  `test_a_linked_romarr_needs_the_owners_permission` (401 and 403),
+  `test_saves_sync_both_ways_between_linked_romarrs` (backup and restore),
+  `test_serve_put_refuses_a_stale_upload` (409),
+  `test_a_cut_off_upload_is_not_stored` (incomplete body) and
+  `test_a_path_from_the_other_side_cannot_leave_the_save_folders` (paths) and
+  `test_a_declared_upload_over_the_limit_is_refused` (413 for a declared size over 128 MiB).
 
 **`/link` is open because it is a constant.** It takes no parameters, reads
 no invitation, touches no state and returns identical bytes to every caller.
@@ -208,6 +228,74 @@ must come back `is_valid:true`. The parameters arrive through the user's
 browser and are treated as attacker-controlled until Steam itself confirms
 them.
 
+**The OIDC callback is open for the same reason, and defends itself the same
+way — but it cannot borrow Steam's server-side `state`.** `/oidc/login` starts
+from a browser with *no* session (getting one is the point), so there is no
+authenticated request to hang a one-time token off. The three values the flow
+needs instead ride **short-lived, http-only, `SameSite=Lax` cookies** set on
+the redirect out and read back on the redirect in:
+
+- **PKCE verifier** — proves the `code` was issued to *this* client. The S256
+  challenge went out in the authorize URL; the verifier never leaves ROMarr and
+  the browser. A code intercepted in transit is worthless without it.
+- **state** — must equal the query `state` the IdP echoed back, or the callback
+  is refused as a possible CSRF before any token exchange happens.
+- **nonce** — must equal the `nonce` claim *inside* the id_token, binding that
+  token to this login so a captured token cannot be replayed into a later flow.
+
+`Lax` (not `Strict`) is deliberate and safe here: the IdP's redirect is a
+top-level navigation, which `Lax` cookies ride, and `Lax` still blocks the
+cookies on cross-site *subresource* and *POST* requests. The session cookie
+stays `Strict`; only these three transient, single-use, non-credential values
+are `Lax`, and the callback clears all three on success.
+
+Because the IdP started that navigation, a redirect from the callback is
+still cross-site, and the browser would withhold the `Strict` session cookie
+it had just been given (#235). So on success the callback answers `200`
+with the cookies and a minimal page that refreshes to `/`: that refresh is
+started by ROMarr's own page, so it is same-site and the session cookie
+goes with it. The page is `Cache-Control: no-store`.
+
+Then the id_token itself is validated claim by claim — `iss` equals the
+configured issuer, `aud` contains our client_id, `exp`/`iat` are sane, `azp`
+(if present) is us — and its **signature is verified against the IdP's JWKS**
+when `cryptography` is installed. Without it, ROMarr falls back to the channel
+trust OIDC Core §3.1.3.7 allows (the token came straight from the token
+endpoint over TLS) — **https issuers only**; an http issuer with no verifier is
+refused, because there is no trusted channel to lean on. A required group or an
+email allowlist is enforced last, and a *missing* `groups` claim fails a group
+restriction rather than satisfying it. The client secret is stored write-only
+and never returned by any settings response.
+
+### OIDC account roles
+
+Set `ROMARR_OIDC_ROLE_GROUPS` to a JSON object mapping exact names in the
+OIDC `groups` claim to `admin`, `member`, or `request-only`. For example,
+`{"operators":"admin","library":"member","guests":"request-only"}`.
+Role assignment requires an HTTPS issuer and verified token signatures.
+When groups overlap, admin has priority, followed by member and then
+request-only. An account needs at least one mapped group to sign in.
+
+Owners review the account inbox in Settings > General. Approving or declining
+a request records who reviewed it and when. Downloads continue through the
+normal library and import workflows.
+
+Members use the account portal to browse, open supported RomM links,
+download permitted library files, and submit and view their own requests.
+Request-only accounts can submit and view their own requests. The local
+password and existing API key retain owner access. After a change to the
+issuer, client ID, role map, or signature verification, role sessions
+require a fresh sign-in. A role session can only authorize access under
+the policy that issued it.
+
+Signed-in accounts can issue up to five personal API keys. Each key expires
+after 24 hours and inherits the account's role. ROMarr displays the value
+once, then stores a hash. Send it in the `X-Api-Key` header. An existing
+key can access that role's routes. Key creation, listing, and revocation
+require an interactive session or owner credentials. The owner can list
+and revoke active personal keys. A fresh OIDC login revokes any keys
+issued under older privileges for that account.
+
 ### `ROMARR_AUTH=disabled`
 
 Turns the gate off. **Anything reaching the port is then in, including a
@@ -241,15 +329,43 @@ controlled.
 
 - The config API masks every credential; a value is masked by field type, so a
   secret left behind after changing a provider's type is still masked.
-- Backups exclude secrets unless `?secrets=1` is passed explicitly. This
-  includes both API keys.
-- The admin and SeerrNG keys are removed from `safe_settings`; neither
-  unauthenticated page contains either key.
-- Unexpected server errors return a generic response and log only the route
-  and exception class, not a downstream exception string that might contain a
-  credential-bearing URL.
+- Backups exclude secrets unless `?secrets=1` is passed explicitly.
+- The API key is stored under a leading underscore so it is structurally
+  outside what `safe_settings` will serialise, rather than relying on a
+  maintained list.
+- Credentials are not logged, including on failure paths.
+- Neither unauthenticated page ever contains the API key.
+- Handheld Sync keeps its SFTP passwords and optional RomM token in
+  `handheld/secrets.json` beside `romarr.json` (mode 0600), never in settings.
+  Passwords are obscured by rclone, which is reversible encoding rather than
+  encryption, so the file's permissions are what protect them
+  (`tests/test_handheld_deploy.py::test_secret_store_is_private`). A secrets
+  file that cannot be read is reported and never overwritten
+  (`test_a_secret_store_that_cannot_be_read_is_never_overwritten`). rclone gets
+  a password through `RCLONE_SFTP_PASS`, never on its command line
+  (`test_password_goes_in_the_environment_never_argv`), and no API response
+  returns one (`tests/test_handheld_sync.py::test_deploy_preset_password_is_never_returned`).
+  Every deploy preset carries the device's SSH host key, and rclone refuses a
+  device whose key does not match, so the password only goes to that device
+  (`tests/test_handheld_deploy.py::test_the_server_key_is_required_and_pinned`).
 
 ## Plugins — read this before installing one
+
+**Built-in plugins** (today only Handheld Sync) are not ROM Hub plugins: they
+ship inside ROMarr, run with ROMarr's own access, and are off until an operator
+switches them on under **Hub**. Handheld Sync writes only inside its
+projections folder, only replaces or removes files it recorded making there,
+and ignores manifest entries that point outside it, including through a
+folder inside the projection that is a symlink to somewhere else
+(`tests/test_handheld_projection.py::test_a_tampered_manifest_cannot_reach_outside_the_projection`,
+`test_a_symlinked_folder_cannot_carry_writes_or_deletes_outside` and
+`test_temp_files_never_follow_a_symlink`). Its temp files are created fresh
+under random names in its own `.handheld-tmp` folder inside the projection,
+never written through an existing symlink
+(`test_temp_files_live_in_the_projections_own_staging_folder`), and purge
+removes only `*.hs-tmp` files directly inside a projection's `.handheld-tmp`
+folder, so a file of yours elsewhere that happens to end in `.hs-tmp` is left alone
+(`tests/test_handheld_sync.py::test_purge_waits_for_jobs_and_keeps_other_files`).
 
 **ROM Hub plugins are code. Confinement is real but partial — read what it
 does and does not cover before installing one.**
@@ -270,47 +386,58 @@ plugin work starts.
 
 What that does **not** cover:
 
-- The plugin can read the files deliberately made available to its runtime and
-  can use its own configured credentials. Landlock is path confinement, not a
-  virtual machine; shared-kernel vulnerabilities and memory exhaustion remain
-  outside this boundary.
-- Scratch uses the available tmpfs mount (`/tmp` in the supplied Compose file,
-  otherwise `/dev/shm`). A plugin can consume the mount's remaining capacity
-  during a request, so its configured size also bounds the resulting disk or
-  shared-memory impact. Plugin processes have a wall-clock timeout and output
-  cap, but no separate memory limit.
+- A plugin runs arbitrary code in its subprocess and can read any file ROMarr
+  can. No filesystem access policy is installed for the worker.
+- Memory is not capped. The wall-clock timeout and output-size cap are.
 - It can reach every host it declared. Read that list before installing; a
   search plugin asking for hosts unrelated to its source is the warning sign.
 
-**If either boundary cannot be installed, plugin operations stop.** ROMarr does
-not silently run third-party code without its network/exec and filesystem
-boundaries and bounded scratch. An operator who accepts that risk can explicitly set
-`ROMARR_ALLOW_UNSANDBOXED_PLUGINS=1`; ROMarr then logs the choice and sets the
-Hub's `ROM_HUB_ALLOW_UNSANDBOXED=1` only for the plugin subprocess. The normal
-Docker images include the runtime dependencies needed for seccomp; the host
-kernel must support Landlock ABI 3 or newer and provide a finite tmpfs for plugin scratch.
+**If the filter cannot be installed, ROMarr refuses plugin execution by
+default.** An operator who accepts running third-party code with no confinement
+can explicitly set `ROMARR_ALLOW_UNSANDBOXED_PLUGINS=1` and restart. Only then
+does ROMarr set the Hub's `ROM_HUB_ALLOW_UNSANDBOXED=1` fallback and log a warning.
+An inherited Hub opt-out alone does not authorize ROMarr's fallback. Linux
+kernels without usable seccomp require this explicit choice. Windows and macOS
+have no seccomp, so plugins there run unconfined with a logged warning, as in
+earlier releases.
+
+ROMarr starts search/fetch/torrent workers with Python's isolated, no-site
+startup, loading the trusted SDK and seccomp binding before the plugin directory
+can supply imports. Plugin-provided `sitecustomize.py`, SDK packages, dependency
+shadows and seccomp-binding shadows therefore cannot run before the boundary.
+This adds no filesystem allowlist: files readable by ROMarr remain readable to
+the plugin, and the worker retains ROMarr's user identity.
 
 What *is* enforced:
 
 - A plugin subprocess gets an **allowlisted** environment, not ROMarr's. It
   does not inherit `ROMARR_API_KEY`, `ROMARR_PASSWORD`, `PROWLARR_API_KEY`,
   `QBITTORRENT_PASS` or any other credential. It gets what a process needs to
-  run, proxy settings, and the library credentials it needs to import — nothing
-  else. An allowlist, because a denylist stops covering whatever is added next.
+  run. The trusted Hub CLI receives connection details, with embedded URL
+  credentials and query strings removed by default. Sharing the backend login
+  with that CLI requires `ROMARR_PLUGIN_BACKEND_CREDENTIALS=1`; this does not
+  grant ROMarr API keys or download-client credentials. The Hub separately
+  filters the worker environment. An allowlist covers future secret names.
 - Installing from a URL is checked against a host allowlist.
 - Disabling a plugin removes it from every fan-out.
 
 Treat installing a plugin as equivalent to running its author's code on your
 server, because that is what it is.
 
-## Dependencies
+## Dependencies and supply chain
 
-Runtime, browser, test, and build dependencies have separate hash-locked
-closures. ROM Hub is pinned to an immutable source archive and digest. Container
-bases use immutable image digests; Debian packages use signed snapshot indexes.
-See [dependency maintenance](docs/dependency-locks.md) for updates. The package
-advisory scanner cannot resolve the ROM Hub direct URL; source review and the
-sandbox/acquisition contract tests cover that dependency separately.
+ROMarr's server is the Python standard library plus `requests`. Linux installs
+add `pyseccomp` for plugin confinement, and the optional Discord bot adds
+`discord.py`. The small surface is deliberate: fewer dependencies is fewer
+supply-chain paths.
+
+The container images also carry system tools (`git`, `rclone`, `bsdtar`, 7-Zip
+and, in the browser image, the Playwright client). Their vulnerabilities are
+tracked by a scheduled image scan, not by the Python requirements. Container
+images built by the current release pipeline are signed and carry
+build-provenance attestations, and releases carry software bills of materials;
+older releases do not. What is and is not covered, and how to verify a download,
+is in [docs/SUPPLY-CHAIN.md](docs/SUPPLY-CHAIN.md).
 
 ## What is not protected
 

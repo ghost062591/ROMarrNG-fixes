@@ -1,26 +1,39 @@
+# syntax=docker/dockerfile:1.7.1
 # ROMarr -- the *arr for games.
-#
-# Keep compiler headers in the builder. The runtime starts from clean Debian
-# so replacing Python tooling cannot leave vulnerable base-image layers behind.
+# The build stage installs verified dependencies without shipping the toolchain.
 
-FROM python:3.14-slim@sha256:38252129834048ebaf378a26f982717f92dc6328708291e8638eb3d9c5940e58 AS builder
+FROM python:3.15.3-alpine3.24@sha256:6947c3eacf26112c4cfe9197abade4e09c985bf27213f8be46a86e0c7a51a71e AS builder
 
-# Build tools stay out of the runtime image. libseccomp-dev is what pyseccomp
-# compiles against -- the sandbox ROM Hub confines plugins with.
-# libffi-dev lets CFFI compile when pip has no wheel for the target Python/arch.
-COPY docker/debian-builder.sources /etc/apt/sources.list.d/debian.sources
-RUN apt-get update \
- && apt-get upgrade -y --no-install-recommends \
- && apt-get install -y --no-install-recommends build-essential libseccomp-dev libffi-dev \
- && rm -rf /var/lib/apt/lists/*
+# Igir runs against container mounts. npm stays in the build stage.
+RUN apk add --no-cache npm
+COPY docker/igir/package.json docker/igir/package-lock.json /opt/romarr/igir/
+RUN npm ci --prefix /opt/romarr/igir --omit=dev --ignore-scripts --engine-strict --no-audit --no-fund
 
-COPY requirements.lock requirements-build.lock requirements-runtime-base.lock /tmp/
-RUN pip install --no-cache-dir --require-hashes -r /tmp/requirements-build.lock \
- && pip install --no-cache-dir --require-hashes -r /tmp/requirements-runtime-base.lock \
- && pip install --no-cache-dir --no-build-isolation --require-hashes --prefix=/install -r /tmp/requirements.lock
+# Select the complete runtime lock. Discord remains optional and unavailable on armv7.
+ARG TARGETARCH
+ARG ROMARR_WITH_DISCORD=0
+COPY locks/alpine-runtime.txt locks/alpine-discord.txt /tmp/
+RUN lock=/tmp/alpine-runtime.txt \
+ && if [ "$ROMARR_WITH_DISCORD" = "1" ] && [ "$TARGETARCH" != "arm" ]; then lock=/tmp/alpine-discord.txt; fi \
+ && python -m pip install --isolated --no-cache-dir --index-url https://pypi.org/simple \
+      --prefix=/install --only-binary=:all: --require-hashes -r "$lock"
 
+# Build the checksum-verified ROM Hub source using the pinned backend shared
+# with the browser image, without contacting an index or resolving dependencies.
+COPY locks/browser-build.txt /tmp/rom-hub-build.txt
+RUN python -m venv /tmp/rom-hub-build \
+ && /tmp/rom-hub-build/bin/python -m pip install --isolated --no-cache-dir \
+      --index-url https://pypi.org/simple --only-binary=:all: --require-hashes -r /tmp/rom-hub-build.txt
+ADD --checksum=sha256:3e783a5d43b946113b1e87a5494622cf44dd5c463df1f420b1635ef41b27a8fd https://codeload.github.com/BlizzHacker/rom-hub/tar.gz/985ddf50373dc42fcab578ee2792537f02333814 /tmp/rom-hub.tar.gz
+RUN --network=none /tmp/rom-hub-build/bin/python -m pip wheel --isolated \
+      --no-cache-dir --no-index --no-deps --no-build-isolation \
+      --wheel-dir /tmp/rom-hub-wheel /tmp/rom-hub.tar.gz \
+ && wheel=/tmp/rom-hub-wheel/rom_hub-0.1.0-py3-none-any.whl \
+ && printf '%s --hash=sha256:%s\n' "$wheel" "$(sha256sum "$wheel" | cut -d ' ' -f 1)" > /tmp/rom-hub-local.txt \
+ && python -m pip install --isolated --no-cache-dir --prefix=/install \
+      --no-index --no-deps --only-binary=:all: --require-hashes -r /tmp/rom-hub-local.txt
 
-FROM debian:forky-slim@sha256:d337dc50fa1d5493005d8356c64244e64ec221f72204033e93a62845f2358b05
+FROM python:3.15.3-alpine3.24@sha256:6947c3eacf26112c4cfe9197abade4e09c985bf27213f8be46a86e0c7a51a71e
 
 ARG TARGETARCH
 
@@ -37,51 +50,79 @@ ENV PATH="/usr/local/bin:${PATH}"
 # libseccomp is the runtime half of the sandbox pyseccomp was built against.
 # ROM Hub installs catalogue plugins from pinned repository refs, so git is a
 # runtime dependency rather than builder cargo.
-# Bootstrap the CA store from signed Debian metadata, then return to HTTPS for
-# the package refresh and installation.
-COPY docker/debian.sources /tmp/debian.sources
-RUN sed 's|https://|http://|g' /tmp/debian.sources > /etc/apt/sources.list.d/debian.sources \
- && apt-get update \
- && apt-get install -y --no-install-recommends ca-certificates \
- && cp /tmp/debian.sources /etc/apt/sources.list.d/debian.sources \
- && apt-get update \
- && apt-get upgrade -y --no-install-recommends \
- && apt-get install -y --no-install-recommends \
-    git \
-    gosu \
-    libarchive-tools \
-    libatomic1 \
-    libbz2-1.0 \
-    libdb5.3t64 \
-    libffi8 \
-    libgdbm6t64 \
-    liblzma5 \
-    libncursesw6 \
-    libreadline8t64 \
-    libseccomp2 \
-    libsqlite3-0 \
-    libssl3t64 \
-    libtcl8.6 \
-    libtk8.6 \
-    libuuid1 \
-    libzstd1 \
-    tzdata \
-    zlib1g \
- && mkdir -p /usr/local/bin \
- && ln -s "$(command -v gosu)" /usr/local/bin/su-exec \
- && rm -rf /var/lib/apt/lists/*
+# rclone is the cloud storage engine (romarr/cloud_rclone.py): Google Drive,
+# OneDrive, Dropbox, MEGA, S3 and the rest. fuse3 lets it mount a cloud folder
+# as a library root when the container is given /dev/fuse.
+# innoextract (zlib licence) reads Inno Setup installers as data for the
+# opt-in FitGirl/DODI repack unpacker (romarr/repack_unpack.py). It never
+# runs an installer.
+RUN apk upgrade --no-cache \
+ && apk add --no-cache su-exec tzdata libarchive-tools libseccomp git rclone fuse3 setpriv nodejs innoextract
+COPY --from=builder /opt/romarr/igir /opt/romarr/igir
+RUN ln -s /opt/romarr/igir/node_modules/.bin/igir /usr/local/bin/igir \
+ && version="$(node -p 'require("/opt/romarr/igir/node_modules/igir/package.json").version')" \
+ && igir --help >/tmp/igir-help && grep -Fq "v$version" /tmp/igir-help && rm /tmp/igir-help
+
+# "Let other users read it" on a cloud mount is rclone's --allow-other, which
+# fusermount3 refuses to a non-root caller unless fuse.conf allows it. The
+# container is the only thing this file governs.
+RUN echo user_allow_other >> /etc/fuse.conf
+
+# All ROM Hub plugins and downloaders are external and opt-in, sourced from
+# self-hosted forges (git.romarr.app, git.moveweight.com, git.blizzhackers.net).
+# Zero plugins are bundled in the ROMarr container image.
+
+# bsdtar reads one RAR volume at a time, so a release split into
+# .part1.rar/.r00/.001 volumes (the usual shape on usenet) could never import
+# (#224). Alpine has no package that joins split RAR sets -- its 7zip is built
+# without RAR -- so install 7-Zip's official static build, which reads RAR4
+# and RAR5 and is what romarr/library.py::rar_tools looks for as `7zz`.
+# Pinned by version and SHA-256 per architecture; the licence ships with it.
+RUN set -eu; \
+    case "$TARGETARCH" in \
+      amd64) a=x64;   s=22cf82fcc6eb7474f1d5bb4f02c0f8ebd573a718089d6833dc30f8350a3b232e ;; \
+      arm64) a=arm64; s=0b71f6cfc34669b3bf69f2347efd3429f77020665003a13b9cdc53b784270421 ;; \
+      arm)   a=arm;   s=fcc6744c35f5af3dda0d57de379e885626b2c0fca2ac8a33410eba17d1d94954 ;; \
+      *) echo "no 7-Zip build for $TARGETARCH; split RAR sets will not import"; exit 0 ;; \
+    esac; \
+    f="7z2605-linux-$a.tar.xz"; \
+    apk add --no-cache --virtual .sevenzip-fetch xz; \
+    wget -q -O "/tmp/$f" "https://github.com/ip7z/7zip/releases/download/26.05/$f"; \
+    echo "$s  /tmp/$f" | sha256sum -c -; \
+    mkdir /tmp/7z; \
+    xz -dc "/tmp/$f" | tar -x -C /tmp/7z 7zzs License.txt; \
+    install -m 755 /tmp/7z/7zzs /usr/local/bin/7zz; \
+    install -D -m 644 /tmp/7z/License.txt /usr/share/licenses/7zip/License.txt; \
+    rm -rf /tmp/7z "/tmp/$f"; \
+    apk del .sevenzip-fetch; \
+    7zz i | grep -q Rar5
 
 COPY --from=builder /usr/local /usr/local
 COPY --from=builder /install /usr/local
 
-# pip is a build-time tool only. Keeping it in the runtime image exposes its
-# embedded build-environment SBOM as a false-positive setuptools CVE and lets
-# runtime plugin code install arbitrary packages outside the pinned image.
-RUN rm -rf \
-    /usr/local/bin/pip /usr/local/bin/pip3 /usr/local/bin/pip3.14 \
-    /usr/local/lib/python3.14/ensurepip \
-    /usr/local/lib/python3.14/site-packages/pip \
-    /usr/local/lib/python3.14/site-packages/pip-*.dist-info
+# Remove base-image pip/ensurepip/setuptools/wheel from the runtime stage:
+# builder already installed every runtime wheel into /usr/local, and pip's
+# vendored urllib3/msgpack + ensurepip's bundled setuptools carry CVEs
+# (CVE-2025-47273, CVE-2026-97687, CVE-2026-97689, CVE-2026-114613,
+# GHSA-6v7p-g79w-8964) while adding unnecessary attack surface.
+RUN rm -rf /usr/local/lib/python*/ensurepip \
+           /usr/local/lib/python*/site-packages/pip \
+           /usr/local/lib/python*/site-packages/pip-*.dist-info \
+           /usr/local/lib/python*/site-packages/setuptools \
+           /usr/local/lib/python*/site-packages/setuptools-*.dist-info \
+           /usr/local/lib/python*/site-packages/pkg_resources \
+           /usr/local/lib/python*/site-packages/wheel \
+           /usr/local/lib/python*/site-packages/wheel-*.dist-info \
+           /usr/local/bin/pip /usr/local/bin/pip3 /usr/local/bin/pip3.*
+
+# pyseccomp asks ctypes.util.find_library("seccomp") before opening the C
+# library. On Alpine that helper relies on linker/compiler discovery tools
+# which belong in the builder, so it returns None even though the runtime
+# package correctly installed /usr/lib/libseccomp.so.2. Give this binding the
+# normal Alpine SONAME as its fallback. The assertion deliberately breaks the
+# build if a future pyseccomp changes the line instead of silently publishing
+# another unconstrained image.
+RUN python -c "import pathlib,sysconfig; p=pathlib.Path(sysconfig.get_path('purelib'))/'pyseccomp.py'; s=p.read_text(); old='_libseccomp_path = ctypes.util.find_library(\"seccomp\")'; assert s.count(old)==1; p.write_text(s.replace(old, old+' or \"/usr/lib/libseccomp.so.2\"'))"
 
 # Ship the matching Chromium build with the main image. Browser downloads run
 # as the same unprivileged account as ROMarr; install-time dependencies and
@@ -96,6 +137,24 @@ RUN python -c "import rom_hub, pyseccomp; from rom_hub.sandbox import install; i
 
 WORKDIR /app
 COPY romarr/ /app/romarr/
+
+# The version this build reports about itself, baked from the release tag by CI.
+# An empty value means "unknown", which romarr/version.py turns into a sentinel
+# that the update check refuses to compare against latest -- a build that cannot
+# say what it is must not advertise somebody else's release number, and must not
+# claim to be behind either. See romarr/version.py for the whole chain.
+ARG ROMARR_VERSION=""
+RUN printf '__version__ = "%s"\n' "${ROMARR_VERSION:-0.0.0+unknown}" \
+    > /app/romarr/_version.py
+
+# Diagnostic build provenance. Non-tag builds retain the unknown release
+# version while carrying their exact source revision (no fabricated release).
+ARG ROMARR_BUILD_KIND="unknown"
+ARG ROMARR_SOURCE_REF=""
+ARG ROMARR_SOURCE_REVISION=""
+ARG ROMARR_SOURCE_REPOSITORY=""
+ARG ROMARR_SOURCE_COMMITTED_AT=""
+RUN python -c 'import os, pathlib; keys = ("ROMARR_BUILD_KIND", "ROMARR_SOURCE_REF", "ROMARR_SOURCE_REVISION", "ROMARR_SOURCE_REPOSITORY", "ROMARR_SOURCE_COMMITTED_AT"); values = {k.lower(): os.environ.get(k, "") for k in keys}; pathlib.Path("/app/romarr/_build_info.py").write_text("".join(k + " = " + repr(v) + "\n" for k, v in values.items()), encoding="utf-8")'
 COPY docker/entrypoint.sh /entrypoint.sh
 RUN chmod +x /entrypoint.sh && mkdir -p /config /roms
 
@@ -128,10 +187,11 @@ HEALTHCHECK --interval=30s --timeout=5s --start-period=10s --retries=3 \
     CMD python -m romarr.healthcheck
 # The probe reads ROMARR_PORT and ROMARR_SSL_CERT/ROMARR_SSL_KEY.
 
-LABEL org.opencontainers.image.title="ROMarrNG" \
-      org.opencontainers.image.description="ROMarrNG adds the SeerrNG request and library contract, with Playwright and Chromium for browser downloads" \
+LABEL org.opencontainers.image.title="ROMarr" \
+      org.opencontainers.image.description="The *arr for games: request a ROM, ROMarr finds it via Prowlarr, grabs it, and files it into your game library" \
       org.opencontainers.image.source="https://github.com/snapetech-org/ROMarrNG" \
-      org.opencontainers.image.licenses="MIT"
+      org.opencontainers.image.licenses="MIT" \
+      org.opencontainers.image.revision="${ROMARR_SOURCE_REVISION}"
 
 # The entrypoint prepares only /config as root, then drops to PUID:PGID before
 # running the app. A fixed Docker USER would break ownership for mounted config.

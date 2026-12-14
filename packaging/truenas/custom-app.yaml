@@ -1,0 +1,18 @@
+# ROMarr for TrueNAS SCALE 24.10+ : Apps -> Discover Apps -> (three dots) -> Install via YAML.
+# Change the two host paths on the left of each volume to datasets you own.
+services:
+  romarr:
+    image: ghcr.io/snapetech-org/romarrng:0.15.0
+    container_name: romarr
+    restart: unless-stopped
+    environment:
+      PUID: "568"
+      PGID: "568"
+      TZ: Etc/UTC
+      LIBRARY_PATH: /roms
+      ROMARR_INSTALL_METHOD: truenas
+    ports:
+      - "6868:6868"
+    volumes:
+      - /mnt/tank/apps/romarr:/config
+      - /mnt/tank/games/roms:/roms

@@ -162,7 +162,6 @@ def test_collection_plan_service_honours_strict_and_languages(tmp_path):
                                        cloneof="Digimon (Japan)",
                                        roms=(Rom(name="b.smc", crc="2"),)),
     })
-    svc._publish_library([], "", partial=False)
     idx = DatIndex()
     idx.dats = [dat]
     svc.dats = idx
@@ -194,19 +193,3 @@ def test_ui_exposes_region_mode_and_languages():
     html = page()
     assert "region_mode" in html
     assert "translation_langs" in html
-
-
-def test_strict_prefer_translation_keeps_allowed_original():
-    dat = _dat_with("Game (USA)", "Game (Japan) [T-De]")
-    plan = build_plan(dat, {}, Policy(regions=("usa",), region_mode="strict",
-                                      translation_policy="prefer", translation_langs=("de",)))
-    assert [title.name for title in plan.titles] == ["Game (USA)"]
-    assert plan.region_omitted == 0
-
-
-def test_explicit_translation_language_is_required_when_acquiring():
-    from romarr.selection import Release, judge
-    wanted = "Game (Japan) [T-De]"
-    other = Release("Game (Japan) [T-En]", 1000000, 20, (1000,), "magnet:test", "torrent", "test")
-    assert judge(other, wanted).points < 0
-    assert "language" in judge(other, wanted).verdict

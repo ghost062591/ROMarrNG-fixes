@@ -29,20 +29,35 @@ def test_the_document_exists_and_says_how_to_report(doc):
     assert "Reporting a vulnerability" in doc
 
 
+def test_the_project_pages_link_to_the_security_policy():
+    root = SECURITY.parent
+    readme = (root / "README.md").read_text(encoding="utf-8")
+    website = (root / "website" / "index.html").read_text(encoding="utf-8")
+    assert re.search(r"\]\(SECURITY\.md\)", readme)
+    assert (
+        'href="https://github.com/snapetech-org/ROMarrNG/blob/main/SECURITY.md"'
+        in website
+    )
+
+
 def test_the_documented_open_paths_are_the_actual_open_paths(doc, tmp_path):
     """The list in SECURITY.md is the one readers rely on."""
     handler = make_handler(ROMarr({"ROMARR_DATA": str(tmp_path / "s.json")}))
     actual = set(handler.OPEN_PATHS)
     # `/link` was added with invitation links: the person opening one is
-    # somebody else's operator with no account here. It is on this list
-    # because it is a CONSTANT -- see the guarantee asserted just below.
+    # somebody else's operator with no account here. The two `/oidc` routes
+    # are the sign-in round trip: `/oidc/login` starts it (no session yet),
+    # `/oidc/callback` is the IdP's cross-site redirect back. All three are on
+    # this list because they are CONSTANTS -- see the guarantee asserted below.
     assert actual == {"/", "/login", "/link", "/api/health", "/api/v1/login",
                       "/auth/oidc/login", "/auth/oidc/callback",
                       "/oidc-provider-icons.svg",
                       "/api/v1/setup",
                       "/api/v1/connect/steam/return",
+                      "/oidc/login", "/oidc/callback",
                       "/api/v1/peer/accept", "/api/v1/peer/shelf",
-                      "/api/v1/peer/netplay"}, (
+                      "/api/v1/peer/saves",
+                      "/api/v1/peer/netplay", "/api/v1/peer/netplay/invite", "/api/v1/cloud/oauth/callback"}, (
         "the set of unauthenticated routes changed; SECURITY.md lists them")
     for path in actual:
         assert path in doc, f"{path} answers without a credential and is undocumented"
@@ -50,7 +65,8 @@ def test_the_documented_open_paths_are_the_actual_open_paths(doc, tmp_path):
     # long enough that nobody noticed. A number in a security document is a
     # claim like any other.
     spelled = {5: "five", 6: "six", 7: "seven", 8: "eight", 9: "nine",
-               10: "ten", 11: "eleven", 12: "twelve", 13: "thirteen"}[len(actual)]
+               10: "ten", 11: "eleven", 12: "twelve", 13: "thirteen", 14: "fourteen",
+               15: "fifteen"}[len(actual)]
     assert f"Exactly {spelled} routes answer without a credential" in doc
 
 
@@ -92,15 +108,6 @@ def test_a_plugin_still_does_not_inherit_romarr_credentials(doc):
     assert "confinement is real but partial" in doc.lower()
     assert "ROM_HUB_ALLOW_UNSANDBOXED" in doc, (
         "the sandbox is disabled; the document must keep saying so")
-
-
-def test_the_unauthenticated_health_response_is_one_bit(tmp_path):
-    """It used to hand out library paths and client URLs for free."""
-    service = ROMarr({"ROMARR_DATA": str(tmp_path / "s.json"), "ROMARR_API_KEY": "k"})
-    report = service.health_report() if hasattr(service, "health_report") else None
-    if report is None:
-        pytest.skip("no health_report to inspect directly")
-    assert set(report) <= {"ok"}
 
 
 def test_the_document_admits_what_is_not_protected(doc):

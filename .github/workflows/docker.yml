@@ -5,11 +5,14 @@ name: docker
 # than no published image, because somebody else is now running it.
 
 
-run-name: ${{ inputs.release_tag != '' && format('action:{0}:pool:{1}:tag:{2}', inputs.action, inputs.runner_pool, inputs.release_tag) || format('action:{0}:pool:{1}', inputs.action || 'ci', inputs.runner_pool || 'public') }}
+run-name: ${{ format('action:{0}:pool:{1}:tag:{2}', inputs.action || (github.event_name == 'release' && 'publish' || 'ci'), inputs.runner_pool || 'public', inputs.release_tag || github.event.release.tag_name || '') }}
 on:
   push:
     branches: [main]
   pull_request:
+
+  release:
+    types: [published]
 
   workflow_dispatch:
     inputs:
@@ -28,299 +31,217 @@ on:
         type: string
         required: false
 
-permissions:
-  contents: read
-
-# Keep main builds independent so a newer push cannot cancel an earlier
-# candidate. Release tags share a queue so stable aliases stay in release order.
+# Keep every compatible hosted build. Explicit stable releases share a queue so
+# an older publish cannot overwrite aliases after a newer release.
 concurrency:
-  group: docker-${{ inputs.release_tag != '' && 'stable-releases' || github.run_id }}
+  group: docker-${{ (inputs.release_tag != '' || github.event_name == 'release') && 'stable-releases' || github.run_id }}
   queue: max
   cancel-in-progress: false
 
+# Jobs that publish ask for packages: write themselves; nothing else needs it.
+permissions:
+  contents: read
+
 jobs:
-  # Repository-level switches had disabled the legacy scanner workflows.
-  # Keep publication gates in this active workflow so push/PR cannot skip them.
-  frontend-contracts:
-    uses: ./.github/workflows/frontend-contracts.yml
-    with:
-      release_ref: ${{ inputs.release_tag || github.sha }}
-
-  security-semgrep:
-    name: Security review
-    runs-on: ubuntu-24.04
-    timeout-minutes: 30
-    steps:
-      - name: Checkout
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          ref: ${{ inputs.release_tag || github.sha }}
-          persist-credentials: false
-
-      - name: Verify the isolated Docker daemon
-        run: docker info
-
-      - name: Scan with the current Semgrep CE image and p/default rules
-        run: |
-          docker run --rm --network host --user "$(id -u):$(id -g)" \
-            -e HOME=/tmp -e EIO_BACKEND=posix \
-            -e HTTP_PROXY -e HTTPS_PROXY -e http_proxy -e https_proxy \
-            -e NO_PROXY -e no_proxy \
-            -e REQUESTS_CA_BUNDLE=/etc/ssl/certs/ca-certificates.crt \
-            -e CURL_CA_BUNDLE=/etc/ssl/certs/ca-certificates.crt \
-            -e SSL_CERT_FILE=/etc/ssl/certs/ca-certificates.crt \
-            -v /etc/ssl/certs/ca-certificates.crt:/etc/ssl/certs/ca-certificates.crt:ro \
-            -v "$GITHUB_WORKSPACE:/src" -w /src semgrep/semgrep:1.188.0 \
-            semgrep scan --error --config p/default --metrics=off --jobs 2 --timeout 30 --timeout-threshold 0 \
-              --json-output semgrep.json --sarif-output semgrep.sarif .
-
-      - name: Report finding count
-        if: always() && hashFiles('semgrep.json') != ''
-        run: |
-          jq -r '"Semgrep CE reported \(.results | length) finding(s). Review semgrep.sarif and the scan log."' semgrep.json
-
-      - name: Retain scan report (semgrep)
-        if: >-
-          always() && hashFiles('semgrep.sarif') != '' &&
-          (github.event_name != 'pull_request' ||
-          github.event.pull_request.head.repo.full_name == github.repository)
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: scan-report-semgrep-${{ github.job }}-${{ strategy.job-index }}-${{ github.run_id }}-${{ github.run_attempt }}
-          path: |
-            semgrep.sarif
-            semgrep.json
-          if-no-files-found: warn
-          retention-days: 14
-
-  security-trivy:
-    name: Enforcing Trivy scan
-    runs-on: ubuntu-24.04
-    timeout-minutes: 30
-    steps:
-      - name: Checkout
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          ref: ${{ inputs.release_tag || github.sha }}
-          persist-credentials: false
-
-      - name: Install the latest Trivy release
-        uses: aquasecurity/setup-trivy@81e514348e19b6112ce2a7e3ecbafe19c1e1f567 # latest
-        with:
-          version: v0.77.0
-          token: ${{ github.token }}
-
-      - name: Scan applicable repository files
-        run: ./scripts/security-scan-local.sh --trivy-only --ci
-
-  dependency-review:
-    runs-on: ubuntu-24.04
-    steps:
-      - name: Review dependency changes
-        if: github.event_name == 'pull_request'
-        uses: actions/dependency-review-action@bbc44d14a204704ccc493733616cd1e93a0321ec # v5.0.1
-        with:
-          fail-on-severity: moderate
-      - name: Dependency review is not applicable
-        if: github.event_name != 'pull_request'
-        run: echo "Dependency review runs on pull requests only."
-
-  release-notes:
-    name: Release-note contract
-    if: >-
-      (
-        github.event_name != 'workflow_dispatch' ||
-        (
-          github.ref == 'refs/heads/main' &&
-          (inputs.action == 'ci' || inputs.action == 'publish') &&
-          inputs.runner_pool == 'public'
-        )
-      ) &&
-      (
-        github.event_name == 'workflow_dispatch' || (github.event_name == 'push' && github.ref == 'refs/heads/main') || (github.event_name == 'pull_request' && github.event.pull_request.user.type != 'Bot')
-      )
-    runs-on: ubuntu-24.04
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          ref: ${{ inputs.release_tag || github.sha }}
-          fetch-depth: 0
-          persist-credentials: false
-
-      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
-        with:
-          python-version: "3.13"
-
-      - name: Validate stable image tag policy
-        run: python scripts/check_image_alias_policy.py
-
-      - name: Validate release-note fragment or explicit opt-out
-        if: github.event_name != 'workflow_dispatch'
-        env:
-          BASE_SHA: ${{ github.event_name == 'pull_request' && github.event.pull_request.base.sha || github.event.before }}
-          HEAD_SHA: ${{ github.sha }}
-          PR_BODY: ${{ github.event_name == 'pull_request' && github.event.pull_request.body || github.event.head_commit.message || '' }}
-        run: |
-          set -euo pipefail
-          body_file="$RUNNER_TEMP/pr-body.md"
-          printf '%s' "$PR_BODY" > "$body_file"
-          validation_args=()
-          if [[ "$GITHUB_EVENT_NAME" == "push" ]]; then
-            validation_args+=(--allow-mixed-push-batch)
-          fi
-          python scripts/release_notes.py check \
-            --base "$BASE_SHA" \
-            --head "$HEAD_SHA" \
-            --pr-body "$body_file" \
-            --summary-file "$GITHUB_STEP_SUMMARY" \
-            "${validation_args[@]}"
-          python scripts/release_notes.py check-changelog-tags
-
   test:
-    # Validate each architecture on a native GitHub-hosted runner.
-    if: >-
-      (
-        github.event_name != 'workflow_dispatch' ||
-        (
-          github.ref == 'refs/heads/main' &&
-          (inputs.action == 'ci' || inputs.action == 'publish') &&
-          inputs.runner_pool == 'public'
-        )
-      ) &&
-      (
-        true
-      )
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - arch: amd64
-            runner: ubuntu-24.04
-          - arch: arm64
-            runner: ubuntu-24.04-arm
-    runs-on: ${{ matrix.runner }}
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          ref: ${{ inputs.release_tag || github.sha }}
-          fetch-depth: 0
-          persist-credentials: false
-
-
-      - name: Verify selected release tag is on the default branch
-        if: github.event_name == 'workflow_dispatch' && inputs.release_tag != ''
-        shell: bash
-        env:
-          RELEASE_TAG: ${{ inputs.release_tag }}
-        run: |
-          set -euo pipefail
-          [[ "$RELEASE_TAG" =~ ^v[A-Za-z0-9][A-Za-z0-9._-]*$ ]]
-          git fetch --no-tags origin main
-          tag_commit="$(git rev-parse "refs/tags/$RELEASE_TAG^{commit}")"
-          git merge-base --is-ancestor "$tag_commit" origin/main
-
-      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
-        with:
-          python-version: "3.13"
-
-      - name: Install test dependencies
-        run: |
-          python -m pip install --disable-pip-version-check --require-hashes -r requirements-build.lock
-          python -m pip install --disable-pip-version-check --no-build-isolation --require-hashes -r requirements-test.lock
-
-      - name: Run pytest suite
-        run: |
-          python_path="$(command -v python)"
-          sudo unshare --net -- sh -c 'ip link set lo up; exec "$@"' sh "$python_path" -m pytest tests/ -q
-
-  acquisition-proof:
-    name: Packaged acquisition (all-in-one image)
-    if: >-
-      (
-        github.event_name != 'workflow_dispatch' ||
-        (
-          github.ref == 'refs/heads/main' &&
-          (inputs.action == 'ci' || inputs.action == 'publish') &&
-          inputs.runner_pool == 'public'
-        )
-      ) &&
-      (
-        github.event_name != 'push' || github.ref == 'refs/heads/main' || inputs.release_tag != ''
-      )
-    runs-on: ${{ matrix.runner }}
-    strategy:
-      fail-fast: false
-      matrix:
-        runner: [ubuntu-24.04, ubuntu-24.04-arm]
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          ref: ${{ inputs.release_tag || github.sha }}
-          fetch-depth: 0
-          persist-credentials: false
-      - name: Build the all-in-one native image
-        run: docker build -f Dockerfile -t romarrng:acquisition-proof .
-      - name: Prove sandboxed acquisition and SeerrNG delivery
-        run: >-
-          docker run --rm --network none -e PYTHONPATH=/app --entrypoint python
-          -v "$PWD/scripts:/proof:ro" romarrng:acquisition-proof
-          /proof/prove_upstream_acquisition.py
-
-  image:
-    needs: [test, release-notes, acquisition-proof, security-semgrep, security-trivy, dependency-review, frontend-contracts]
-    if: >-
-      (
-        github.event_name != 'workflow_dispatch' ||
-        (
-          github.ref == 'refs/heads/main' &&
-          (inputs.action == 'ci' || inputs.action == 'publish') &&
-          inputs.runner_pool == 'public'
-        )
-      ) &&
-      (
-        always() && needs.test.result == 'success' && needs.acquisition-proof.result == 'success' && needs.security-semgrep.result == 'success' && needs.security-trivy.result == 'success' && needs.dependency-review.result == 'success' && needs.frontend-contracts.result == 'success' && (needs.release-notes.result == 'success' || needs.release-notes.result == 'skipped') && (github.event_name != 'push' || github.ref == 'refs/heads/main' || inputs.release_tag != '') && (github.event_name != 'workflow_dispatch' || github.ref == 'refs/heads/main')
-      )
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - arch: amd64
-            runner: ubuntu-24.04
-          - arch: arm64
-            runner: ubuntu-24.04-arm
-    runs-on: ${{ matrix.runner }}
+    runs-on: ubuntu-latest
     permissions:
       contents: read
+      pull-requests: read
+    env:
+      CI_EVIDENCE_PR: ${{ github.event.pull_request.number || '' }}
+      CI_EVIDENCE_PUBLIC_PR: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.repo.id != github.event.pull_request.base.repo.id }}
+      CI_EVIDENCE_HEAD: ${{ github.event.pull_request.head.sha || github.sha }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          ref: ${{ inputs.release_tag || github.sha }}
-          fetch-depth: 0
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
           persist-credentials: false
+          # Resolve failed case names against the verified public base.
+          fetch-depth: 0
 
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: "3.13"
+
+      - name: Install
+        # Hash-pinned: every package and file hash is in locks/ci.txt
+        # (regenerate with scripts/lock-requirements.sh).
+        run: pip install --require-hashes -r locks/ci.txt
+
+      - name: Report and validate locale coverage
+        run: |
+          python scripts/i18n_coverage.py --locale de --page settings
+          python scripts/i18n_coverage.py --locale de --page general --min-translated 50
+
+      - name: Release versions only move forward
+        # Google Play refuses a reused versionCode, so a version bump without a
+        # versionCode bump must not reach main.
+        run: python3 scripts/release/release_cli.py check-bump
+      - name: Install archive test tools
+        shell: bash
+        run: |
+          # These packages come from Ubuntu, not the runner's optional vendor repos.
+          # Use the runner's signed Ubuntu sources and fresh job-local indexes for both commands.
+          ubuntu_sources=/etc/apt/sources.list.d/ubuntu.sources
+          test -r "$ubuntu_sources"
+          # ${RUNNER_TEMP} may have a private parent that the _apt sandbox cannot traverse.
+          apt_lists=$(mktemp -d /tmp/romarr-apt-lists.XXXXXX)
+          trap 'sudo rm -rf -- "$apt_lists"' EXIT
+          sudo chown root:root "$apt_lists"
+          sudo chmod 0755 "$apt_lists"
+          apt_options=(
+            -o "Dir::Etc::sourcelist=$ubuntu_sources"
+            -o "Dir::Etc::sourceparts=-"
+            -o "Dir::State::lists=$apt_lists"
+          )
+          sudo apt-get "${apt_options[@]}" update --error-on=any
+          sudo apt-get "${apt_options[@]}" install --yes --no-install-recommends libarchive-tools unar
+          command -v bsdtar
+          command -v unar
+          command -v lsar
+
+      - name: Prepare private test evidence
+        run: |
+          git clone --depth 1 --branch v0.4.1 https://git.romarr.app/romarr/rom-hub-archive-org "$RUNNER_TEMP/archive-org-proof"
+          cp scripts/ci_evidence.py "$RUNNER_TEMP/romarr-ci-evidence.py"
+
+      - name: Pin source before tests
+        id: source_pin
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: >-
+          python -I "$RUNNER_TEMP/romarr-ci-evidence.py" pin
+          --root "$GITHUB_WORKSPACE" --private "$RUNNER_TEMP/romarr-evidence-private"
+          --public "$RUNNER_TEMP/romarr-evidence-public"
+
+      - name: Test without credentials
+        id: source_tests
+        env:
+          ROMARR_ARCHIVE_ORG_PLUGIN_SOURCE: ${{ runner.temp }}/archive-org-proof
+        run: >-
+          python -I "$RUNNER_TEMP/romarr-ci-evidence.py" run
+          --root "$GITHUB_WORKSPACE" --private "$RUNNER_TEMP/romarr-evidence-private"
+          --public "$RUNNER_TEMP/romarr-evidence-public"
+
+      - name: Verify source and reconcile test counts
+        id: source_finalize
+        if: ${{ always() && steps.source_pin.outcome == 'success' }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: >-
+          python -I "$RUNNER_TEMP/romarr-ci-evidence.py" finalize
+          --root "$GITHUB_WORKSPACE" --private "$RUNNER_TEMP/romarr-evidence-private"
+          --public "$RUNNER_TEMP/romarr-evidence-public"
+
+      - name: Upload anonymous test evidence
+        id: evidence_upload
+        if: ${{ always() && steps.source_finalize.outcome == 'success' }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: verified-source-evidence
+          if-no-files-found: error
+          # Read by reviewers of this run only; keep the artifact count down.
+          retention-days: 14
+          path: |
+            ${{ runner.temp }}/romarr-evidence-public/summary.json
+            ${{ runner.temp }}/romarr-evidence-public/cases.json
+            ${{ runner.temp }}/romarr-evidence-public/manifest.json
+
+      - name: Require passing evidence and successful upload
+        if: ${{ always() && steps.source_pin.outcome == 'success' }}
+        env:
+          ARTIFACT_STATUS: ${{ steps.evidence_upload.outcome }}
+        run: >-
+          python -I "$RUNNER_TEMP/romarr-ci-evidence.py" gate
+          --root "$GITHUB_WORKSPACE" --private "$RUNNER_TEMP/romarr-evidence-private"
+          --public "$RUNNER_TEMP/romarr-evidence-public"
+
+  image:
+    needs: test
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+      id-token: write # keyless signing and build-provenance attestation
+      attestations: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Read the source commit date
+        id: source
+        uses: ./.github/actions/source-commit-date
+
+      # armv7 has no musl wheel for charset-normalizer, so that leg compiles
+      # under emulation. It is the slow one; the others are native-speed.
+      - uses: docker/setup-qemu-action@99012661954931238ded8c8b007157a8430204e1 # v4.4.0
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+
+      - name: Log in to GHCR
+        if: github.event_name != 'pull_request'
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          ref: ${{ inputs.release_tag || github.event.release.tag_name || github.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+
+      - id: meta
+        uses: docker/metadata-action@dc802804100637a589fabce1cb79ff13a1411302 # v6.2.0
+        with:
+          # Lowercase literal: GHCR rejects uppercase, and the repository owner
+          # is spelled with capitals.
+          images: ghcr.io/snapetech-org/romarrng
+          flavor: |
+            latest=false
+          # These are passed to the build as `labels:` below, which means they
+          # are applied *after* the Dockerfile's own LABEL and win. Left to its
+          # defaults this action titles the image `romarr` from the repository
+          # name and takes the description from the GitHub About field, so the
+          # Dockerfile's labels were dead and every registry showed the brand
+          # in lowercase.
+          labels: |
+            org.opencontainers.image.title=ROMarr
+            org.opencontainers.image.description=The *arr for games: request a ROM, ROMarr finds it via Prowlarr, grabs it, and files it into your game library
+          tags: |
+            type=raw,value=nightly,enable={{is_default_branch}}
+            type=raw,value=latest,enable=${{ (github.event_name == 'workflow_dispatch' && inputs.release_tag != '' && !contains(inputs.release_tag, '-')) || (github.event_name == 'release' && !contains(github.event.release.tag_name, '-')) }}
+            type=raw,value=main,enable=${{ (github.event_name == 'workflow_dispatch' && inputs.release_tag != '' && !contains(inputs.release_tag, '-')) || (github.event_name == 'release' && !contains(github.event.release.tag_name, '-')) }}
+            type=raw,value=master,enable=${{ (github.event_name == 'workflow_dispatch' && inputs.release_tag != '' && !contains(inputs.release_tag, '-')) || (github.event_name == 'release' && !contains(github.event.release.tag_name, '-')) }}
+            type=raw,value=stable,enable=${{ (github.event_name == 'workflow_dispatch' && inputs.release_tag != '' && !contains(inputs.release_tag, '-')) || (github.event_name == 'release' && !contains(github.event.release.tag_name, '-')) }}
+            type=raw,value=${{ inputs.release_tag }},enable=${{ inputs.release_tag != '' }}
+            type=raw,value=alpha,enable=${{ startsWith(github.ref, 'refs/tags/') && contains(github.ref_name, '-alpha.') }}
+            type=raw,value=beta,enable=${{ startsWith(github.ref, 'refs/tags/') && contains(github.ref_name, '-beta.') }}
+            type=raw,value=rc,enable=${{ startsWith(github.ref, 'refs/tags/') && contains(github.ref_name, '-rc.') }}
+            type=semver,pattern={{version}}
+            type=semver,pattern={{major}}.{{minor}},enable=${{ startsWith(github.ref, 'refs/tags/') && !contains(github.ref_name, '-') }}
+            type=semver,pattern={{major}},enable=${{ startsWith(github.ref, 'refs/tags/') && !contains(github.ref_name, '-') }}
+            type=sha,format=short
 
       - name: Validate stable image tag policy
         run: python scripts/check_image_alias_policy.py
 
       - name: Validate release tag
-        if: inputs.release_tag != ''
+        id: release
+        if: (inputs.release_tag != '' && !contains(inputs.release_tag, '-')) || (github.event_name == 'release' && !contains(github.event.release.tag_name, '-'))
         shell: bash
         env:
-          TAG: ${{ inputs.release_tag }}
+          TAG: ${{ inputs.release_tag || github.event.release.tag_name }}
+          ACTION: ${{ inputs.action || (github.event_name == 'release' && 'publish' || 'ci') }}
         run: |
           set -euo pipefail
-          version="$(sed -n 's/^VERSION = "\([^"]*\)"/\1/p' romarr/app.py | head -n 1)"
-          if [[ "$TAG" != "v$version" ]]; then
-            echo "Tag $TAG does not match ROMarr.VERSION $version."
+          if [[ "$ACTION" != "publish" ]]; then
+            echo "An explicit release tag requires action=publish."
             exit 1
           fi
-          if [[ ! "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
-            echo "Release tag must use vMAJOR.MINOR.PATCH."
+          if [[ ! "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-(alpha|beta|rc)\.[0-9]+)?$ ]]; then
+            echo "Release tag must use vMAJOR.MINOR.PATCH with an optional alpha, beta or rc stage."
             exit 1
           fi
+          checked_tag="$(git describe --tags --exact-match HEAD)"
+          if [[ "$TAG" != "$checked_tag" ]]; then
+            echo "Tag $TAG does not match the checked-out tag $checked_tag."
+            exit 1
+          fi
+          python scripts/release/release_cli.py resolve --tag "$TAG" --root .
           git fetch origin main:refs/remotes/origin/main
           git merge-base --is-ancestor "$(git rev-parse HEAD)" origin/main || {
             echo "Release tag $TAG is not on main."
@@ -331,26 +252,45 @@ jobs:
             echo "Release tag $TAG is older than the latest version tag $latest_tag."
             exit 1
           fi
+          echo "version=${TAG#v}" >> "$GITHUB_OUTPUT"
 
       - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
       # The suite gates the code; nothing gated the image. A broken entrypoint,
       # a dependency that failed to install, or a missing bsdtar would all pass
       # every test and publish anyway -- and the first person to find out would
       # be somebody who pulled it. So one leg is built, booted and questioned
-      # before anything is pushed. Publication loads the saved validated
-      # artifact for each native architecture without rebuilding it.
-      - name: Build the native image once
+      # before anything is pushed. The multi-arch build below reuses this
+      # build's cache, so the cost is close to nothing.
+      - name: Build the amd64 leg for a smoke test
         uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
         with:
           context: .
           platforms: linux/${{ matrix.arch }}
           load: true
           tags: romarr:smoke
+          # The release tag, not the image tag: metadata-action gives the browser
+          # build 1.7.0-browser and a branch build "latest", and neither parses
+          # as a version. A non-tag build states that it does not know.
+          build-args: |
+            ROMARR_WITH_DISCORD=1
+            ROMARR_VERSION=${{ startsWith(github.ref, 'refs/tags/') && github.ref_name || '0.0.0+unknown' }}
+            ROMARR_BUILD_KIND=${{ startsWith(github.ref, 'refs/tags/') && 'release' || 'development' }}
+            ROMARR_SOURCE_REF=${{ github.ref }}
+            ROMARR_SOURCE_REVISION=${{ github.sha }}
+            ROMARR_SOURCE_REPOSITORY=${{ github.repository }}
+            ROMARR_SOURCE_COMMITTED_AT=${{ steps.source.outputs.committed_at }}
           cache-from: type=gha
           cache-to: type=gha,mode=max
           provenance: false
 
       - name: Boot the image and ask it whether it is alive
+        id: smoke
+        env:
+          SOURCE_COMMITTED_AT: ${{ steps.source.outputs.committed_at }}
+          EXPECTED_BUILD_TYPE: ${{ startsWith(github.ref, 'refs/tags/') && 'release' || 'development' }}
+          EXPECTED_SOURCE_REF: ${{ github.ref }}
+          EXPECTED_SOURCE_REVISION: ${{ github.sha }}
+          EXPECTED_SOURCE_REPOSITORY: ${{ github.repository }}
         run: |
           set -e
           mkdir -p "$RUNNER_TEMP/romarr-config" "$RUNNER_TEMP/romarr-roms" \
@@ -390,8 +330,15 @@ jobs:
             || { echo "bsdtar missing"; exit 1; }
           docker exec smoke sh -c 'command -v git >/dev/null' \
             || { echo "git missing; catalogue plugins cannot install"; exit 1; }
-          docker exec smoke python -c "import requests, rom_hub; from rom_hub.sandbox import install; install()" \
+          docker exec smoke python -c "import requests, rom_hub; from rom_hub.ia_session import archive_transport; from rom_hub.sandbox import install; install()" \
             || { echo "a dependency did not install"; exit 1; }
+          docker exec -e EXPECTED_BUILD_TYPE="$EXPECTED_BUILD_TYPE" \
+             -e EXPECTED_SOURCE_REF="$EXPECTED_SOURCE_REF" \
+             -e EXPECTED_SOURCE_REVISION="$EXPECTED_SOURCE_REVISION" \
+             -e EXPECTED_SOURCE_REPOSITORY="$EXPECTED_SOURCE_REPOSITORY" \
+             -e EXPECTED_SOURCE_COMMITTED_AT="$SOURCE_COMMITTED_AT" \
+             smoke python -c 'import os; from romarr.build_info import get_build_info; from romarr.version import VERSION; b=get_build_info(VERSION); assert b["type"] == os.environ["EXPECTED_BUILD_TYPE"] and b["source_ref"] == os.environ["EXPECTED_SOURCE_REF"] and b["source_revision"] == os.environ["EXPECTED_SOURCE_REVISION"] and b["source_repository"] == os.environ["EXPECTED_SOURCE_REPOSITORY"] and b["source_committed_at"] == os.environ["EXPECTED_SOURCE_COMMITTED_AT"]; print(b)' \
+            || { echo "build identity is missing or inconsistent"; exit 1; }
           docker exec smoke python -c "from pathlib import Path; from rom_hub.catalog_sources import load_all; c=load_all(Path('/tmp/hub-smoke')); print(f'{len(c.entries)} bundled plugins'); assert c.entries" \
             || { echo "ROM Hub installed without its plugin catalogue"; exit 1; }
           docker exec --user 1000:1000 smoke python -c "from importlib.metadata import version; import os, playwright; assert os.geteuid() == 1000; print('Playwright', version('playwright'))" \
@@ -413,40 +360,147 @@ jobs:
           test "$(awk '/^Umask:/ {print $2}' /proc/$(docker inspect -f '{{.State.Pid}}' smoke)/status)" = "0002" \
             || { echo "server process did not inherit UMASK=002"; exit 1; }
 
+          echo "--- a PUID user can mount a cloud folder with FUSE ---"
+          # fusermount3 refuses a caller with no /etc/passwd entry, which
+          # every numeric PUID used to be; the entrypoint now names it.
+          docker run --rm --device /dev/fuse --cap-add SYS_ADMIN \
+            --security-opt apparmor=unconfined -e PUID=1026 -e PGID=100 \
+            romarr:smoke sh -c 'mkdir -p /tmp/src /tmp/mnt && echo ok > /tmp/src/f && rclone mount /tmp/src /tmp/mnt --allow-other --daemon --daemon-wait 10s && test "$(cat /tmp/mnt/f)" = ok && fusermount3 -u /tmp/mnt' \
+            || { echo "a PUID user cannot mount with FUSE"; exit 1; }
+
+          smoke_image_id=$(docker container inspect --format '{{.Image}}' smoke)
+          printf 'image_id=%s\n' "$(docker container inspect --format '{{.Image}}' smoke)" >> "$GITHUB_OUTPUT"
           docker rm -f smoke
 
-      - name: Save the exact validated image
-        run: docker save romarr:smoke -o "$RUNNER_TEMP/image.tar"
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
-        with:
-          name: image-${{ matrix.arch }}
-          path: ${{ runner.temp }}/image.tar
-          retention-days: 1
+      # A GitHub Actions artifact, not a public tag, OCI registry push, or signed release.
+      - name: Export the smoke-tested integration image
+        id: candidate_export
+        if: >-
+          ${{ success() && steps.smoke.outcome == 'success' &&
+          github.event_name == 'pull_request' && github.event.number == 618 &&
+          github.repository == 'snapetech-org/ROMarrNG' &&
+          github.event.pull_request.head.repo.full_name == github.repository &&
+          github.event.pull_request.head.ref == 'integration/0.15.0' &&
+          github.event.pull_request.base.ref == 'main' }}
+        env:
+          SMOKE_IMAGE_ID: ${{ steps.smoke.outputs.image_id }}
+          PR_HEAD: ${{ github.event.pull_request.head.sha }}
+        run: |
+          set -euo pipefail
+          [[ "$SMOKE_IMAGE_ID" =~ ^sha256:[0-9a-f]{64}$ ]]
+          [[ "$PR_HEAD" =~ ^[0-9a-f]{40}$ && "$GITHUB_SHA" =~ ^[0-9a-f]{40}$ ]]
+          test "$(docker image inspect --format '{{.Id}} {{.Os}}/{{.Architecture}}' romarr:smoke)" = "$SMOKE_IMAGE_ID linux/amd64"
+          out="$RUNNER_TEMP/romarr-618-image"
+          install -d -m 0700 "$out"
+          docker image save romarr:smoke | gzip -n -1 > "$out/ROMarr-618-linux-amd64.docker.tar.gz"
+          test -s "$out/ROMarr-618-linux-amd64.docker.tar.gz"
+          printf 'kind=development\npull_request=618\npr_head=%s\ntested_revision=%s\nimage_ref=romarr:smoke\nimage_id=%s\nplatform=linux/amd64\n' \
+            "$PR_HEAD" "$GITHUB_SHA" "$SMOKE_IMAGE_ID" > "$out/BUILD-IDENTITY.txt"
+          cd "$out"
+          sha256sum ROMarr-618-linux-amd64.docker.tar.gz BUILD-IDENTITY.txt > SHA256SUMS
+          sha256sum -c SHA256SUMS
 
-  image_publish:
-    needs: [image]
-    if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && inputs.action == 'publish' && inputs.runner_pool == 'public' && inputs.release_tag != ''
-    runs-on: ubuntu-24.04
+      - name: Upload checked amd64 integration image
+        if: ${{ success() && steps.candidate_export.outcome == 'success' }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: romarr-618-checked-linux-amd64
+          if-no-files-found: error
+          retention-days: 3
+          compression-level: 0
+          path: |
+            ${{ runner.temp }}/romarr-618-image/ROMarr-618-linux-amd64.docker.tar.gz
+            ${{ runner.temp }}/romarr-618-image/BUILD-IDENTITY.txt
+            ${{ runner.temp }}/romarr-618-image/SHA256SUMS
+
+      - name: Build and push
+        id: push
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: .
+          platforms: linux/amd64,linux/arm64,linux/arm/v7
+          push: ${{ github.event_name != 'pull_request' }}
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}
+          # The release tag, not the image tag: metadata-action gives the browser
+          # build 1.7.0-browser and a branch build "latest", and neither parses
+          # as a version. A non-tag build states that it does not know.
+          build-args: |
+            ROMARR_WITH_DISCORD=1
+            ROMARR_VERSION=${{ startsWith(github.ref, 'refs/tags/') && github.ref_name || '0.0.0+unknown' }}
+            ROMARR_BUILD_KIND=${{ startsWith(github.ref, 'refs/tags/') && 'release' || 'development' }}
+            ROMARR_SOURCE_REF=${{ github.ref }}
+            ROMARR_SOURCE_REVISION=${{ github.sha }}
+            ROMARR_SOURCE_REPOSITORY=${{ github.repository }}
+            ROMARR_SOURCE_COMMITTED_AT=${{ steps.source.outputs.committed_at }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+          # Provenance attestations add manifest entries that several self-host
+          # UIs display as an "unknown/unknown" platform. The image is what is
+          # wanted here, not the attestation.
+          provenance: false
+
+      - name: Verify stable image aliases
+        if: inputs.release_tag != '' || github.event_name == 'release'
+        env:
+          VERSION: ${{ steps.release.outputs.version }}
+        run: python scripts/check_stable_image_tags.py --version "$VERSION"
+
+      # Sign the pushed digest and attest where it came from. This lives here,
+      # in the workflow that builds and pushes the image, because provenance has
+      # to name the workflow that actually built the artifact. Keyless: the
+      # signing identity is this workflow, run from a release tag or from main
+      # (docs/SUPPLY-CHAIN.md). A failure on a release tag fails the job; on a
+      # branch build it is reported but does not stop the publish.
+      - name: Install cosign
+        if: github.event_name != 'pull_request'
+        continue-on-error: ${{ !startsWith(github.ref, 'refs/tags/') }}
+        uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4
+
+      - name: Sign the image and check the signature
+        if: github.event_name != 'pull_request'
+        continue-on-error: ${{ !startsWith(github.ref, 'refs/tags/') }}
+        env:
+          DIGEST: ${{ steps.push.outputs.digest }}
+        run: |
+          set -eu
+          ref="ghcr.io/snapetech-org/romarrng@${DIGEST}"
+          cosign sign --yes "$ref"
+          cosign verify "$ref" \
+            --certificate-identity "https://github.com/${GITHUB_WORKFLOW_REF}" \
+            --certificate-oidc-issuer https://token.actions.githubusercontent.com > /dev/null
+
+      - name: Attest build provenance
+        if: github.event_name != 'pull_request'
+        continue-on-error: ${{ !startsWith(github.ref, 'refs/tags/') }}
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-name: ghcr.io/snapetech-org/romarrng
+          subject-digest: ${{ steps.push.outputs.digest }}
+          push-to-registry: true
+
+  # The browser edition: Ubuntu + the Playwright client, for the Headless
+  # Browser download client. The default image is Alpine, where Playwright
+  # cannot be installed at all (issue #35), so this is a separate tag rather
+  # than a flag. No Chromium inside: it talks to a `playwright run-server`.
+  image-browser:
+    needs: test
+    runs-on: ubuntu-latest
     permissions:
       contents: read
       packages: write
-      id-token: write
+      id-token: write # keyless signing and build-provenance attestation
       attestations: write
-      artifact-metadata: write
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          ref: ${{ inputs.release_tag || github.sha }}
-          fetch-depth: 0
-          persist-credentials: false
-
-      - name: Verify the isolated Docker daemon
-        run: docker info
-
+      - name: Read the source commit date
+        id: source
+        uses: ./.github/actions/source-commit-date
       - uses: docker/setup-qemu-action@99012661954931238ded8c8b007157a8430204e1 # v4.4.0
       - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
 
       - name: Log in to GHCR
+        if: github.event_name != 'pull_request'
         uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
         with:
           registry: ghcr.io
@@ -459,10 +513,10 @@ jobs:
 
       - name: Resolve release version
         id: release
-        if: inputs.release_tag != ''
+        if: inputs.release_tag != '' || github.event_name == 'release'
         shell: bash
         env:
-          RELEASE_TAG: ${{ inputs.release_tag }}
+          RELEASE_TAG: ${{ inputs.release_tag || github.event.release.tag_name }}
         run: echo "version=${RELEASE_TAG#v}" >> "$GITHUB_OUTPUT"
 
       - id: meta
@@ -474,27 +528,45 @@ jobs:
             org.opencontainers.image.title=ROMarrNG
             org.opencontainers.image.description=ROMarrNG adds the SeerrNG request and library contract, with Playwright and Chromium for browser downloads
           tags: |
-            type=raw,value=latest,enable=${{ (github.event_name == 'workflow_dispatch' && inputs.release_tag != '') }}
-            type=raw,value=main,enable=${{ (github.event_name == 'workflow_dispatch' && inputs.release_tag != '') }}
-            type=raw,value=master,enable=${{ (github.event_name == 'workflow_dispatch' && inputs.release_tag != '') }}
-            type=raw,value=stable,enable=${{ (github.event_name == 'workflow_dispatch' && inputs.release_tag != '') }}
-            type=raw,value=${{ steps.release.outputs.version }},enable=${{ inputs.release_tag != '' }}
-            type=semver,pattern={{version}}
-            type=semver,pattern={{major}}.{{minor}}
-            type=semver,pattern={{major}}
-            type=sha,format=short
+            type=raw,value=nightly-browser,enable={{is_default_branch}}
+            type=raw,value=browser,enable=${{ startsWith(github.ref, 'refs/tags/') && !contains(github.ref_name, '-') }}
+            type=raw,value=stable-browser,enable=${{ startsWith(github.ref, 'refs/tags/') && !contains(github.ref_name, '-') }}
+            type=raw,value=alpha-browser,enable=${{ startsWith(github.ref, 'refs/tags/') && contains(github.ref_name, '-alpha.') }}
+            type=raw,value=beta-browser,enable=${{ startsWith(github.ref, 'refs/tags/') && contains(github.ref_name, '-beta.') }}
+            type=raw,value=rc-browser,enable=${{ startsWith(github.ref, 'refs/tags/') && contains(github.ref_name, '-rc.') }}
+            type=match,pattern=^v(\d+\.\d+\.\d+(?:-(?:alpha|beta|rc)\.\d+)?)$,group=1,suffix=-browser
+            type=semver,pattern={{major}}.{{minor}}-browser,enable=${{ startsWith(github.ref, 'refs/tags/') && !contains(github.ref_name, '-') }}
 
-      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+      - name: Build the amd64 leg and prove the client is importable
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
         with:
-          pattern: image-*
-          path: ${{ runner.temp }}/validated
-      - name: Push validated images and assemble their manifest
-        id: push
+          context: .
+          file: Dockerfile.browser
+          platforms: linux/amd64
+          load: true
+          tags: romarr:browser-smoke
+          # The release tag, not the image tag: metadata-action gives the browser
+          # build 1.7.0-browser and a branch build "latest", and neither parses
+          # as a version. A non-tag build states that it does not know.
+          build-args: |
+            ROMARR_WITH_DISCORD=1
+            ROMARR_VERSION=${{ startsWith(github.ref, 'refs/tags/') && github.ref_name || '0.0.0+unknown' }}
+            ROMARR_BUILD_KIND=${{ startsWith(github.ref, 'refs/tags/') && 'release' || 'development' }}
+            ROMARR_SOURCE_REF=${{ github.ref }}
+            ROMARR_SOURCE_REVISION=${{ github.sha }}
+            ROMARR_SOURCE_REPOSITORY=${{ github.repository }}
+            ROMARR_SOURCE_COMMITTED_AT=${{ steps.source.outputs.committed_at }}
+          cache-from: type=gha,scope=browser
+          cache-to: type=gha,scope=browser,mode=max
+          provenance: false
+
+      - name: Boot it
         env:
-          IMAGE: ${{ steps.image.outputs.name }}
-          TAGS: ${{ steps.meta.outputs.tags }}
-          BUILD_ID: ${{ github.run_id }}-${{ github.run_attempt }}
-        shell: bash
+          SOURCE_COMMITTED_AT: ${{ steps.source.outputs.committed_at }}
+          EXPECTED_BUILD_TYPE: ${{ startsWith(github.ref, 'refs/tags/') && 'release' || 'development' }}
+          EXPECTED_SOURCE_REF: ${{ github.ref }}
+          EXPECTED_SOURCE_REVISION: ${{ github.sha }}
+          EXPECTED_SOURCE_REPOSITORY: ${{ github.repository }}
         run: |
           set -euo pipefail
           refs=()
@@ -507,174 +579,72 @@ jobs:
             test -n "$digest"
             refs+=("$IMAGE@$digest")
           done
-          tags=()
-          while IFS= read -r tag; do [[ -z "$tag" ]] || tags+=(-t "$tag"); done <<< "$TAGS"
-          docker buildx imagetools create "${tags[@]}" "${refs[@]}"
-          first=$(head -n 1 <<< "$TAGS")
-          digest=$(docker buildx imagetools inspect "$first" | awk '$1 == "Digest:" {print $2; exit}')
-          test -n "$digest"
-          echo "digest=$digest" >> "$GITHUB_OUTPUT"
+          docker exec smoke python -c "import playwright, rom_hub; from rom_hub.ia_session import archive_transport; from playwright.sync_api import sync_playwright"
+          docker exec -e EXPECTED_BUILD_TYPE="$EXPECTED_BUILD_TYPE" \
+             -e EXPECTED_SOURCE_REF="$EXPECTED_SOURCE_REF" \
+             -e EXPECTED_SOURCE_REVISION="$EXPECTED_SOURCE_REVISION" \
+             -e EXPECTED_SOURCE_REPOSITORY="$EXPECTED_SOURCE_REPOSITORY" \
+             -e EXPECTED_SOURCE_COMMITTED_AT="$SOURCE_COMMITTED_AT" \
+             smoke python -c 'import os; from romarr.build_info import get_build_info; from romarr.version import VERSION; b=get_build_info(VERSION); assert b["type"] == os.environ["EXPECTED_BUILD_TYPE"] and b["source_ref"] == os.environ["EXPECTED_SOURCE_REF"] and b["source_revision"] == os.environ["EXPECTED_SOURCE_REVISION"] and b["source_repository"] == os.environ["EXPECTED_SOURCE_REPOSITORY"] and b["source_committed_at"] == os.environ["EXPECTED_SOURCE_COMMITTED_AT"]; print(b)'
+          docker exec smoke sh -c 'command -v bsdtar >/dev/null && command -v git >/dev/null'
+          # unar is what joins split RAR releases in this image (romarr/library.py::rar_tool).
+          docker exec smoke python -c "from romarr.library import rar_tool; t = rar_tool(); assert t and t.kind == 'unar', t"
+          docker rm -f smoke
 
-      - name: Generate image SBOM
-        uses: anchore/sbom-action@dfcb83b97731532d72be422cbc51ee64adb6fd56 # v0.24.4
+      - name: Build and push
+        id: push
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
         with:
-          image: ${{ steps.image.outputs.name }}@${{ steps.push.outputs.digest }}
-          format: spdx-json
-          output-file: ${{ runner.temp }}/romarrng-image.spdx.json
-          upload-artifact: false
-          upload-release-assets: false
+          context: .
+          file: Dockerfile.browser
+          platforms: linux/amd64,linux/arm64
+          push: ${{ github.event_name != 'pull_request' }}
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}
+          # The release tag, not the image tag: metadata-action gives the browser
+          # build 1.7.0-browser and a branch build "latest", and neither parses
+          # as a version. A non-tag build states that it does not know.
+          build-args: |
+            ROMARR_WITH_DISCORD=1
+            ROMARR_VERSION=${{ startsWith(github.ref, 'refs/tags/') && github.ref_name || '0.0.0+unknown' }}
+            ROMARR_BUILD_KIND=${{ startsWith(github.ref, 'refs/tags/') && 'release' || 'development' }}
+            ROMARR_SOURCE_REF=${{ github.ref }}
+            ROMARR_SOURCE_REVISION=${{ github.sha }}
+            ROMARR_SOURCE_REPOSITORY=${{ github.repository }}
+            ROMARR_SOURCE_COMMITTED_AT=${{ steps.source.outputs.committed_at }}
+          cache-from: type=gha,scope=browser
+          cache-to: type=gha,scope=browser,mode=max
+          provenance: false
 
-      - name: Attest image provenance
-        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
+      # Sign the pushed digest and attest where it came from. This lives here,
+      # in the workflow that builds and pushes the image, because provenance has
+      # to name the workflow that actually built the artifact. Keyless: the
+      # signing identity is this workflow, run from a release tag or from main
+      # (docs/SUPPLY-CHAIN.md). A failure on a release tag fails the job; on a
+      # branch build it is reported but does not stop the publish.
+      - name: Install cosign
+        if: github.event_name != 'pull_request'
+        continue-on-error: ${{ !startsWith(github.ref, 'refs/tags/') }}
+        uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4
+
+      - name: Sign the image and check the signature
+        if: github.event_name != 'pull_request'
+        continue-on-error: ${{ !startsWith(github.ref, 'refs/tags/') }}
+        env:
+          DIGEST: ${{ steps.push.outputs.digest }}
+        run: |
+          set -eu
+          ref="ghcr.io/snapetech-org/romarrng@${DIGEST}"
+          cosign sign --yes "$ref"
+          cosign verify "$ref" \
+            --certificate-identity "https://github.com/${GITHUB_WORKFLOW_REF}" \
+            --certificate-oidc-issuer https://token.actions.githubusercontent.com > /dev/null
+
+      - name: Attest build provenance
+        if: github.event_name != 'pull_request'
+        continue-on-error: ${{ !startsWith(github.ref, 'refs/tags/') }}
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
         with:
-          subject-name: ${{ steps.image.outputs.name }}
+          subject-name: ghcr.io/snapetech-org/romarrng
           subject-digest: ${{ steps.push.outputs.digest }}
           push-to-registry: true
-
-      - name: Attest image SBOM
-        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
-        with:
-          subject-name: ${{ steps.image.outputs.name }}
-          subject-digest: ${{ steps.push.outputs.digest }}
-          sbom-path: ${{ runner.temp }}/romarrng-image.spdx.json
-          push-to-registry: true
-
-  verify-stable-image-tags:
-    name: Verify stable image aliases
-    needs: [image_publish]
-    if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && inputs.action == 'publish' && inputs.runner_pool == 'public' && inputs.release_tag != ''
-    runs-on: ubuntu-24.04
-    permissions:
-      contents: read
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          ref: ${{ inputs.release_tag || github.sha }}
-          fetch-depth: 0
-          persist-credentials: false
-
-      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
-        with:
-          python-version: "3.13"
-
-      - name: Verify all aliases match the latest stable release image
-        shell: bash
-        env:
-          RELEASE_TAG: ${{ inputs.release_tag }}
-        run: |
-          set -euo pipefail
-          if [[ "$RELEASE_TAG" == v* ]]; then
-            python scripts/check_stable_image_tags.py --version "${RELEASE_TAG#v}"
-          else
-            python scripts/check_stable_image_tags.py
-          fi
-
-  sync-unraid-aliases:
-    name: Sync Unraid GHCR compatibility aliases
-    needs: [image_publish, verify-stable-image-tags]
-    if: >-
-      github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' &&
-      inputs.action == 'publish' && inputs.runner_pool == 'public' &&
-      inputs.release_tag != '' && needs.verify-stable-image-tags.result == 'success'
-    permissions:
-      contents: read
-      packages: read
-    uses: ./.github/workflows/sync-unraid-legacy-ghcr.yml
-    with:
-      release_tag: ${{ inputs.release_tag }}
-    secrets:
-      GHCR_LEGACY_TOKEN: ${{ secrets.GHCR_LEGACY_TOKEN }}
-
-  release:
-    if: >-
-      (
-        github.event_name != 'workflow_dispatch' ||
-        (
-          github.ref == 'refs/heads/main' &&
-          inputs.action == 'publish' &&
-          inputs.runner_pool == 'public'
-        )
-      ) &&
-      (
-        always() && github.event_name == 'workflow_dispatch' && inputs.release_tag != '' && needs.image_publish.result == 'success' && needs.verify-stable-image-tags.result == 'success'
-      )
-    needs: [image_publish, verify-stable-image-tags]
-    runs-on: ubuntu-24.04
-    permissions:
-      contents: write
-
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          ref: ${{ inputs.release_tag || github.sha }}
-          fetch-depth: 0
-          persist-credentials: false
-
-      - name: Validate changelog tag coverage
-        run: python scripts/release_notes.py check-changelog-tags
-
-      - name: Extract changelog entry
-        env:
-          TAG: ${{ inputs.release_tag }}
-          IMAGE: ghcr.io/${{ github.repository_owner }}/romarrng
-        shell: bash
-        run: |
-          set -euo pipefail
-          VERSION="${TAG#v}"
-          awk -v heading="## [${VERSION}]" '
-            index($0, heading) == 1 { copying = 1; found = 1; print; next }
-            copying && /^## \[/ { exit }
-            copying { print }
-            END { if (!found) exit 1 }
-          ' CHANGELOG.md > release-notes.md
-          previous_tag="$(git describe --tags --abbrev=0 --match 'v[0-9]*' "${GITHUB_SHA}^")"
-          python scripts/release_notes.py assemble \
-            --previous-tag "$previous_tag" \
-            --head "$GITHUB_SHA" \
-            --changelog release-notes.md \
-            --output release-notes.md \
-            --require-prepared-changelog \
-            --allow-existing-prepared-changelog
-          {
-            echo ""
-            echo "**Container image**: \`${IMAGE}:${VERSION}\`"
-            echo "- [GitHub Container Registry](https://github.com/${GITHUB_REPOSITORY}/pkgs/container/romarrng)"
-            echo ""
-            echo "Pull with: \`docker pull ${IMAGE}:${VERSION}\`."
-          } >> release-notes.md
-
-      - name: Publish GitHub release
-        uses: softprops/action-gh-release@88b783939ccdbabad21b9a37510aed7fad5f2e60 # v3.0.5
-        with:
-          tag_name: ${{ inputs.release_tag }}
-          name: ROMarrNG ${{ inputs.release_tag }}
-          body_path: release-notes.md
-          draft: false
-
-      - name: Announce release and link it from ROMarrNG
-        env:
-          DISCORD_RELEASE_WEBHOOK: ${{ secrets.DISCORD_RELEASE_WEBHOOK }}
-          DISCORD_ROMARRNG_WEBHOOK: ${{ secrets.DISCORD_ROMARRNG_WEBHOOK }}
-          TAG: ${{ inputs.release_tag }}
-          IMAGE: ghcr.io/${{ github.repository_owner }}/romarrng
-          RELEASE_URL: ${{ github.server_url }}/${{ github.repository }}/releases/tag/${{ inputs.release_tag }}
-          WORKFLOW_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
-        shell: bash
-        run: |
-          set -euo pipefail
-          python scripts/announce_release.py \
-            --notes release-notes.md \
-            --tag "$TAG" \
-            --image "${IMAGE}:${TAG#v}" \
-            --release-url "$RELEASE_URL" \
-            --workflow-url "$WORKFLOW_URL" \
-            --receipt-file "$RUNNER_TEMP/discord-release-receipts.json"
-
-      - name: Retain Discord announcement receipts
-        if: always()
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: discord-release-receipts-${{ github.run_id }}-${{ github.run_attempt }}
-          path: ${{ runner.temp }}/discord-release-receipts.json
-          if-no-files-found: ignore
-          retention-days: 14

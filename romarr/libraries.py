@@ -26,13 +26,16 @@ from collections import OrderedDict
 import logging
 import os
 import re
-import hashlib
-import json
 import threading
 import time
-from dataclasses import dataclass, field, fields
-from pathlib import Path
+from collections import deque
+from itertools import islice
+from pathlib import Path, PurePosixPath, PureWindowsPath
+from dataclasses import dataclass, field
 from typing import Protocol, runtime_checkable
+from urllib.parse import urlsplit
+
+from .platforms import CARTRIDGE, resolve as resolve_platform
 
 import requests
 
@@ -126,30 +129,19 @@ class Game:
     #: The slug is unambiguous, so anything asking "what plays this" uses it
     #: and falls back to the display name only when a backend has no slug.
     platform_slug: str = ""
-    # Stable identity of the configured library that supplied this row. ROMM
-    # IDs are local to an installation, so this is needed when two servers
-    # happen to return the same numeric ID.
-    library_id: str = ""
-    # ROMarr-owned enrichment is kept separate from backend fields: external
-    # libraries remain authoritative for their own metadata, while local
-    # folder libraries can still show a title, description and artwork.
     summary: str = ""
     metadata_title: str = ""
     metadata_source: str = ""
     matched_by: str = ""
     metadata_status: str = ""
-    # A folder item's stable database identity and its private source locator
-    # are separate. `id` remains opaque; `path` is populated only by a local
-    # filesystem backend and is used for launch/export operations.
-    path: str = ""
+    file_name: str = ""
+    local_path: str = ""
+    #: Stable configured library ID. The display name can change or be shared.
+    library_id: str = ""
+    languages: tuple[str, ...] = ()
+    size_bytes: int | None = None
+    switch: dict | None = None
     locator: str = ""
-    media_files: tuple[str, ...] = ()
-    media_status: str = ""
-    media_missing: tuple[str, ...] = ()
-    scan_generation: str = ""
-    # Optional local Switch identity evidence; unrelated backends allocate no
-    # per-game dictionary, and evidence is not part of a game's hash/equality.
-    switch: dict | None = field(default=None, compare=False, hash=False, repr=False)
 
 
 # Budget for the background shelf fetch. Nothing waits on it, so it is
@@ -244,6 +236,21 @@ def library_counts(backend) -> dict:
             return got
     total = int(backend.count())
     return {"total": total, "on_disk": total, "catalogued": 0}
+
+
+def library_fingerprint(backend):
+    """A cheap value that changes when a library's contents do, or None.
+
+    None means the backend cannot tell, and the caller reads it in full. A
+    server without a dedicated signal falls back to its counts, which see
+    additions and removals; edits wait for the periodic full read.
+    """
+    mark = getattr(backend, "fingerprint", None)
+    if callable(mark):
+        return mark()
+    if callable(getattr(backend, "iter_games", None)):
+        return None
+    return tuple(sorted(library_counts(backend).items()))
 
 
 @runtime_checkable
@@ -655,16 +662,328 @@ class RetromLibrary:
 # What an operator may put in LIBRARY_KIND. Unknown values are refused rather
 # than defaulting: silently importing into the wrong library, or into none at
 # all, is worse than starting with a clear error.
-LIBRARY_KINDS = ("romm", "gaseous", "retrom", "folder")
+LIBRARY_KINDS = ("romm", "gaseous", "retrom", "jellyemu", "folder")
+
+
+def lite_install(env) -> bool:
+    """Whether the operator selected the opt-in Lite profile."""
+    return str(env.get("ROMARR_INSTALL_PROFILE") or "").strip().lower() == "lite"
+
+
+def initial_library_kind(env) -> str:
+    """Resolve the environment's first library before stored settings load."""
+    return (env.get("LIBRARY_KIND") or ("folder" if lite_install(env) else "romm")).strip().lower()
+
+
+
+
+# ------------------------------------------------------ Jellyfin / JellyEmu --
+
+_JELLYEMU_PLATFORM_ALIASES: dict[str, str] = {
+    "nes": "nes", "famicom": "nes", "fds": "nes",
+    "snes": "snes", "super nintendo": "snes", "super famicom": "snes",
+    "n64": "n64", "nintendo 64": "n64", "64dd": "n64",
+    "gb": "gb", "game boy": "gb", "gameboy": "gb",
+    "gbc": "gbc", "game boy color": "gbc", "gameboy color": "gbc",
+    "gba": "gba", "game boy advance": "gba",
+    "nds": "nds", "nintendo ds": "nds", "3ds": "3ds", "nintendo 3ds": "3ds",
+    "gc": "ngc", "gamecube": "ngc", "ngc": "ngc",
+    "wii": "wii", "wiiu": "wiiu", "wii u": "wiiu",
+    "switch": "switch", "nintendo switch": "switch",
+    "ps1": "psx", "psx": "psx", "playstation": "psx",
+    "ps2": "ps2", "playstation 2": "ps2",
+    "ps3": "ps3", "playstation 3": "ps3",
+    "psp": "psp", "playstation portable": "psp",
+    "vita": "psvita", "psvita": "psvita", "ps vita": "psvita",
+    "genesis": "genesis", "megadrive": "genesis", "mega drive": "genesis", "md": "genesis",
+    "sms": "sms", "master system": "sms", "game gear": "gamegear", "gg": "gamegear",
+    "saturn": "saturn", "sega saturn": "saturn",
+    "dreamcast": "dc", "dc": "dc", "sega dreamcast": "dc",
+    "arcade": "arcade", "mame": "arcade", "fbneo": "arcade", "neogeo": "neogeo",
+    "pce": "tg16", "pc engine": "tg16", "turbografx": "tg16", "tg16": "tg16",
+    "atari 2600": "atari2600", "atari2600": "atari2600",
+    "dos": "dos", "ms-dos": "dos", "pico-8": "pico8", "pico8": "pico8", "flash": "flash",
+}
+
+def jellyfin_auth_headers(token: str) -> dict[str, str]:
+    """Build Jellyfin's modern API-key header without permitting delimiters."""
+    if not token:
+        return {}
+    if not re.fullmatch(r'[A-Za-z0-9._~+/=-]{1,512}', token):
+        raise ValueError("Invalid Jellyfin API key format")
+    return {"Authorization": f'MediaBrowser Client="ROMarr", Device="Server", '
+                             f'DeviceId="romarr-library", Version="1.0", Token="{token}"'}
+
+
+def preserve_jellyfin_auth(request):
+    """Keep explicit authorization from being replaced by an ambient netrc entry."""
+    return request
+
+
+@dataclass(frozen=True)
+class JellyEmuConfig:
+    base_url: str
+    api_key: str = ""
+    library_id: str = ""
+    public_url: str = ""
+    timeout: int = 30
+
+
+class JellyEmuLibrary:
+    """Jellyfin + JellyEmu game library over Jellyfin's REST API.
+
+    Connects with a Jellyfin API key in the MediaBrowser Authorization header, optionally
+    scoped to a specific Jellyfin library (`library_id` / `ParentId`). JellyEmu
+    registers ROMs as Jellyfin Books tagged `JellyEmu`.
+    Deep-links directly to JellyEmu's in-browser player (`/jellyemu/play/{id}`)
+    and triggers Jellyfin library scans (`POST /Library/Refresh` or targeted
+    `POST /Items/{library_id}/Refresh`) after ROMarr imports a new game.
+    """
+
+    name = "Jellyfin / JellyEmu"
+    BACKGROUND_TIMEOUT = 120
+
+    def __init__(self, config: JellyEmuConfig, session: requests.Session | None = None):
+        self.cfg = config
+        self.base = (config.base_url or "").rstrip("/")
+        self.public_base = (config.public_url or config.base_url or "").rstrip("/")
+        self.s = session or requests.Session()
+
+    @property
+    def configured(self) -> bool:
+        return bool(self.base and self.cfg.api_key)
+
+    def _headers(self) -> dict[str, str]:
+        return jellyfin_auth_headers(self.cfg.api_key)
+
+    def _get(self, path: str, *, params: dict | None = None,
+             timeout: int | None = None) -> dict | list:
+        r = self.s.get(
+            f"{self.base}{path}",
+            params=params,
+            headers=self._headers(),
+            timeout=timeout or self.cfg.timeout,
+            auth=preserve_jellyfin_auth,
+            allow_redirects=False,
+        )
+        if 300 <= r.status_code < 400:
+            raise requests.HTTPError("Use Jellyfin's final server URL, without a redirect")
+        r.raise_for_status()
+        return r.json()
+
+    def detect_plugin(self, *, timeout: int = HEALTH_TIMEOUT) -> dict | None:
+        """Return JellyEmu plugin metadata from Jellyfin `/Plugins` when installed."""
+        if not self.configured:
+            return None
+        try:
+            plugins = self._get("/Plugins", timeout=timeout)
+        except Exception:  # noqa: BLE001
+            return None
+        if not isinstance(plugins, list):
+            return None
+        for p in plugins:
+            if isinstance(p, dict) and "jellyemu" in str(p.get("Name") or "").lower():
+                return {
+                    "name": str(p.get("Name") or "JellyEmu"),
+                    "version": str(p.get("Version") or ""),
+                    "status": str(p.get("Status") or ""),
+                }
+        return None
+
+    def reachable(self) -> bool:
+        if not self.configured:
+            return False
+        try:
+            info = self._get("/System/Info", timeout=HEALTH_TIMEOUT)
+            return isinstance(info, dict) and bool(info.get("ServerName") or info.get("Version") or info.get("Id"))
+        except Exception:  # noqa: BLE001
+            return False
+
+    def _items_params(self, *, limit: int, offset: int, count_only: bool = False) -> dict[str, str | int]:
+        params: dict[str, str | int] = {
+            "Recursive": "true",
+            "StartIndex": max(0, int(offset)),
+            "Limit": max(0, int(limit)),
+            "IncludeItemTypes": "Book",
+            "Tags": "JellyEmu",
+            "EnableTotalRecordCount": "true" if count_only else "false",
+        }
+        if count_only:
+            params.update({"EnableImages": "false", "EnableUserData": "false"})
+        else:
+            # PremiereDate, ProductionYear and CommunityRating are ordinary DTO
+            # fields, not valid Jellyfin ItemFields query values.
+            params["Fields"] = "Path,Genres,DateCreated,Studios,Tags"
+        if self.cfg.library_id:
+            params["ParentId"] = self.cfg.library_id
+        return params
+
+    def count(self) -> int:
+        if not self.configured:
+            return 0
+        try:
+            # Limit the returned records even on servers that treat zero as
+            # unlimited; TotalRecordCount describes the full filtered query.
+            data = self._get("/Items", params=self._items_params(limit=1, offset=0, count_only=True),
+                             timeout=HEALTH_TIMEOUT)
+            if isinstance(data, dict):
+                return int(data.get("TotalRecordCount") or 0)
+        except Exception:  # noqa: BLE001
+            return 0
+        return 0
+
+    def play_url(self, item_id: str) -> str:
+        """Deep-link directly into JellyEmu's browser player for this item."""
+        clean = str(item_id or "").strip()
+        if not clean or not self.public_base:
+            return ""
+        return f"{self.public_base}/jellyemu/play/{clean}"
+
+    @staticmethod
+    def _item_path(raw_path: str) -> PurePosixPath | PureWindowsPath:
+        # Jellyfin may run on Windows even when ROMarr runs in Linux.
+        return PureWindowsPath(raw_path) if "\\" in raw_path else PurePosixPath(raw_path)
+
+    @staticmethod
+    def _resolve_item_platform(item: dict) -> str:
+        raw_path = str(item.get("Path") or "")
+        tags = item.get("Tags") if isinstance(item.get("Tags"), list) else []
+        candidates: list[str] = []
+        for t in tags:
+            s = str(t or "").strip()
+            if s:
+                candidates.append(s)
+        if raw_path:
+            p = JellyEmuLibrary._item_path(raw_path)
+            for parent in (p.parent.name, p.parent.parent.name):
+                if parent:
+                    candidates.append(parent)
+        for cand in candidates:
+            low = cand.lower()
+            if low in _JELLYEMU_PLATFORM_ALIASES:
+                return _JELLYEMU_PLATFORM_ALIASES[low]
+            resolved = resolve_platform(cand)
+            if resolved:
+                return resolved.slug
+        return ""
+
+    @staticmethod
+    def _is_game_item(item: dict) -> bool:
+        if not isinstance(item, dict) or item.get("IsFolder"):
+            return False
+        tags = item.get("Tags")
+        return (
+            str(item.get("Type") or "").casefold() == "book"
+            and isinstance(tags, list)
+            and any(isinstance(tag, str) and tag.casefold() == "jellyemu" for tag in tags)
+        )
+
+    def games(self, limit: int = 60, offset: int = 0,
+              timeout: int | None = None) -> list[Game]:
+        if not self.configured:
+            return []
+        data = self._get("/Items", params=self._items_params(limit=limit, offset=offset),
+                         timeout=timeout or self.cfg.timeout)
+        rows = data.get("Items") if isinstance(data, dict) else []
+        if not isinstance(rows, list):
+            return []
+        out: list[Game] = []
+        for item in rows:
+            if not self._is_game_item(item):
+                continue
+            item_id = str(item.get("Id") or "").strip()
+            name = str(item.get("Name") or "").strip()
+            if not item_id or not name:
+                continue
+            raw_path = str(item.get("Path") or "")
+            img_tags = item.get("ImageTags") if isinstance(item.get("ImageTags"), dict) else {}
+            cover = (
+                f"{self.public_base}/Items/{item_id}/Images/Primary"
+                if img_tags.get("Primary") and self.public_base
+                else ""
+            )
+            genres = tuple(str(g) for g in (item.get("Genres") or []) if g)
+            studios = tuple(
+                str(s.get("Name")) for s in (item.get("Studios") or [])
+                if isinstance(s, dict) and s.get("Name")
+            )
+            year = int(item.get("ProductionYear") or 0)
+            rating = float(item.get("CommunityRating") or 0.0)
+            released = str(item.get("PremiereDate") or "")[:10]
+            added = str(item.get("DateCreated") or "")[:10]
+            out.append(Game(
+                id=item_id,
+                name=name,
+                platform=self._resolve_item_platform(item),
+                cover=cover,
+                genres=genres,
+                year=year,
+                rating=rating,
+                released=released,
+                added=added,
+                companies=studios,
+                file_name=self._item_path(raw_path).name if raw_path else "",
+            ))
+        return out
+
+    def rescan(self, platform_slug: str | None = None) -> bool:
+        if not self.configured:
+            return False
+        try:
+            if self.cfg.library_id:
+                r = self.s.post(
+                    f"{self.base}/Items/{self.cfg.library_id}/Refresh",
+                    params={"Recursive": "true", "MetadataRefreshMode": "Default"},
+                    headers=self._headers(),
+                    auth=preserve_jellyfin_auth,
+                    allow_redirects=False,
+                    timeout=HEALTH_TIMEOUT,
+                )
+            else:
+                r = self.s.post(
+                    f"{self.base}/Library/Refresh",
+                    headers=self._headers(),
+                    auth=preserve_jellyfin_auth,
+                    allow_redirects=False,
+                    timeout=HEALTH_TIMEOUT,
+                )
+            return r.status_code in (200, 202, 204)
+        except Exception:  # noqa: BLE001
+            return False
+
+
+def library_environment_profile(kind: str, env: dict[str, str]) -> dict[str, str]:
+    """Resolve configured credentials for the initial backend without mixing origins."""
+    primary = str(env.get("LIBRARY_URL") or "").strip()
+    legacy = str(env.get("ROMM_URL") or "").strip() if kind == "romm" else ""
+    primary_origin = library_credential_origin(primary)
+    legacy_origin = library_credential_origin(legacy)
+    # An explicitly malformed primary is a configuration error, never a
+    # request to fall back to another destination.
+    url = (primary if primary_origin is not None else "") if primary else (
+        legacy if legacy_origin is not None else "")
+    destination = primary_origin if primary else legacy_origin
+    allow_generic = destination is not None and destination == primary_origin
+    allow_legacy = destination is not None and destination == legacy_origin
+
+    def value(generic: str, old: str) -> str:
+        return ((env.get(generic) or "") if allow_generic else "") or (
+            (env.get(old) or "") if allow_legacy else "")
+
+    return {
+        "url": url,
+        "username": "" if kind == "jellyemu" else value("LIBRARY_USERNAME", "ROMM_USERNAME"),
+        "password": "" if kind == "jellyemu" else value("LIBRARY_PASSWORD", "ROMM_PASSWORD"),
+        "api_key": value("LIBRARY_API_KEY", "ROMM_API_TOKEN"),
+    }
 
 
 def build_library(kind: str, env: dict[str, str]):
     """Construct the configured library backend.
 
     Reads the same generic variables for every backend -- LIBRARY_URL and
-    friends -- so switching is a one-line change rather than a rewrite, while
-    still honouring the original ROMM_* names so existing installs keep
-    working untouched.
+    friends. The original ROMM_* names still work for RomM when ROMM_URL
+    identifies the matching origin.
     """
     from .clients import Romm, RommConfig  # local import: avoids a cycle
 
@@ -674,20 +993,27 @@ def build_library(kind: str, env: dict[str, str]):
             f"unknown library kind {kind!r}; expected one of {', '.join(LIBRARY_KINDS)}"
         )
 
-    url = env.get("LIBRARY_URL") or env.get("ROMM_URL", "")
-    key = env.get("LIBRARY_API_KEY") or env.get("ROMM_API_TOKEN", "")
-    user = env.get("LIBRARY_USERNAME") or env.get("ROMM_USERNAME", "")
-    pw = env.get("LIBRARY_PASSWORD") or env.get("ROMM_PASSWORD", "")
+    profile = library_environment_profile(kind, env)
+    url, key = profile["url"], profile["api_key"]
+    user, pw = profile["username"], profile["password"]
 
     if kind == "gaseous":
         return GaseousLibrary(GaseousConfig(base_url=url, api_key=key,
                                             username=user, password=pw))
     if kind == "retrom":
         return RetromLibrary(RetromConfig(base_url=url, api_key=key))
+    if kind == "jellyemu":
+        return JellyEmuLibrary(JellyEmuConfig(
+            base_url=url,
+            api_key=key,
+            library_id=env.get("JELLYFIN_LIBRARY_ID") or env.get("LIBRARY_ID", ""),
+            public_url=env.get("LIBRARY_PUBLIC_URL", ""),
+        ))
     if kind == "folder":
         # No server, so the path is the whole configuration.
         return FolderLibrary(FolderConfig(
-            root=env.get("LIBRARY_PATH") or env.get("ROMM_LIBRARY", "")))
+            root=env.get("LIBRARY_PATH") or env.get("ROMM_LIBRARY", ""),
+            scan_platform=env.get("SCAN_PLATFORM", "")))
     return Romm(RommConfig(base_url=url, username=user, password=pw, api_token=key))
 
 
@@ -696,10 +1022,26 @@ def build_library(kind: str, env: dict[str, str]):
 @dataclass(frozen=True)
 class FolderConfig:
     root: str
-    # Optional explicit meaning for a single-system root whose directory name
-    # is not a known alias (for example /games/console-a). Empty keeps the
-    # conventional platform/subfolder layout and inference from the root name.
+    platform_folders: dict[str, str] = field(default_factory=dict)
     scan_platform: str = ""
+
+
+class FolderScanError(OSError):
+    """A read that yielded usable games but encountered unreadable entries."""
+
+    def __init__(self, failures):
+        """Retain error classes only, never private paths or exception messages."""
+        self.folder_failures = tuple(failures)
+        super().__init__(f"Library read incomplete: {len(self.folder_failures)} filesystem errors")
+
+
+ROM_ARCHIVES = (".zip", ".7z", ".rar")
+
+
+def rom_file_extensions(archives: tuple[str, ...] = ROM_ARCHIVES) -> set[str]:
+    """File suffixes supported by folder libraries and launcher exports."""
+    from .platforms import PLATFORMS
+    return {ext for platform in PLATFORMS for ext in platform.extensions} | set(archives)
 
 
 class FolderLibrary:
@@ -720,10 +1062,7 @@ class FolderLibrary:
 
     name = "Folder"
     BACKGROUND_TIMEOUT = DEFAULT_BACKGROUND_TIMEOUT
-
-    # Archives count: a zipped ROM is the normal shipping form, and every
-    # frontend listed above reads them.
-    ARCHIVES = (".zip", ".7z", ".rar")
+    ARCHIVES = ROM_ARCHIVES
 
     # Walking a library of tens of thousands of files on every refresh is not
     # worth it for a number on a badge, so the walk stops here and the count is
@@ -742,6 +1081,7 @@ class FolderLibrary:
 
     def __init__(self, config: FolderConfig):
         self._config = config
+        self.durable_scan = False
         self._snap = None
         self._snap_ts = 0.0
         self._snapshot_lock = threading.RLock()
@@ -753,9 +1093,20 @@ class FolderLibrary:
         self._switch_identifier = None
         self._switch_revision = None
         self._switch_cache = OrderedDict()
+        self._scan_platform = str(config.scan_platform or "").strip()
+        reverse: dict[str, str] = {}
+        for slug, folder in (config.platform_folders or {}).items():
+            clean_slug = str(slug or "").strip().lower()
+            clean_folder = str(folder or "").strip().replace("\\", "/").strip("/")
+            if clean_slug and clean_folder:
+                reverse[clean_folder.casefold()] = clean_slug
+                # Also match the leaf segment when the override includes a leading 'roms/'.
+                if clean_folder.lower().startswith("roms/"):
+                    reverse[clean_folder[5:].casefold()] = clean_slug
+        self._folder_to_slug = reverse
 
     def bind_switch_identification(self, identifier, *, revision=None) -> None:
-        """Use the service's shared catalogue/keys without storing either here."""
+        """Use ROMarr's shared Switch catalogue without storing it in the backend."""
         with self._snapshot_lock:
             self._switch_identifier = identifier
             self._switch_revision = revision
@@ -794,302 +1145,11 @@ class FolderLibrary:
                     self._switch_cache.popitem(last=False)
                 return value
         except (OSError, ValueError):
-            # The inventory survives a disappeared/unreadable file; the next
-            # scan can retry it. Do not cache failures or expose private paths.
             return "", None
 
-    def bind_catalog(self, catalog, source_id: str, config_revision: str) -> None:
-        """Opt this source into durable scan generations."""
-        self._catalog = catalog
-        self._source_id = str(source_id)
-        self._config_revision = str(config_revision)
-        catalog.register_source(self._source_id, "folder", self._source_id,
-                                self._config_revision)
-
-    @property
-    def durable_scan(self) -> bool:
-        return self._catalog is not None and bool(self._source_id)
-
-    def scan_status(self) -> dict:
-        if not self.durable_scan:
-            return {"status": "unmanaged", "complete": False, "count": 0}
-        return self._catalog.scan_status(self._source_id)
-
-    def scan_slice(self, seconds: float | None = None) -> dict:
-        """Advance a resumable directory walk for a bounded amount of time.
-
-        Each directory has a persisted name cursor and each emitted batch is
-        committed before that cursor advances. A restart can safely repeat the
-        current directory; item keys are idempotent and the last complete
-        generation remains authoritative until the new one is complete.
-        """
-        if not self.durable_scan:
-            return {"status": "unmanaged", "complete": False, "count": 0}
-        if not self._scan_lock.acquire(blocking=False):
-            return self.scan_status()
-        try:
-            import datetime
-            status = self.scan_status()
-            now = datetime.datetime.now(datetime.timezone.utc)
-            updated = status.get("updated_at") or status.get("finished_at") or ""
-            age = None
-            if updated:
-                try:
-                    stamp = datetime.datetime.fromisoformat(updated)
-                    if stamp.tzinfo is None:
-                        stamp = stamp.replace(tzinfo=datetime.timezone.utc)
-                    age = (now - stamp).total_seconds()
-                except ValueError:
-                    pass
-            if not self._force_scan:
-                if status.get("status") == "running":
-                    pass
-                elif status.get("status") in ("failed", "partial", "superseded") \
-                        and status.get("run_config_revision") == self._config_revision \
-                        and age is not None and age < 300:
-                    return status
-                elif status.get("active_current") and age is not None \
-                        and age < self.SCAN_TTL:
-                    return status
-            self._force_scan = False
-            if not self.reachable():
-                run_id = self._catalog.ensure_scan(self._source_id,
-                                                   self._config_revision)
-                self._catalog.finish_scan(
-                    run_id, complete=False,
-                    error="Configured folder root is unavailable; the previous complete generation was kept.")
-                return self.scan_status()
-            run_id = self._catalog.ensure_scan(self._source_id,
-                                               self._config_revision)
-            started = time.monotonic()
-            budget = max(0.1, min(float(seconds or self.SCAN_SLICE_SECONDS), 15.0))
-            visited_in_slice = 0
-            while time.monotonic() - started < budget:
-                work = self._catalog.next_scan_directory(run_id)
-                if work is None:
-                    self._catalog.finish_scan(run_id, complete=True)
-                    return self.scan_status()
-                relative = str(work["relative_path"] or "")
-                directory = self._root.joinpath(*relative.split("/")) if relative else self._root
-                try:
-                    if (relative and directory.is_symlink()) or not directory.is_dir():
-                        self._catalog.finish_scan_directory(
-                            run_id, relative, [], cursor_name=None, entry_count=0)
-                        continue
-                    with os.scandir(directory) as iterator:
-                        entries = sorted(iterator, key=lambda entry: entry.name)
-                except OSError as err:
-                    self._catalog.finish_scan(
-                        run_id, complete=False,
-                        error=f"Could not read a configured library directory ({err.__class__.__name__}); the previous complete generation was kept.")
-                    return self.scan_status()
-                if len(entries) > self.MAX_DIRECTORY_ENTRIES:
-                    self._catalog.finish_scan(
-                        run_id, complete=False,
-                        truncation_reason=(
-                            f"A directory exceeds the {self.MAX_DIRECTORY_ENTRIES:,}-entry safety limit; "
-                            "the previous complete generation was kept."))
-                    return self.scan_status()
-                cursor = str(work.get("cursor_name") or "")
-                remaining = [entry for entry in entries if entry.name > cursor]
-                selected = remaining[:self.SCAN_BATCH_ENTRIES]
-                next_cursor = (selected[-1].name if len(remaining) > len(selected)
-                               and selected else None)
-                try:
-                    games, children, skipped = self._scan_directory_entries(
-                        relative, selected, entries, run_id)
-                    self._catalog.record_scan_batch(
-                        run_id, self._source_id, games,
-                        visited_entries=len(selected), skipped_entries=skipped)
-                    self._catalog.finish_scan_directory(
-                        run_id, relative, children, cursor_name=next_cursor,
-                        entry_count=len(selected))
-                except FolderScanLimit as err:
-                    self._catalog.finish_scan(
-                        run_id, complete=False, truncation_reason=str(err))
-                    return self.scan_status()
-                except OSError as err:
-                    self._catalog.finish_scan(
-                        run_id, complete=False,
-                        error=f"Could not inspect a configured library item ({err.__class__.__name__}); the previous complete generation was kept.")
-                    return self.scan_status()
-                visited_in_slice += len(selected)
-                current = self.scan_status()
-                if int(current.get("visited_entries") or 0) >= self.MAX_SCAN:
-                    if self._catalog.next_scan_directory(run_id) is not None:
-                        self._catalog.finish_scan(
-                            run_id, complete=False,
-                            truncation_reason=(
-                                f"The configured scan safety limit of {self.MAX_SCAN:,} entries was reached; "
-                                "the previous complete generation was kept."))
-                    else:
-                        self._catalog.finish_scan(run_id, complete=True)
-                    return self.scan_status()
-                if visited_in_slice >= self.SCAN_BATCH_ENTRIES:
-                    break
-            work = self._catalog.next_scan_directory(run_id)
-            if work is None:
-                self._catalog.finish_scan(run_id, complete=True)
-            return self.scan_status()
-        finally:
-            self._scan_lock.release()
-
-    def _scan_directory_entries(self, relative: str, selected, all_entries,
-                                run_id: str):
-        from .catalog_store import stable_item_id
-        from .platforms import resolve
-
-        entries_by_name = {entry.name: entry for entry in all_entries}
-        referenced: dict[str, str] = {}
-        groups: dict[str, tuple[list[str], bool, list[str]]] = {}
-
-        def cue_tracks(entry) -> tuple[list[str], list[str]]:
-            try:
-                if entry.stat().st_size > 256_000:
-                    return [], [entry.name]
-                cue = Path(entry.path).read_text(
-                    encoding="utf-8-sig", errors="replace")
-            except OSError:
-                return [], [entry.name]
-            raw_members = re.findall(
-                r"(?im)^\s*FILE\s+\"([^\"]+)\"|^\s*FILE\s+([^\s]+)", cue)
-            members = [first or second for first, second in raw_members]
-            if not members:
-                return [], [entry.name]
-            missing = []
-            for member in members:
-                name = member.replace("\\", "/").strip()
-                candidate = entries_by_name.get(name) if "/" not in name else None
-                if (not name or candidate is None or candidate.is_symlink()
-                        or not candidate.is_file()):
-                    missing.append(name[:1024] or entry.name)
-            return [name.replace("\\", "/").strip() for name in members
-                    if name.replace("\\", "/").strip() and "/" not in name], missing
-
-        for entry in all_entries:
-            suffix = Path(entry.name).suffix.lower()
-            if suffix not in (".m3u", ".cue") or entry.is_symlink() or not entry.is_file():
-                continue
-            members = []
-            media_members = []
-            try:
-                if entry.stat().st_size > 256_000:
-                    continue
-                text = Path(entry.path).read_text(encoding="utf-8-sig", errors="replace")
-            except OSError:
-                continue
-            if suffix == ".m3u":
-                raw_members = [line.strip() for line in text.splitlines()
-                               if line.strip() and not line.lstrip().startswith("#")]
-            else:
-                raw_members = re.findall(
-                    r"(?im)^\s*FILE\s+\"([^\"]+)\"|^\s*FILE\s+([^\s]+)", text)
-                raw_members = [first or second for first, second in raw_members]
-            valid = bool(raw_members)
-            missing = []
-            for member in raw_members:
-                name = member.replace("\\", "/").strip()
-                # Media sets are grouped only when their members are sibling
-                # files. Nested or escaping paths remain visible as separate
-                # items instead of being guessed into a set.
-                if not name or "/" in name or name in (".", ".."):
-                    valid = False
-                    missing.append(name[:1024] or entry.name)
-                    continue
-                candidate = entries_by_name.get(name)
-                if candidate is None or candidate.is_symlink() or not candidate.is_file():
-                    valid = False
-                    missing.append(name[:1024])
-                    continue
-                nested_tracks = []
-                nested_missing = []
-                if Path(name).suffix.lower() == ".cue":
-                    nested_tracks, nested_missing = cue_tracks(candidate)
-                    if nested_missing:
-                        valid = False
-                        missing.extend(nested_missing)
-                members.append(name)
-                media_members.append(name)
-                if Path(name).suffix.lower() == ".cue" and not nested_missing:
-                    media_members.extend(nested_tracks)
-                    for track in nested_tracks:
-                        referenced.setdefault(track, entry.name)
-            if members or not valid:
-                groups[entry.name] = (media_members, valid, missing)
-                for name in members:
-                    referenced.setdefault(name, entry.name)
-
-        declared = resolve(self._config.scan_platform)
-        root_platform = declared or resolve(self._root.name)
-        exts = self._extensions()
-        games = []
-        children = []
-        skipped = 0
-        directory_count = self._catalog.scan_directory_count(run_id)
-        for entry in selected:
-            name = entry.name
-            if name.startswith(".") or name.startswith(".romarr-import-"):
-                skipped += 1
-                continue
-            if entry.is_symlink():
-                skipped += 1
-                continue
-            locator = f"{relative}/{name}" if relative else name
-            path = Path(entry.path)
-            if entry.is_dir(follow_symlinks=False):
-                rel_parts = locator.split("/")
-                platform = (declared or root_platform
-                            or (resolve(rel_parts[0]) if rel_parts else None))
-                if (platform and platform.directory_layout
-                        and all(self._layout_file(path, layout)
-                                for layout in platform.directory_layout)):
-                    games.append(self._folder_game(
-                        stable_item_id(self._source_id, locator), path, locator,
-                        platform, run_id, media_files=(), media_status="directory"))
-                elif directory_count + len(children) < self.MAX_DIRECTORIES:
-                    children.append(locator)
-                else:
-                    raise FolderScanLimit(
-                        f"The scan directory frontier exceeded the safety limit of "
-                        f"{self.MAX_DIRECTORIES:,}; the previous complete generation was kept.")
-                continue
-            if not entry.is_file(follow_symlinks=False):
-                skipped += 1
-                continue
-            suffix = path.suffix.lower()
-            rel_parts = locator.split("/")
-            platform = (declared or root_platform
-                        or (resolve(rel_parts[0]) if len(rel_parts) > 1 else None))
-            allowed = (set(platform.extensions) | set(self.ARCHIVES)
-                       if platform else exts)
-            if name in groups:
-                allowed.update((".cue", ".m3u"))
-            if suffix not in allowed:
-                skipped += 1
-                continue
-            owner = referenced.get(name)
-            if owner:
-                skipped += 1
-                continue
-            media_files: tuple[str, ...] = ()
-            media_status = "single"
-            media_missing: tuple[str, ...] = ()
-            if name in groups:
-                members, complete, missing = groups[name]
-                media_files = tuple(
-                    f"{relative}/{member}" if relative else member
-                    for member in members)
-                media_status = "complete" if complete else "incomplete"
-                media_missing = tuple(missing)
-            games.append(self._folder_game(
-                stable_item_id(self._source_id, locator), path, locator,
-                platform, run_id, media_files=media_files,
-                media_status=media_status, media_missing=media_missing))
-        return games, children, skipped
-
     def _folder_game(self, item_id: str, path: Path, locator: str,
-                     platform, run_id: str, *, media_files=(), media_status="",
-                     media_missing=()) -> dict:
+                     platform, run_id: str = "") -> dict:
+        """Create a folder-scan record, retaining Switch identity evidence."""
         switch_name, switch = self._switch_fields(path, platform)
         return {
             "id": item_id,
@@ -1100,27 +1160,18 @@ class FolderLibrary:
             "extension": path.suffix.lower() if path.is_file() else "",
             "path": str(path),
             "locator": locator,
-            "library_id": self._source_id,
-            "origin": "local",
-            "provenance": "local",
-            "media_files": list(media_files),
-            "media_status": media_status,
-            "media_missing": list(media_missing),
             "scan_generation": run_id,
         }
 
-    def _entries_as_games(self, rows: list[dict]) -> list[Game]:
-        allowed = {field.name for field in fields(Game)}
-        tuple_fields = {"genres", "regions", "franchises", "companies", "modes",
-                        "media_files", "media_missing"}
-        out = []
-        for row in rows:
-            value = {key: item for key, item in row.items() if key in allowed}
-            for key in tuple_fields:
-                if key in value and isinstance(value[key], list):
-                    value[key] = tuple(value[key])
-            out.append(Game(**value))
-        return out
+    def _resolve_folder_platform(self, folder: str) -> str:
+        """Map a folder name to its canonical platform slug using platform_folders overrides (#387)."""
+        clean = str(folder or "").strip()
+        if not clean:
+            return ""
+        mapped = self._folder_to_slug.get(clean.casefold())
+        if mapped:
+            return mapped
+        return clean
 
     @property
     def configured(self) -> bool:
@@ -1132,64 +1183,305 @@ class FolderLibrary:
         return Path(self._config.root)
 
     def _extensions(self) -> set[str]:
-        from .platforms import PLATFORMS
-        known = {ext for p in PLATFORMS for ext in p.extensions}
-        return known | set(self.ARCHIVES)
-
-    def _walk(self, limit: int):
-        """Bounded traversal; a complete folder dump is one library entry."""
-        from pathlib import Path
-        from .platforms import resolve
-        if not self.configured:
-            return
-        declared = resolve(self._config.scan_platform)
-        root_platform = declared or resolve(self._root.name)
-        exts = self._extensions()
-        seen = 0
-        visited = 0
-        for current, dirs, files in os.walk(self._root, followlinks=False):
-            if seen >= limit:
-                return
-            visited += 1
-            if visited > self.MAX_SCAN:
-                return
-            directory = Path(current)
-            dirs[:] = sorted(name for name in dirs
-                             if not (directory / name).is_symlink()
-                             and not name.startswith(".romarr-import-"))
-            relative = directory.relative_to(self._root)
-            # An explicit choice applies to the whole root. Otherwise a root
-            # named after a platform is a single-system library; only a mixed
-            # root such as /roms infers from the first directory below it.
-            platform = (declared or root_platform
-                        or (resolve(relative.parts[0]) if relative.parts else None))
-            if (platform and platform.directory_layout and len(relative.parts) >= 2
-                    and all(self._layout_file(directory, name)
-                            for name in platform.directory_layout)):
-                dirs[:] = []
-                seen += 1
-                yield directory
-                continue
-            allowed = set(platform.extensions) | set(self.ARCHIVES) if platform else exts
-            for name in sorted(files):
-                if seen >= limit:
-                    return
-                path = directory / name
-                if path.is_symlink() or not path.is_file() or path.suffix.lower() not in allowed:
-                    continue
-                seen += 1
-                yield path
+        return rom_file_extensions(self.ARCHIVES)
 
     @staticmethod
-    def _layout_file(directory, name):
-        path = directory
-        for part in name.split("/"):
-            path = next((child for child in path.iterdir()
-                         if child.name.casefold() == part.casefold()
-                         and not child.is_symlink()), None) if path.is_dir() else None
-            if path is None:
-                return False
-        return path.is_file()
+    def _fs_call(operation):
+        """Retry temporary nonblocking filesystem failures with a small budget."""
+        for attempt in range(3):
+            try:
+                return operation()
+            except BlockingIOError:
+                if attempt == 2:
+                    raise
+                time.sleep((0.05, 0.15)[attempt])
+
+    @staticmethod
+    def _directory_entries(directory):
+        """Stream one directory, resuming without duplicates after a busy share."""
+        seen = set()
+        for attempt in range(3):
+            try:
+                with os.scandir(directory) as entries:
+                    for entry in entries:
+                        if entry.name not in seen:
+                            seen.add(entry.name)
+                            yield entry
+                return
+            except BlockingIOError:
+                if attempt == 2:
+                    raise
+                time.sleep((0.05, 0.15)[attempt])
+
+    # Folders under `Contents/` that hold an emulator's own storage rather than
+    # games. A Switch release that bundles Yuzu or Ryujinx carries its NAND, and
+    # every file in `Contents/registered` is an .nca named by a content id --
+    # read as games they surface as hash titles under platforms called `00000000`.
+    NAND_CONTENT_DIRS = frozenset({"registered", "placehld"})
+
+    @classmethod
+    def _skipped_dir(cls, name: str, parent) -> bool:
+        """Hidden folders (ROMarr's own collection spool among them) and NAND stores."""
+        return name.startswith(".") or (name.lower() in cls.NAND_CONTENT_DIRS
+                                        and parent.name.lower() == "contents")
+
+    @staticmethod
+    def _under_platforms(folders: tuple[str, ...]) -> tuple[str, ...]:
+        """Folders from the platform down.
+
+        RomM's two layouts put a `roms` folder above or below the platform:
+        `roms/<platform>/<game>` and `<platform>/roms/<game>`. Either one is a
+        container, dropped when it is not itself the platform.
+        """
+        if len(folders) > 1 and folders[0] == "roms":
+            folders = folders[1:]
+        if len(folders) > 1 and folders[1] == "roms":
+            folders = folders[:1] + folders[2:]
+        return folders
+
+    @classmethod
+    def _platform_of(cls, parts: tuple[str, ...]) -> str:
+        """The platform folder under the root, however deep the file sits.
+
+        `snes/Game.smc` and `switch/Game/update/Game.nsp` are snes and switch,
+        not Game and update.
+        """
+        folders = cls._under_platforms(parts[:-1])
+        return folders[0] if folders else ""
+
+    @classmethod
+    def _is_game_dir(cls, folders: tuple[str, ...]) -> bool:
+        """Whether a folder, given relative to the root, holds one game.
+
+        A folder directly inside a platform folder is a game, the way RomM
+        reads `roms/<platform>/<game>/`: a Dreamcast GDI and its tracks, a
+        Switch base with its update and DLC, a DOS or Windows install. Read
+        file by file they surface as games called `track03` and `SETUP`.
+        `_is_collection` keeps a folder of separate cartridges file by file.
+        """
+        return len(cls._under_platforms(folders)) == 2
+
+    #: Files that say how to launch the rest of a game folder: a playlist or a
+    #: disc sheet. Without one, the largest file is the game.
+    LAUNCH_FILES = (".m3u", ".gdi", ".cue", ".ccd", ".mds")
+
+    #: A game folder stops being read past this many ROM-looking files; the
+    #: game is still listed from what was read. The largest seen is ~1,900.
+    GAME_FOLDER_MAX_FILES = 20_000
+
+    #: Cartridge dumps: one file is one whole game. A folder of several of
+    #: these with different titles is somebody's grouping -- `snes/USA/`,
+    #: `nes/Hacks/` -- not one game, so its files stay games of their own.
+    #: `.bin` is left out on purpose: it is a Genesis cartridge and also every
+    #: CD track and Xbox data file there is.
+    CARTRIDGE_ROMS = frozenset({
+        ".nes", ".fds", ".unf", ".sfc", ".smc", ".fig", ".swc", ".gb", ".gbc",
+        ".gba", ".n64", ".z64", ".v64", ".nds", ".3ds", ".md", ".gen", ".smd",
+        ".sms", ".gg", ".32x", ".sg", ".pce", ".sgx", ".a26", ".a52", ".a78",
+        ".lnx", ".j64", ".ngp", ".ngc", ".ws", ".wsc", ".vb", ".min", ".vec",
+    })
+
+    @staticmethod
+    def _bare_title(stem: str) -> str:
+        return re.sub(r"[\(\[][^\)\]]*[\)\]]", "", stem).strip().casefold()
+
+    #: Archives a cartridge set is usually kept in, one game per archive.
+    CARTRIDGE_ARCHIVES = frozenset({".zip", ".7z"})
+
+    def _is_collection(self, folder: Path, files: list[Path]) -> bool:
+        """Whether a folder groups separate cartridge games rather than holding one.
+
+        Under a cartridge platform, its own extensions (Genesis `.bin`) and
+        zipped cartridges count too. A disc or PC game folder holding several
+        archives or `.bin` tracks is still one game.
+        """
+        direct = [f for f in files if f.parent == folder]
+        if len(direct) < 2 or any(f.suffix.lower() in self.LAUNCH_FILES for f in files):
+            return False
+        cartridges = self.CARTRIDGE_ROMS
+        platform = resolve_platform(self._resolve_folder_platform(folder.parent.name))
+        if platform is not None and platform.media == CARTRIDGE:
+            cartridges = cartridges | self.CARTRIDGE_ARCHIVES | set(platform.extensions)
+        if not all(f.suffix.lower() in cartridges for f in direct):
+            return False
+        return len({self._bare_title(f.stem) for f in direct}) > 1
+
+    def _scan_dir(self, directory: Path, exts: set[str], failures: list):
+        """One directory's subfolders and ROM-looking files, as `(path, is_dir)`.
+
+        Hidden folders and NAND stores are left out. A read that fails is
+        recorded in `failures` rather than ending the scan.
+        """
+        try:
+            for entry in self._directory_entries(directory):
+                try:
+                    if self._fs_call(lambda: entry.is_dir(follow_symlinks=False)):
+                        if not self._skipped_dir(entry.name, directory):
+                            yield Path(entry.path), True
+                    elif (os.path.splitext(entry.name)[1].lower() in exts
+                          and self._fs_call(entry.is_file)):
+                        yield Path(entry.path), False
+                except OSError as err:
+                    failures.append(type(err).__name__)
+        except OSError as err:
+            failures.append(type(err).__name__)
+
+    def _game_files(self, folder: Path, exts: set[str], failures: list) -> list[Path]:
+        """Every ROM-looking file under one game folder, at any depth."""
+        files: list[Path] = []
+        pending = deque([folder])
+        while pending and len(files) < self.GAME_FOLDER_MAX_FILES:
+            for path, is_dir in self._scan_dir(pending.popleft(), exts, failures):
+                if is_dir:
+                    pending.append(path)
+                    continue
+                files.append(path)
+                if len(files) >= self.GAME_FOLDER_MAX_FILES:
+                    break
+        return files
+
+    def _launch_file(self, files: list[Path]) -> Path:
+        """The file that stands for a game folder: its playlist, else its largest."""
+        for ext in self.LAUNCH_FILES:
+            sheets = [f for f in files if f.suffix.lower() == ext]
+            if sheets:
+                return min(sheets, key=lambda f: (len(f.parts), str(f)))
+
+        def size(path: Path) -> int:
+            try:
+                return self._fs_call(lambda: path.stat().st_size)
+            except OSError:
+                return -1
+        return max(files, key=lambda f: (size(f), str(f)))
+
+    def _without_unpacked_archives(self, files: list[Path]) -> list[Path]:
+        """`files` minus archives that sit beside the ROM they unpacked to.
+
+        Twins are matched within one folder, so `nes/Contra.zip` and
+        `famicom/Contra.nes` are still two games.
+        """
+        unpacked = {(f.parent, f.stem.casefold()) for f in files
+                    if f.suffix.lower() not in self.ARCHIVES}
+        return [f for f in files if f.suffix.lower() not in self.ARCHIVES
+                or (f.parent, f.stem.casefold()) not in unpacked]
+
+    def _is_unpacked_archive(self, path: Path, unpacked: set[str]) -> bool:
+        """Whether this loose archive sits beside the ROM it was unpacked to.
+
+        `Game.zip` next to `Game.nes` is one game, not two. The archive is
+        left over from a download client or an in-library extraction, and
+        listing both put the same game on the Library page twice. An archive
+        with no unpacked twin is still a game (arcade sets ship as zips).
+        """
+        return (path.suffix.lower() in self.ARCHIVES
+                and path.stem.casefold() in unpacked)
+
+    def _games(self, exts: set[str], failures: list):
+        """Every `(game, launch file)` under the root, breadth-first and unsorted.
+
+        A loose ROM is its own launch file; a game folder is read whole and
+        stands for one game.
+        """
+        depth = len(self._root.parts)
+        pending = deque([self._root])
+        while pending:
+            # Loose ROMs stream as they are found, so a capped read still stops
+            # early; archives wait for the end of the directory, when it is
+            # known whether each one sits beside the ROM it unpacked to.
+            unpacked: set[str] = set()
+            archives: list[Path] = []
+            for path, is_dir in self._scan_dir(pending.popleft(), exts, failures):
+                if not is_dir:
+                    if path.suffix.lower() in self.ARCHIVES:
+                        archives.append(path)
+                        continue
+                    unpacked.add(path.stem.casefold())
+                    yield path, path
+                elif not self._is_game_dir(path.parts[depth:]):
+                    pending.append(path)
+                elif files := self._game_files(path, exts, failures):
+                    if self._is_collection(path, files):
+                        yield from ((f, f) for f in self._without_unpacked_archives(files))
+                    else:
+                        yield path, self._launch_file(files)
+            yield from ((a, a) for a in archives
+                        if not self._is_unpacked_archive(a, unpacked))
+
+    def _walk(self, limit: int):
+        """Stream up to `limit` games; raise on any folder that could not be read."""
+        if not self.configured or limit <= 0:
+            return
+        failures: list[str] = []
+        yield from islice(self._games(self._extensions(), failures), limit)
+        if failures:
+            raise FolderScanError(failures)
+
+    @staticmethod
+    def _title_of(game: Path, launch: Path, exts: set[str]) -> str:
+        """A loose ROM's stem, or a game folder's name.
+
+        A folder named the ES-DE way, `Cosmic Spacehead.dos`, loses that suffix;
+        `Shenmue (NA, Rev 1.003)` keeps its dots, since `.003)` is no extension.
+        """
+        if game == launch:
+            return game.stem
+        stem, ext = os.path.splitext(game.name)
+        return stem if stem and ext.lower() in exts else game.name
+
+    def iter_games(self, limit: int | None = None):
+        """Read a folder once for progressive refresh; propagate incomplete reads."""
+        depth = len(self._root.parts)
+        exts = self._extensions()
+        for game, launch in self._walk(self.MAX_SCAN if limit is None else limit):
+            raw_plat = self._platform_of(launch.parts[depth:])
+            root_platform = not raw_plat
+            if root_platform:
+                raw_plat = self._scan_platform or self._root.name
+            resolved = resolve_platform(self._resolve_folder_platform(raw_plat))
+            platform_slug = resolved.slug if resolved else self._resolve_folder_platform(raw_plat)
+            platform_name = resolved.name if root_platform and resolved else raw_plat
+            switch_name, switch = self._switch_fields(launch, resolved)
+            yield Game(id=str(game), name=switch_name or self._title_of(game, launch, exts),
+                       platform=platform_name,
+                       platform_slug=platform_slug,
+                       switch=switch,
+                       extension=launch.suffix.lower(),
+                       file_name=launch.name, local_path=str(launch),
+                       locator=game.relative_to(self._root).as_posix())
+
+    def scan_slice(self, seconds: float = 1.5) -> int:
+        """Refresh a bounded snapshot; folder libraries have no remote scan job."""
+        del seconds  # filesystem walks are already capped by MAX_SCAN
+        rows = list(self.iter_games(limit=self.MAX_SCAN))
+        with self._snapshot_lock:
+            self._snap = rows
+            self._snap_ts = time.monotonic()
+        return len(rows)
+
+    # Past this many top-level folders the check stops being cheap, and the
+    # library is read in full instead.
+    FINGERPRINT_DIRS = 5_000
+
+    def fingerprint(self) -> tuple | None:
+        """The root's and each top-level folder's modification time.
+
+        Adding, removing or renaming a file changes its directory's mtime, and
+        every frontend layout puts ROMs one level under the root, so this sees
+        an import without listing a single platform folder. A change deeper
+        than that waits for the periodic full read.
+        """
+        if not self.configured:
+            return None
+        root = self._root
+        marks = [("", self._fs_call(lambda: root.stat().st_mtime_ns))]
+        for entry in self._directory_entries(root):
+            if not self._fs_call(lambda: entry.is_dir(follow_symlinks=False)):
+                continue
+            if len(marks) > self.FINGERPRINT_DIRS:
+                return None
+            marks.append((entry.name, self._fs_call(
+                lambda: entry.stat(follow_symlinks=False).st_mtime_ns)))
+        return tuple(sorted(marks))
 
     def reachable(self) -> bool:
         """Whether the directory is there. Cheap, because a page waits on it."""
@@ -1219,57 +1511,41 @@ class FolderLibrary:
                             err.__class__.__name__)
                 if self._snap is None:
                     self._snap = []
+                if (isinstance(err, FolderScanError)
+                        and set(err.folder_failures) == {"FileNotFoundError"}
+                        and not self._root.exists()):
+                    # A missing configured root can be created after startup.
+                    # Do not cache that empty result for the full snapshot TTL.
+                    self._snap_ts = 0.0
+                    return self._snap
             self._snap_ts = time.monotonic()
             return self._snap
 
     def count(self) -> int:
-        if self.durable_scan:
-            return int(self.scan_status().get("count") or 0)
+        """Count bounded readable games; expose incomplete reads as failures."""
         try:
-            return len(self._snapshot())
-        except OSError as err:
-            log.warning("folder library count failed: %s", err.__class__.__name__)
-            return 0
+            return sum(1 for _ in self._walk(self.MAX_SCAN))
+        except FolderScanError as err:
+            if set(err.folder_failures) == {"FileNotFoundError"} and not self._root.exists():
+                return 0
+            raise
 
     def games(self, limit: int = 60, offset: int = 0,
               timeout: int | None = None) -> list[Game]:
-        """One game per ROM file.
+        """One game per loose ROM file, and one per game folder.
 
-        The platform is the containing directory, because that is the layout
+        The platform is the folder under the root, because that is the layout
         every one of these frontends imposes -- and it is the same layout the
         importer writes, so a ROM filed by ROMarr lands where it will be found.
         """
-        if self.durable_scan:
-            return self._entries_as_games(self._catalog.scan_page(
-                self._source_id, limit=limit, offset=offset))
-        out: list[Game] = []
+        from itertools import islice
+
         try:
-            from .platforms import resolve
-            declared = resolve(self._config.scan_platform)
-            root_platform = declared or resolve(self._root.name)
-            for path in self._snapshot()[offset:offset + limit]:
-                relative = path.relative_to(self._root)
-                inferred = (declared or root_platform
-                            or (resolve(relative.parts[0]) if relative.parts else None))
-                fallback = (relative.parts[0] if relative.parts
-                            else self._root.name)
-                display_platform = (inferred.name
-                                   if inferred and (declared or root_platform)
-                                   else fallback)
-                switch_name, switch = self._switch_fields(path, inferred)
-                out.append(Game(
-                    id=str(path),
-                    name=switch_name or (path.name if path.is_dir() else path.stem),
-                    switch=switch,
-                    platform=display_platform,
-                    # Free here, where every other backend has to be asked
-                    # for it: the walk is over real files.
-                    extension=path.suffix.lower(),
-                    platform_slug=inferred.slug if inferred else "",
-                ))
-        except OSError as err:
-            log.warning("folder library read failed: %s", err.__class__.__name__)
-        return out
+            return list(islice(self.iter_games(limit=offset + limit), offset, offset + limit))
+        except FolderScanError as err:
+            if set(err.folder_failures) == {"FileNotFoundError"} and not self._root.exists():
+                return []
+            raise
 
     def rescan(self, platform_slug: str | None = None) -> bool:
         """Drop the snapshot so a just-imported file is in the next walk.
@@ -1279,7 +1555,7 @@ class FolderLibrary:
         """
         with self._snapshot_lock:
             self._switch_cache.clear()
-        if self.durable_scan:
+        if getattr(self, "durable_scan", False):
             self._catalog.invalidate_scan(self._source_id)
             self._force_scan = True
         with self._snapshot_lock:
@@ -1301,6 +1577,53 @@ class GameyfinLibrary(FolderLibrary):
     """
 
     name = "Gameyfin"
+
+
+class GameVaultLibrary(FolderLibrary):
+    """GameVault, which watches its ``/files`` volume and indexes what lands.
+
+    Like Gameyfin, the folder is the integration; ROMarr also renames each
+    imported file to GameVault's naming convention (see gamevault.py).
+    """
+
+    name = "GameVault"
+
+
+class RetroBatLibrary(FolderLibrary):
+    """A local or mounted RetroBat roms directory."""
+
+    name = "RetroBat"
+
+
+# ROMarr slugs that differ from RetroBat's es_systems.cfg system names.
+RETROBAT_FOLDERS = {
+    "amiga": "amiga500",
+    "amiga-cd32": "amigacd32",
+    "acpc": "amstradcpc",
+    "atari-st": "atarist",
+    "atari8bit": "atari800",
+    "cpet": "pet",
+    "dc": "dreamcast",
+    "genesis-slash-megadrive": "megadrive",
+    "neo-geo-cd": "neogeocd",
+    "neo-geo-pocket": "ngp",
+    "neo-geo-pocket-color": "ngpc",
+    "ngc": "gamecube",
+    "pc-fx": "pcfx",
+    "philips-cd-i": "cdi",
+    "sega32": "sega32x",
+    "pc-8800-series": "pc88",
+    "pc-9800-series": "pc98",
+    "sharp-x68000": "x68000",
+    "sinclair-zx81": "zx81",
+    "sms": "mastersystem",
+    "turbografx16--1": "pcengine",
+    "turbografx-16-slash-pc-engine-cd": "pcenginecd",
+    "vic-20": "vic20",
+    "win": "windows",
+    "wonderswan-color": "wonderswancolor",
+    "zxs": "zxspectrum",
+}
 
 
 # ------------------------------------------------------- many servers, one arr --
@@ -1335,9 +1658,36 @@ _COMMON_LIBRARY_FIELDS = [
            help="RomM's Structure A or B, for this server. Empty follows the "
                 "Media Management default."),
     _FIELD("is_default", "Default", "bool", False,
-           help="Requests with no matching platform rule are filed here"),
+           help="Every platform without its own rule is filed here. Tick it "
+                "on the library that should get everything else."),
     _FIELD("platforms", "Platforms", "list",
-           help="Route only these platforms here. Empty means any platform."),
+           help="Platforms that always go to this library. Every other "
+                "platform goes to the library marked Default, or to the first "
+                "enabled library when none is marked. So left empty, this "
+                "library gets nothing unless it is that fallback library."),
+]
+
+#: Box art and metadata on disk for a folder an EmulationStation frontend
+#: reads (#542). Off unless chosen: a frontend's media folder is somewhere
+#: people curate by hand, and nothing should appear in it unasked.
+_SCRAPE_FIELDS = [
+    _FIELD("scrape_media", "Scrape media", "select", "",
+           options=[["", "Off"],
+                    ["es-de", "ES-DE: downloaded_media and gamelists folders"],
+                    ["legacy", "EmulationStation, RetroBat or Batocera: images folder and gamelist.xml beside the ROMs"]],
+           help="After an import, save the cover from your metadata provider "
+                "(Settings, Metadata) where the frontend looks, and fill in "
+                "gamelist.xml. Existing media and gamelist fields are never "
+                "replaced. Scrape media on the Libraries page does the files "
+                "already there."),
+    _FIELD("scrape_screenshots", "Also screenshots", "bool", False,
+           help="ScreenScraper only. Each one is another download."),
+    _FIELD("scrape_marquees", "Also marquees (wheel logos)", "bool", False,
+           help="ScreenScraper only."),
+    _FIELD("media_path", "ES-DE media folder",
+           help="ES-DE's downloaded_media folder as ROMarr sees it. Empty uses "
+                "downloaded_media inside the library path; gamelists go in the "
+                "gamelists folder beside it."),
 ]
 
 LIBRARY_TYPES = {
@@ -1345,6 +1695,11 @@ LIBRARY_TYPES = {
         "label": "RomM",
         "default_port": 8080,
         "fields": _COMMON_LIBRARY_FIELDS + [
+            _FIELD("public_url", "Browser URL",
+                   help="The address you open RomM at, e.g. https://romm.example.com. "
+                        "Open in RomM links use it; the URL above stays the address "
+                        "ROMarr connects to. Set it when RomM signs in through OIDC: "
+                        "a login started on the LAN address cannot finish on the public one."),
             _FIELD("username", "Username"),
             _FIELD("password", "Password", "secret"),
             _FIELD("api_key", "API Token", "secret"),
@@ -1366,16 +1721,48 @@ LIBRARY_TYPES = {
             _FIELD("api_key", "API Key", "secret"),
         ],
     },
+    "jellyemu": {
+        "label": "Jellyfin / JellyEmu",
+        "default_port": 8096,
+        "fields": _COMMON_LIBRARY_FIELDS + [
+            _FIELD("public_url", "Browser URL",
+                   help="Public Jellyfin URL used for Play in JellyEmu deep links (optional)."),
+            _FIELD("api_key", "Jellyfin API Key", "secret",
+                   help="Create in Jellyfin Dashboard -> API Keys"),
+            _FIELD("library_id", "Games Library ID",
+                   help="Optional Jellyfin ParentId to scope scans & listing to your Games library only"),
+        ],
+    },
     "folder": {
         "label": "Folder",
         "default_port": 0,
         # No URL and no credentials: there is no server. Offering an address
         # field would invite somebody to fill it in and then wonder why nothing
         # connects.
-        "fields": [f for f in _COMMON_LIBRARY_FIELDS if f["name"] != "url"] + [
+        "fields": [f for f in _COMMON_LIBRARY_FIELDS if f["name"] != "url"] + _SCRAPE_FIELDS + [
             _FIELD("scan_platform", "System in this folder",
-                   help="Optional canonical slug or platform name for a single-system root, such as psx or PlayStation. Leave empty to infer a system root from its folder name or a mixed root from its platform subfolders. This affects scanning only; import routing stays in Platforms."),
+                   help="Optional platform name or slug for a single-system root."),
         ],
+    },
+    "retrobat": {
+        "label": "RetroBat",
+        "default_port": 0,
+        "fields": [f if f["name"] != "path" else
+                   {**f, "help": "RetroBat's roms folder as ROMarr sees it. "
+                                 "Update the gamelist in RetroBat after importing."}
+                   for f in _COMMON_LIBRARY_FIELDS if f["name"] not in ("url", "layout")]
+                  + [f for f in _SCRAPE_FIELDS if f["name"] != "media_path"],
+    },
+    "gamevault": {
+        "label": "GameVault",
+        "default_port": 0,
+        # GameVault watches its /files volume itself, so the path is the
+        # integration. It indexes PC games only, so route PC platforms here.
+        "fields": [f if f["name"] != "path" else
+                   {**f, "help": "GameVault's /files volume as ROMarr sees it. GameVault "
+                                 "indexes PC games only, so set Platforms to win or linux; "
+                                 "imported files are renamed to Title (vX) (Year)"}
+                   for f in _COMMON_LIBRARY_FIELDS if f["name"] != "url"],
     },
     "gameyfin": {
         "label": "Gameyfin",
@@ -1391,7 +1778,152 @@ LIBRARY_TYPES = {
                    help="Optional canonical slug or platform name for a single-system root, such as psx or PlayStation. Leave empty to infer a system root from its folder name or a mixed root from its platform subfolders."),
         ],
     },
+    "komga": {
+        "label": "Komga (Books, Comics & Manuals)",
+        "default_port": 25600,
+        "companion": True,
+        "fields": [
+            _FIELD("url", "URL", help="Internal or LAN Komga URL, e.g. http://192.168.0.97:25600"),
+            _FIELD("public_url", "Browser URL", help="Public Komga URL for pop-out links, e.g. https://comics.example.com"),
+            _FIELD("api_key", "Komga API Key", "secret", help="Create in Komga Account Settings -> API Keys (sent as X-API-Key)"),
+            _FIELD("username", "Email (optional)", help="Optional Basic Auth email if not using an API key"),
+            _FIELD("password", "Password (optional)", "secret"),
+        ],
+    },
+    "kavita": {
+        "label": "Kavita (Books, Comics & Guides)",
+        "default_port": 5000,
+        "companion": True,
+        "fields": [
+            _FIELD("url", "URL", help="Internal or LAN Kavita URL, e.g. http://192.168.0.50:5000"),
+            _FIELD("public_url", "Browser URL", help="Public Kavita URL (optional)"),
+            _FIELD("api_key", "API Key", "secret", help="Kavita OPDS / API key"),
+        ],
+    },
+    "plex": {
+        "label": "Plex (Game Soundtracks & Music)",
+        "default_port": 32400,
+        "companion": True,
+        "fields": [
+            _FIELD("url", "URL", help="Internal or LAN Plex URL, e.g. http://192.168.0.95:32400"),
+            _FIELD("public_url", "Browser URL", help="Public Plex URL (optional)"),
+            _FIELD("api_key", "Plex Token", "secret", help="X-Plex-Token for music & soundtrack library access"),
+            _FIELD("library_id", "Music Library Section Key (optional)", help="Optional Plex section key to scope Music browsing"),
+        ],
+    },
+    "navidrome": {
+        "label": "Navidrome / Subsonic (Music)",
+        "default_port": 4533,
+        "companion": True,
+        "fields": [
+            _FIELD("url", "URL", help="Navidrome or Subsonic server URL"),
+            _FIELD("public_url", "Browser URL", help="Public URL (optional)"),
+            _FIELD("username", "Username"),
+            _FIELD("password", "Password", "secret"),
+            _FIELD("api_key", "API Token (optional)", "secret"),
+        ],
+    },
+    "ggrequestz": {
+        "label": "GG Requestz (Game Requests)",
+        "default_port": 3000,
+        "companion": True,
+        "fields": [
+            _FIELD("url", "URL", help="Internal or LAN GG Requestz URL, e.g. http://192.168.0.181:3000"),
+            _FIELD("public_url", "Browser URL", help="Public GG Requestz URL, e.g. https://gamereq.example.com"),
+            _FIELD("username", "Username or Email (optional)", help="Optional GG Requestz basic-auth account for automatic shell sign-in"),
+            _FIELD("password", "Password (optional)", "secret"),
+            _FIELD("api_key", "API Key (optional)", "secret"),
+        ],
+    },
+    "webapp": {
+        "label": "Custom Web Shell",
+        "default_port": 80,
+        "companion": True,
+        "fields": [
+            _FIELD("url", "URL", help="Any self-hosted web frontend (Audiobookshelf, Calibre-Web, Stump, etc.)"),
+            _FIELD("public_url", "Browser URL", help="Public URL (optional)"),
+            _FIELD("api_key", "API Key / Token (optional)", "secret"),
+            _FIELD("username", "Username (optional)"),
+            _FIELD("password", "Password (optional)", "secret"),
+        ],
+    },
 }
+
+COMPANION_LIBRARY_TYPES = frozenset({
+    k for k, spec in LIBRARY_TYPES.items() if spec.get("companion")
+})
+
+
+@dataclass(frozen=True)
+class CompanionShellConfig:
+    kind: str
+    base_url: str
+    api_key: str = ""
+    username: str = ""
+    password: str = ""
+    public_url: str = ""
+    library_id: str = ""
+
+
+class CompanionShellLibrary:
+    """Companion media or web-shell server (Komga, Plex, Kavita, GG Requestz, etc.).
+
+    Implements the Library protocol so Settings -> Libraries can test and manage
+    it alongside game libraries, while keeping ROM counts and ROM routing untouched.
+    """
+
+    BACKGROUND_TIMEOUT: int = 15
+
+    def __init__(self, config: CompanionShellConfig,
+                 session: requests.Session | None = None):
+        self._config = config
+        self._session = session or requests.Session()
+
+    @property
+    def name(self) -> str:
+        return self._config.kind or "companion"
+
+    def configured(self) -> bool:
+        return bool(self._config.base_url.strip())
+
+    def reachable(self) -> bool:
+        if not self.configured():
+            return False
+        base = self._config.base_url.rstrip("/")
+        kind = self._config.kind.lower()
+        headers: dict[str, str] = {"Accept": "application/json, text/html"}
+        auth = None
+        if self._config.api_key:
+            if kind == "plex":
+                headers["X-Plex-Token"] = self._config.api_key
+            elif kind == "komga":
+                headers["X-API-Key"] = self._config.api_key
+            else:
+                headers["X-Api-Key"] = self._config.api_key
+                headers["Authorization"] = f"Bearer {self._config.api_key}"
+        elif self._config.username and self._config.password:
+            auth = (self._config.username, self._config.password)
+        probe = base
+        if kind == "komga" and (self._config.api_key or auth):
+            probe = f"{base}/api/v1/libraries"
+        elif kind == "plex" and self._config.api_key:
+            probe = f"{base}/library/sections"
+        try:
+            r = self._session.get(probe, headers=headers, auth=auth, timeout=6, allow_redirects=True)
+            return r.status_code < 500
+        except requests.RequestException:
+            return False
+
+    def count(self) -> int:
+        return 0
+
+    def games(self, limit: int = 60, offset: int = 0,
+              platform_slug: str | None = None,
+              timeout: int | None = None) -> list[Game]:
+        return []
+
+    def rescan(self, platform_slug: str | None = None) -> bool:
+        return False
 
 
 # --------------------------------------------------- out-of-tree backends --
@@ -1506,21 +2038,41 @@ def redact_library(cfg: dict) -> dict:
     }
 
 
+def library_credential_origin(value: object) -> tuple[str, str, int] | None:
+    """Identify the HTTP origin eligible to reuse stored library credentials."""
+    try:
+        raw = str(value or "").strip()
+        if "\\" in raw or any(ord(char) < 33 or ord(char) == 127 for char in raw):
+            return None
+        url = urlsplit(raw)
+        if (url.scheme not in ("http", "https") or not url.hostname or "%" in url.netloc
+                or url.username is not None or url.password is not None):
+            return None
+        port = url.port
+        if port == 0:
+            return None
+        return url.scheme, url.hostname, port if port is not None else (443 if url.scheme == "https" else 80)
+    except ValueError:
+        return None
+
+
 def merge_library_secrets(new: dict, old: dict | None) -> dict:
-    """Keep the stored secret when the form sends back the placeholder."""
-    if not old:
-        return new
-    spec = LIBRARY_TYPES.get(str(new.get("type") or "").lower(), {})
+    """Reuse masked values only for the same backend type and credential origin."""
+    kind = str(new.get("type") or "").strip().lower()
+    origin = library_credential_origin(new.get("url"))
+    retain = (old is not None and str(old.get("type") or "").strip().lower() == kind
+              and origin is not None and library_credential_origin(old.get("url")) == origin)
+    spec = LIBRARY_TYPES.get(kind, {})
     for field in spec.get("fields", []):
         if field["type"] != "secret":
             continue
         name = field["name"]
         if new.get(name) in (SECRET_PLACEHOLDER, "", None):
-            new[name] = old.get(name, "")
+            new[name] = (old or {}).get(name, "") if retain else ""
     return new
 
 
-def build_library_from_config(cfg: dict):
+def build_library_from_config(cfg: dict, *, platform_folders: dict[str, str] | None = None):
     """Construct one backend from a stored library entry.
 
     Returns None for an unknown kind rather than raising: one bad row in the
@@ -1535,21 +2087,49 @@ def build_library_from_config(cfg: dict):
     key = cfg.get("api_key", "")
     user = cfg.get("username", "")
     pw = cfg.get("password", "")
+    folders: dict[str, str] = {}
+    for source in (platform_folders, cfg.get("platform_folders")):
+        if isinstance(source, dict):
+            for slug, folder in source.items():
+                clean_slug = str(slug or "").strip().lower()
+                clean_folder = str(folder or "").strip()
+                if clean_slug and clean_folder:
+                    folders[clean_slug] = clean_folder
 
     if kind == "gaseous":
         return GaseousLibrary(GaseousConfig(base_url=url, api_key=key,
                                             username=user, password=pw))
     if kind == "retrom":
         return RetromLibrary(RetromConfig(base_url=url, api_key=key))
+    if kind == "jellyemu":
+        return JellyEmuLibrary(JellyEmuConfig(
+            base_url=url,
+            api_key=key,
+            library_id=str(cfg.get("library_id") or ""),
+            public_url=str(cfg.get("public_url") or ""),
+        ))
     if kind == "folder":
-        return FolderLibrary(FolderConfig(root=cfg.get("path", ""),
-                                          scan_platform=cfg.get("scan_platform", "")))
+        return FolderLibrary(FolderConfig(root=cfg.get("path", ""), platform_folders=folders))
+    if kind == "retrobat":
+        return RetroBatLibrary(FolderConfig(root=cfg.get("path", ""), platform_folders=folders))
     if kind == "gameyfin":
-        return GameyfinLibrary(FolderConfig(root=cfg.get("path", ""),
+        return GameyfinLibrary(FolderConfig(root=cfg.get("path", ""), platform_folders=folders,
                                             scan_platform=cfg.get("scan_platform", "")))
+    if kind == "gamevault":
+        return GameVaultLibrary(FolderConfig(root=cfg.get("path", ""), platform_folders=folders))
     if kind == "romm":
         return Romm(RommConfig(base_url=url, username=user, password=pw,
                                api_token=key))
+    if kind in COMPANION_LIBRARY_TYPES:
+        return CompanionShellLibrary(CompanionShellConfig(
+            kind=kind,
+            base_url=url,
+            api_key=key,
+            username=user,
+            password=pw,
+            public_url=str(cfg.get("public_url") or ""),
+            library_id=str(cfg.get("library_id") or ""),
+        ))
     # A registered driver is consulted after the built-ins, never before, so
     # no out-of-tree file can take over a shipped backend.
     builder = _REGISTERED.get(kind)
@@ -1573,7 +2153,11 @@ def route_library(configs: list[dict], platform_slug: str) -> dict | None:
     than none: an install with exactly one library must not have to know that
     "default" was a box it needed to tick.
     """
-    enabled = [c for c in configs if c.get("enable", True)]
+    enabled = [
+        c for c in configs
+        if c.get("enable", True)
+        and str(c.get("type") or "").strip().lower() not in COMPANION_LIBRARY_TYPES
+    ]
     if not enabled:
         return None
     if platform_slug:

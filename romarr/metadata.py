@@ -53,13 +53,17 @@ class GameInfo:
     genres: tuple[str, ...] = ()
     cover_url: str = ""
     source: str = ""
-    #: Provider-scoped identity for reusing a catalog match across exports.
-    provider_id: str = ""
+    developer: str = ""
+    #: Extra media a folder frontend can show (#542). Only ScreenScraper
+    #: supplies them; every other provider leaves them empty.
+    screenshot_url: str = ""
+    marquee_url: str = ""
     #: How the lookup key was arrived at. Kept because "we matched a DAT name"
     #: and "we guessed from the filename" deserve different amounts of trust,
     #: and a UI that shows metadata without saying which is inviting somebody
     #: to believe the wrong cover.
     matched_by: str = ""
+    source_url: str = ""
 
     @property
     def found(self) -> bool:
@@ -128,6 +132,22 @@ def lookup_key(verification=None, filename: str = "") -> tuple[str, str]:
             return title, "dat"
     cleaned = clean_title(filename)
     return cleaned, "filename" if cleaned else ""
+
+
+def lookup_context(verification=None, filename: str = "", platform: str = "") -> dict:
+    """What a hash-aware provider may use: a verified dump's hashes, the
+    file's name and the platform. Hashes are only passed for a verified
+    match, because an unverified file's DAT entry is not its own."""
+    context = {"filename": str(filename or ""), "platform": str(platform or "")}
+    rom = getattr(verification, "rom", None)
+    if getattr(verification, "status", "") == "verified" and rom is not None:
+        for key in ("crc", "md5", "sha1"):
+            value = str(getattr(rom, key, "") or "")
+            if value:
+                context[key] = value
+        if not context["filename"] and getattr(rom, "name", ""):
+            context["filename"] = str(rom.name)
+    return context
 
 
 # --- providers --------------------------------------------------------------
@@ -337,6 +357,10 @@ def igdb_query(cfg: dict, endpoint: str, body: str, *, strict: bool = False) -> 
     The body is IGDB's own query language, not JSON. Posting JSON here earns
     a 400 that reads like a field error and sends people looking in entirely
     the wrong place.
+
+    With `strict`, a failure raises RuntimeError instead of reading as an empty
+    answer, for callers (the Add New lookup) that must say "IGDB did not
+    answer" rather than "no games found".
     """
     client_id = str(cfg.get("client_id") or "")
     secret = str(cfg.get("token") or "")
@@ -362,33 +386,27 @@ def igdb_query(cfg: dict, endpoint: str, body: str, *, strict: bool = False) -> 
     for attempt in (1, 2):
         _igdb_wait()
         try:
-            response = requests.post(
-                f"{IGDB_API}/{endpoint}",
-                data=body.encode("utf-8"),
-                headers={"Client-ID": client_id,
-                         "Authorization": f"Bearer {bearer}",
-                         "Accept": "application/json"},
-                timeout=TIMEOUT,
-                allow_redirects=False,
-            )
-            if response.status_code == 401 and attempt == 1:
-                bearer = _igdb_bearer(client_id, secret, refresh=True)
+            with urllib.request.urlopen(request, timeout=TIMEOUT) as response:
+                rows = json.loads(response.read().decode("utf-8"))
+            return rows if isinstance(rows, list) else []
+        except urllib.error.HTTPError as exc:
+            # Sixty days outlives most processes but not all of them, and
+            # Twitch can revoke early. One forced refresh, then it is a real
+            # failure rather than a loop.
+            if exc.code == 401 and attempt == 1:
+                try:
+                    bearer = _igdb_bearer(client_id, secret, refresh=True)
+                except Exception:
+                    if strict:
+                        raise RuntimeError("IGDB authentication failed") from None
+                    return []
                 continue
-            if response.status_code >= 400:
-                log.warning("IGDB %s rejected: HTTP %s",
-                            endpoint, response.status_code)
-                if strict:
-                    raise RuntimeError(
-                        f"IGDB request failed with HTTP {response.status_code}")
-                return []
-            rows = response.json()
-            if isinstance(rows, list):
-                return rows
+            log.warning("IGDB %s rejected: HTTP %s", endpoint, exc.code)
             if strict:
-                raise RuntimeError("IGDB returned an invalid catalog response")
+                raise RuntimeError(f"IGDB request failed with HTTP {exc.code}") from None
             return []
-        except (requests.RequestException, ValueError) as exc:
-            log.warning("IGDB %s failed: %s", endpoint, type(exc).__name__)
+        except Exception as exc:
+            log.warning("IGDB %s failed: %s", endpoint, exc)
             if strict:
                 raise RuntimeError("IGDB request failed") from None
             return []
@@ -443,137 +461,132 @@ def _igdb_shelf_row(row: dict) -> dict:
     }
 
 
+#: What the Add New lookup asks IGDB for: enough to draw a card and to offer
+#: each platform the game exists on.
+IGDB_CATALOG_FIELDS = (
+    "fields id,name,summary,first_release_date,total_rating,cover.url,"
+    "platforms.id,platforms.name,genres.name;"
+)
+
+
 def igdb_catalog_config(providers: list[dict]) -> dict | None:
-    """Return the configured IGDB credentials for SeerrNG catalog calls."""
+    """The configured IGDB credentials, or None when there are none."""
     return next((cfg for cfg in providers
                  if str(cfg.get("type") or "").lower() == "igdb"
+                 and cfg.get("enable", True)
                  and cfg.get("client_id") and cfg.get("token")), None)
 
 
 def igdb_catalog_row(row: dict) -> dict:
-    """Map one IGDB result to the shared SeerrNG game identity shape."""
-    data = _igdb_shelf_row(row)
-    game_id = data["igdb_id"]
-    companies = row.get("involved_companies") or []
+    """Map one IGDB search result to the shape the lookup endpoint serves."""
+    stamp = row.get("first_release_date")
+    released = ""
+    if stamp:
+        released = datetime.datetime.fromtimestamp(
+            float(stamp), datetime.timezone.utc).date().isoformat()
+    platforms = row.get("platforms") or []
     return {
-        "id": f"igdb-{game_id}",
-        "igdbId": game_id,
-        "title": data["title"],
-        "summary": data["summary"],
+        "igdbId": int(row.get("id") or 0),
+        "title": str(row.get("name") or ""),
+        "summary": str(row.get("summary") or ""),
         "coverUrl": igdb_cover((row.get("cover") or {}).get("url") or ""),
-        "releaseDate": data["released"],
-        "platforms": data["platforms"],
-        "platformOptions": data["platform_options"],
-        "genres": data["genres"],
-        "rating": min(100.0, max(0.0, float(row.get("total_rating") or 0.0))),
-        "publishers": [str(item.get("company", {}).get("name") or "")
-                       for item in companies
-                       if item.get("publisher") and item.get("company", {}).get("name")],
-        "developers": [str(item.get("company", {}).get("name") or "")
-                       for item in companies
-                       if item.get("developer") and item.get("company", {}).get("name")],
-        "screenshots": [igdb_cover(item.get("url") or "", "t_screenshot_big")
-                        for item in (row.get("screenshots") or [])
-                        if item.get("url")],
-        "videos": [{"name": str(item.get("name") or "")[:120],
-                    "videoId": str(item.get("video_id") or "")}
-                   for item in (row.get("videos") or [])
-                   if item.get("video_id")],
+        "releaseDate": released,
+        "platforms": [str(p.get("name") or "") for p in platforms if p.get("name")],
+        "platformOptions": [{"id": int(p["id"]), "name": str(p.get("name") or "")}
+                            for p in platforms if p.get("id") and p.get("name")],
+        "genres": [str(g.get("name") or "")
+                   for g in (row.get("genres") or []) if g.get("name")],
     }
 
 
+def _exact_platform_release_date(row: dict) -> tuple[str, str] | None:
+    """Return one fully specified IGDB date and its region, if present."""
+    year, month, day = row.get("y"), row.get("m"), row.get("d")
+    if any(not isinstance(value, int) or isinstance(value, bool)
+           for value in (year, month, day)):
+        return None
+    try:
+        released = datetime.date(year, month, day)
+    except (TypeError, ValueError, OverflowError):
+        return None
+    region = row.get("release_region")
+    region_name = str(region.get("region") or "") if isinstance(region, dict) else ""
+    return released.isoformat(), region_name.casefold()
+
+
+def igdb_catalog_game(cfg: dict, igdb_id: int,
+                      platform_id: int | None = None) -> dict | None:
+    """Fetch one catalog title and optionally its release date on a platform."""
+    if platform_id is None:
+        rows = igdb_query(
+            cfg, "games",
+            f"{IGDB_CATALOG_DETAIL_FIELDS} where id = {int(igdb_id)} "
+            f"& {IGDB_CATALOG_GAMES}; limit 1;", strict=True)
+        return igdb_catalog_row(rows[0]) if rows else None
+    if (not isinstance(platform_id, int) or isinstance(platform_id, bool)
+            or not 1 <= platform_id <= 1_000_000):
+        raise ValueError("invalid IGDB platform ID")
+    query = (
+        'query games "SeerrNG Game" {'
+        f"{IGDB_CATALOG_DETAIL_FIELDS} where id = {int(igdb_id)} "
+        f"& {IGDB_CATALOG_GAMES}; limit 1;"
+        '}; query release_dates "Platform Release Dates" {'
+        "fields d,m,y,release_region.region; "
+        f"where game = {int(igdb_id)} & platform = {platform_id} "
+        "& d != null & m != null & y != null; sort date asc; limit 100; };")
+    results = igdb_query(cfg, "multiquery", query, strict=True)
+    game_rows = next((item.get("result") for item in results
+                      if item.get("name") == "SeerrNG Game"
+                      and isinstance(item.get("result"), list)), [])
+    release_rows = next((item.get("result") for item in results
+                         if item.get("name") == "Platform Release Dates"
+                         and isinstance(item.get("result"), list)), [])
+    if not game_rows:
+        return None
+    game = igdb_catalog_row(game_rows[0])
+    dated = [parsed for row in release_rows if isinstance(row, dict)
+             and (parsed := _exact_platform_release_date(row))]
+    dated.sort(key=lambda item: item[0])
+    worldwide = next((item[0] for item in dated if item[1] == "worldwide"), None)
+    game["platformReleaseDate"] = worldwide or (dated[0][0] if dated else None)
+    return game
+
+
 def igdb_catalog_platforms(cfg: dict) -> list[dict]:
-    rows = igdb_query(
-        cfg, "platforms",
-        "fields id,name,generation,platform_logo.url; sort name asc; limit 500;",
-        strict=True,
-    )
-    out = []
-    for row in rows:
-        if not row.get("id") or not row.get("name"):
-            continue
-        logo = row.get("platform_logo")
-        generation = row.get("generation")
-        try:
-            generation = int(generation) if generation is not None else None
-        except (TypeError, ValueError):
-            generation = None
-        out.append({
-            "id": int(row["id"]),
-            "name": str(row.get("name") or ""),
-            "generation": generation,
-            "logoUrl": igdb_cover(
-                logo.get("url") or "", "t_logo_med"
-            ) if isinstance(logo, dict) else "",
-        })
-    return out
+    """IGDB's platform list, so a ROMarr platform can be turned into IGDB ids."""
+    rows = igdb_query(cfg, "platforms",
+                      "fields id,name; sort name asc; limit 500;", strict=True)
+    return [{"id": int(row["id"]), "name": str(row.get("name") or "")}
+            for row in rows if row.get("id") and row.get("name")]
 
 
-def igdb_catalog_genres(cfg: dict) -> list[str]:
-    """The provider's real genre vocabulary for catalog filters."""
-    rows = igdb_query(cfg, "genres", "fields name; sort name asc; limit 500;",
-                      strict=True)
-    return sorted({str(row.get("name") or "").strip()
-                   for row in rows if str(row.get("name") or "").strip()},
-                  key=str.casefold)
-
-
+# NB: no `sort` here. IGDB rejects `search` combined with `sort` (HTTP 406), and
+# its own relevance order is the right one for a title search anyway.
 def igdb_catalog_search(cfg: dict, query: str, limit: int, offset: int,
                         platform_ids: list[int] | None = None,
                         genre: str = "", release_year: int | None = None
                         ) -> tuple[list[dict], int | None]:
-    query_text = str(query or "").strip()
-    escaped = query_text.replace("\\", "\\\\").replace('"', '\\"')
-    page = f"limit 500; offset {max(0, min(int(offset), 10000))};"
-    if query_text:
-        # IGDB rejects `search` combined with `sort` (HTTP 406) and returns no
-        # rows when `search` is combined with a `where` filter. Request a
-        # relevance-ordered page and apply the game-type, platform and year
-        # filters to it locally, preserving IGDB's relevance order.
-        rows = igdb_query(
-            cfg, "games", f'search "{escaped}"; {IGDB_CATALOG_FIELDS} {page}',
-            strict=True,
-        )
-    else:
-        where = [IGDB_CATALOG_GAMES]
-        if platform_ids:
-            where.append("platforms = (" + ",".join(str(i) for i in platform_ids) + ")")
-        if release_year:
-            start = int(datetime.datetime(release_year, 1, 1, tzinfo=datetime.timezone.utc).timestamp())
-            end = int(datetime.datetime(release_year + 1, 1, 1, tzinfo=datetime.timezone.utc).timestamp()) - 1
-            where.extend((f"first_release_date >= {start}", f"first_release_date <= {end}"))
-        rows = igdb_query(
-            cfg, "games",
-            f'{IGDB_CATALOG_FIELDS} where {" & ".join(where)}; sort name asc; '
-            f'{page}',
-            strict=True,
-        )
+    """Title search over IGDB's main games; returns (rows, next offset)."""
+    escaped = str(query).replace("\\", "\\\\").replace('"', '\\"')
+    where = [IGDB_MAIN_GAMES]
+    if platform_ids:
+        where.append("platforms = (" + ",".join(str(int(i)) for i in platform_ids) + ")")
+    if release_year:
+        start = int(datetime.datetime(release_year, 1, 1, tzinfo=datetime.timezone.utc).timestamp())
+        end = int(datetime.datetime(release_year + 1, 1, 1, tzinfo=datetime.timezone.utc).timestamp()) - 1
+        where.extend((f"first_release_date >= {start}", f"first_release_date <= {end}"))
+    rows = igdb_query(
+        cfg, "games",
+        f'search "{escaped}"; {IGDB_CATALOG_FIELDS} where '
+        f'{" & ".join(where)}; limit 500; '
+        f'offset {max(0, min(int(offset), 10000))};',
+        strict=True,
+    )
     selected = []
     consumed = 0
     target = _igdb_limit(limit)
-    platform_set = {int(i) for i in platform_ids} if platform_ids else set()
     for row in rows:
         consumed += 1
-        if query_text:
-            try:
-                if int(row.get("game_type") or 0) not in IGDB_CATALOG_GAME_TYPES:
-                    continue
-            except (TypeError, ValueError):
-                continue
-            if platform_set:
-                row_platforms = {
-                    int(item.get("id")) for item in (row.get("platforms") or [])
-                    if isinstance(item, dict) and item.get("id") is not None
-                }
-                if not (row_platforms & platform_set):
-                    continue
-            if release_year:
-                stamp = row.get("first_release_date")
-                if not isinstance(stamp, (int, float)):
-                    continue
-                if datetime.datetime.fromtimestamp(
-                        stamp, datetime.timezone.utc).year != release_year:
-                    continue
         game = igdb_catalog_row(row)
         if genre and not any(value.casefold() == genre.casefold() for value in game["genres"]):
             continue
@@ -586,111 +599,7 @@ def igdb_catalog_search(cfg: dict, query: str, limit: int, offset: int,
     return selected, next_offset
 
 
-def igdb_catalog_popular_page(cfg: dict, offset: int,
-                              platform_ids: list[int] | None = None,
-                              limit: int = 20, genre: str = "",
-                              release_year: int | None = None
-                              ) -> tuple[list[dict], int | None]:
-    """One bounded raw popularity page plus its consumed IGDB row count."""
-    primitives = igdb_query(
-        cfg, "popularity_primitives",
-        f"fields game_id,value; where popularity_type = "
-        f"{IGDB_POPULARITY_PLAYED}; sort value desc; limit 500; "
-        f"offset {max(0, min(int(offset), 10000))};", strict=True,
-    )
-    ranked = [int(row["game_id"]) for row in primitives if row.get("game_id")]
-    if not ranked:
-        return [], None
-    rows = igdb_query(
-        cfg, "games",
-        f"{IGDB_CATALOG_FIELDS} where id = ({','.join(str(i) for i in ranked)}) "
-        f"& {IGDB_CATALOG_GAMES}; limit {len(ranked)};", strict=True,
-    )
-    found = {int(row["id"]): row for row in rows if row.get("id")}
-    allowed = set(platform_ids or [])
-    output = []
-    consumed = 0
-    target = _igdb_limit(limit)
-    for game_id in ranked:
-        consumed += 1
-        row = found.get(game_id)
-        if not row:
-            continue
-        game = igdb_catalog_row(row)
-        if allowed and not any(option["id"] in allowed for option in game["platformOptions"]):
-            continue
-        if genre and not any(value.casefold() == genre.casefold() for value in game["genres"]):
-            continue
-        if release_year and game["releaseDate"][:4] != str(release_year):
-            continue
-        output.append(game)
-        if len(output) >= target:
-            break
-    next_offset = None
-    if consumed < len(primitives) or len(primitives) >= 500:
-        next_offset = min(10000, max(0, int(offset)) + consumed)
-    return output, next_offset
-
-
-def _exact_platform_release_date(row: dict) -> tuple[str, str] | None:
-    """Return one fully specified IGDB date and its region label, if present."""
-    year, month, day = row.get("y"), row.get("m"), row.get("d")
-    if any(not isinstance(value, int) or isinstance(value, bool)
-           for value in (year, month, day)):
-        return None
-    try:
-        released = datetime.date(year, month, day)
-    except (TypeError, ValueError, OverflowError):
-        return None
-    region = row.get("release_region")
-    region_name = (str(region.get("region") or "")
-                   if isinstance(region, dict) else "")
-    return released.isoformat(), region_name.casefold()
-
-
-def igdb_catalog_game(cfg: dict, igdb_id: int,
-                      platform_id: int | None = None) -> dict | None:
-    if platform_id is None:
-        rows = igdb_query(
-            cfg, "games",
-            f"{IGDB_CATALOG_DETAIL_FIELDS} where id = {int(igdb_id)} "
-            f"& {IGDB_CATALOG_GAMES}; limit 1;", strict=True,
-        )
-        return igdb_catalog_row(rows[0]) if rows else None
-
-    if (not isinstance(platform_id, int) or isinstance(platform_id, bool)
-            or not 1 <= platform_id <= 1_000_000):
-        raise ValueError("invalid IGDB platform ID")
-
-    query = (
-        'query games "SeerrNG Game" {'
-        f"{IGDB_CATALOG_DETAIL_FIELDS} where id = {int(igdb_id)} "
-        f"& {IGDB_CATALOG_GAMES}; limit 1;"
-        '}; query release_dates "Platform Release Dates" {'
-        "fields d,m,y,release_region.region; "
-        f"where game = {int(igdb_id)} & platform = {platform_id} "
-        "& d != null & m != null & y != null; "
-        "sort date asc; limit 100; };")
-    results = igdb_query(cfg, "multiquery", query, strict=True)
-    game_rows = next((item.get("result") for item in results
-                      if item.get("name") == "SeerrNG Game"
-                      and isinstance(item.get("result"), list)), [])
-    release_rows = next((item.get("result") for item in results
-                         if item.get("name") == "Platform Release Dates"
-                         and isinstance(item.get("result"), list)), [])
-    if not game_rows:
-        return None
-
-    game = igdb_catalog_row(game_rows[0])
-    dated = [parsed for row in release_rows if isinstance(row, dict)
-             and (parsed := _exact_platform_release_date(row))]
-    dated.sort(key=lambda item: item[0])
-    worldwide = next((item[0] for item in dated if item[1] == "worldwide"), None)
-    game["platformReleaseDate"] = worldwide or (dated[0][0] if dated else None)
-    return game
-
-
-def _igdb(cfg: dict, term: str, *, platform_slug: str = "") -> GameInfo:
+def _igdb(cfg: dict, term: str) -> GameInfo:
     """Name one game, for `identify`."""
     rows = igdb_query(cfg, "games",
                       f'search "{term}"; fields name,summary,'
@@ -749,23 +658,27 @@ PROVIDERS: dict[str, dict] = {
 }
 
 
+#: Provider fields that are credentials: masked in every response, kept when
+#: an editor sends the mask back.
+SECRET_FIELDS = ("api_key", "token", "client_id", "client_secret",
+                 "dev_password", "password")
+
+
+# ScreenScraper and SteamGridDB live in their own module (ported from
+# RetroArr) and add themselves to PROVIDERS when it loads; importing it here
+# makes PROVIDERS complete wherever it is read.
+from . import retro_metadata as _retro_metadata  # noqa: E402,F401
+from . import catalog_metadata as _catalog_metadata  # noqa: E402,F401
+
+
 @dataclass
 class Metadata:
     """Every configured provider, asked in order until one answers."""
 
     providers: list[dict] = field(default_factory=list)
+    launchbox_catalog: object = field(default=None, repr=False)
 
-    def identify(self, *, verification=None, filename: str = "",
-                 platform_slug: str = "") -> GameInfo:
-        """What this file is, named from the strongest key available.
-
-        Never raises and never blocks an import. Metadata is an enhancement;
-        a missing cover must not cost somebody a game.
-        """
-        term, how = lookup_key(verification, filename)
-        if not term:
-            return GameInfo()
-
+    def _enabled(self):
         for cfg in self.providers:
             if not cfg.get("enable", True):
                 continue
@@ -773,19 +686,65 @@ class Metadata:
             if spec is None:
                 log.warning("unknown metadata provider %r", cfg.get("type"))
                 continue
-            try:
-                if platform_slug:
-                    info = spec["lookup"](cfg, term,
-                                           platform_slug=platform_slug)
-                else:
-                    info = spec["lookup"](cfg, term)
-            except Exception as exc:
-                log.warning("metadata provider %r raised: %s",
-                        cfg.get("type"), type(exc).__name__)
+            yield cfg, spec
+
+    @staticmethod
+    def _ask(spec: dict, cfg: dict, term: str, context: dict) -> GameInfo:
+        is_moby = spec is PROVIDERS.get("mobygames")
+        try:
+            if spec.get("context"):
+                if is_moby:
+                    context = {**context, "moby_configured": True}
+                return spec["lookup"](cfg, term, context)
+            return spec["lookup"](cfg, term)
+        except Exception as exc:
+            log.warning("metadata provider %r raised: %s", cfg.get("type"),
+                        type(exc).__name__ if is_moby else exc)
+            return GameInfo()
+
+    def identify(self, *, verification=None, filename: str = "",
+                 platform: str = "") -> GameInfo:
+        """What this file is, named from the strongest key available.
+
+        Never raises and never blocks an import. Metadata is an enhancement;
+        a missing cover must not cost somebody a game.
+
+        Providers that can look a file up by hash (ScreenScraper) get the
+        verified dump's hashes; artwork-only providers (SteamGridDB) are not
+        asked to name a game, only to fill in a missing cover afterwards.
+        """
+        term, how = lookup_key(verification, filename)
+        if not term:
+            return GameInfo()
+        context = lookup_context(verification, filename, platform)
+        if self.launchbox_catalog is not None:
+            context["launchbox_catalog"] = self.launchbox_catalog
+
+        for cfg, spec in self._enabled():
+            if spec.get("artwork"):
                 continue
+            info = self._ask(spec, cfg, term, context)
             if info.found:
+                if not info.cover_url:
+                    cover = self.artwork(info.title or term)
+                    if cover:
+                        info = GameInfo(**{**info.__dict__, "cover_url": cover})
                 return GameInfo(**{**info.__dict__, "matched_by": how})
         return GameInfo(matched_by=how)
+
+    def can_identify(self) -> bool:
+        """Whether any enabled provider can name a game (not artwork-only)."""
+        return any(not spec.get("artwork") for _cfg, spec in self._enabled())
+
+    def artwork(self, title: str) -> str:
+        """A cover for `title` from the artwork-only providers, or ""."""
+        for cfg, spec in self._enabled():
+            if not spec.get("artwork"):
+                continue
+            info = self._ask(spec, cfg, title, {})
+            if info.cover_url:
+                return info.cover_url
+        return ""
 
 
 # --- release calendar -------------------------------------------------------
@@ -1060,3 +1019,202 @@ def calendar(providers: list[dict], *, days_back: int = 30,
             "provider_label": "",
             "error": _gap(providers, CALENDAR_PROVIDERS,
                           "answer for a date range", asked, failed)}
+
+
+# --- browse one platform -------------------------------------------------------
+#
+# The storefront shelves above answer across every system. Somebody with a
+# GameCube wants the GameCube catalogue instead: every game the provider knows
+# for that one machine, sorted the way they ask, searchable by title, a page at
+# a time. The provider's own platform ids are looked up by name and resolved
+# through ROMarr's platform table, never hardcoded, so a provider renumbering
+# its platforms cannot quietly send a browse to the wrong machine.
+
+#: How a platform catalogue can be ordered. The same four on every provider.
+PLATFORM_SORTS = ("popular", "released", "rating", "name")
+
+#: RAWG's ceiling on page_size.
+RAWG_MAX_PAGE = 40
+
+#: The last page a platform browse will ask for. Past it, has_more is false.
+BROWSE_MAX_PAGES = 500
+
+#: IGDB game types a platform catalogue lists: main games, standalone
+#: expansions, remakes, remasters, expanded games and ports. Ports matter
+#: most here -- the SNES or Game Boy version of a game is often a port. DLC,
+#: expansions, bundles, mods, episodes, seasons, packs and updates stay out.
+#: The storefront shelves keep IGDB_MAIN_GAMES.
+IGDB_BROWSE_GAME_TYPES = "game_type = (0,4,8,9,10,11)"
+
+_RAWG_ORDERING = {"popular": "-added", "released": "-released",
+                  "rating": "-rating", "name": "name"}
+
+#: IGDB sort per order. `popular` uses how many people rated the game, since
+#: IGDB's popularity table cannot be filtered by platform in one request.
+_IGDB_SORT = {"popular": "total_rating_count desc",
+              "released": "first_release_date desc",
+              "rating": "total_rating desc", "name": "name asc"}
+
+#: A rating sort without a floor is led by games one person scored 100.
+_IGDB_RATING_FLOOR = "total_rating_count >= 5"
+
+
+def rawg_platforms(cfg: dict) -> list[dict]:
+    """RAWG's platform list, so a ROMarr platform can be turned into RAWG ids."""
+    key = str(cfg.get("api_key") or "")
+    if not key:
+        return []
+    out: list[dict] = []
+    for page in range(1, 6):
+        body = _get_json("https://api.rawg.io/api/platforms?" + urllib.parse.urlencode(
+            {"key": key, "page_size": RAWG_MAX_PAGE, "page": page}))
+        if body is None:
+            raise RuntimeError("RAWG platform list did not answer")
+        out.extend({"id": int(row["id"]), "name": str(row.get("name") or "")}
+                   for row in body.get("results") or []
+                   if row.get("id") and row.get("name"))
+        if not body.get("next"):
+            break
+    return out
+
+
+def _page_args(page: int, limit: int, ceiling: int) -> tuple[int, int]:
+    try:
+        size = max(1, min(int(limit or 40), ceiling))
+    except (TypeError, ValueError):
+        size = min(40, ceiling)
+    try:
+        number = max(1, int(page or 1))
+    except (TypeError, ValueError):
+        number = 1
+    return number, size
+
+
+def _rawg_browse(cfg: dict, ids: list[int], sort: str, query: str,
+                 page: int, limit: int) -> tuple[list[dict], bool]:
+    key = str(cfg.get("api_key") or "")
+    if not key or not ids:
+        return [], False
+    number, size = _page_args(page, limit, RAWG_MAX_PAGE)
+    params = {"key": key, "platforms": ",".join(str(int(i)) for i in ids),
+              "page": number, "page_size": size,
+              "ordering": _RAWG_ORDERING.get(sort, "-added")}
+    if query:
+        params.update({"search": query, "search_precise": "true"})
+    body = _get_json("https://api.rawg.io/api/games?" + urllib.parse.urlencode(params))
+    if body is None:
+        raise RuntimeError("RAWG did not answer")
+    rows = [{
+        "title": str(row.get("name") or ""),
+        "summary": "",
+        "released": str(row.get("released") or ""),
+        "rating": float(row.get("rating") or 0.0),
+        "cover_url": str(row.get("background_image") or ""),
+        "platforms": [str((p.get("platform") or {}).get("name") or "")
+                      for p in (row.get("platforms") or [])],
+        "genres": [str(g.get("name") or "") for g in (row.get("genres") or [])
+                   if g.get("name")],
+        "source": "RAWG",
+    } for row in body.get("results") or [] if row.get("name")]
+    return rows, bool(body.get("next"))
+
+
+def _igdb_browse(cfg: dict, ids: list[int], sort: str, query: str,
+                 page: int, limit: int) -> tuple[list[dict], bool]:
+    if not ids:
+        return [], False
+    number, size = _page_args(page, limit, IGDB_MAX_LIMIT - 1)
+    where = [IGDB_BROWSE_GAME_TYPES,
+             "platforms = (" + ",".join(str(int(i)) for i in ids) + ")"]
+    if query:
+        # IGDB refuses `search` combined with `sort` (HTTP 406); a title
+        # search comes back in its own relevance order instead.
+        escaped = str(query).replace("\\", "\\\\").replace('"', '\\"')
+        head, order = f'search "{escaped}"; ', ""
+    else:
+        head, order = "", f" sort {_IGDB_SORT.get(sort, _IGDB_SORT['popular'])};"
+        if sort == "rating":
+            where.append(_IGDB_RATING_FLOOR)
+        elif sort == "released":
+            where.append("first_release_date != null")
+    # One extra row tells whether another page exists without a count query.
+    rows = igdb_query(
+        cfg, "games",
+        f"{head}{IGDB_SHELF_FIELDS[:-1]},genres.name; where {' & '.join(where)};"
+        f"{order} limit {size + 1}; offset {(number - 1) * size};",
+        strict=True)
+    out = []
+    for row in rows[:size]:
+        item = _igdb_shelf_row(row)
+        item["genres"] = [str(g.get("name") or "") for g in (row.get("genres") or [])
+                          if g.get("name")]
+        out.append(item)
+    return out, len(rows) > size
+
+
+BROWSE_PROVIDERS = {"rawg": _rawg_browse, "igdb": _igdb_browse}
+
+
+def browse_platform(providers: list[dict], platform_ids, *, sort: str = "popular",
+                    query: str = "", page: int = 1, limit: int = 40,
+                    provider: str = "") -> dict:
+    """One page of one platform's catalogue from the first provider that knows it.
+
+    `platform_ids(cfg)` returns that provider's ids for the platform being
+    browsed; a provider with none is skipped, so a machine RAWG does not list
+    can still be answered by IGDB. A failure to read a provider's platform list
+    is raised by `platform_ids` and reported as that provider failing.
+
+    `provider` pins later pages to the provider that answered page 1: two
+    catalogues order games differently, so mixing them repeats and skips games.
+    A failure on a pinned page is reported rather than answered elsewhere.
+    """
+    if sort not in PLATFORM_SORTS:
+        return {"items": [], "has_more": False, "provider": None,
+                "provider_label": "",
+                "error": f"unknown sort; one of {', '.join(PLATFORM_SORTS)}"}
+    try:
+        page = max(1, int(page or 1))
+    except (TypeError, ValueError):
+        page = 1
+    if page > BROWSE_MAX_PAGES:
+        return {"items": [], "has_more": False, "provider": None,
+                "provider_label": "",
+                "error": f"browsing stops after page {BROWSE_MAX_PAGES}"}
+    pin = str(provider or "").strip().lower()
+    if pin:
+        providers = [cfg for cfg in providers or []
+                     if str(cfg.get("type") or "").lower() == pin][:1]
+        if not providers:
+            return {"items": [], "has_more": False, "provider": None,
+                    "provider_label": "",
+                    "error": f"{pin} is no longer configured; start the browse again"}
+    query = str(query or "").strip()[:200]
+    found: list = []
+
+    def answer(fn, cfg):
+        ids = platform_ids(cfg)
+        if not ids:
+            return []
+        rows, more = fn(cfg, ids, sort, query, page, limit)
+        found[:] = [more]
+        return rows
+
+    items, cfg, asked, failed = _first_answer(providers, BROWSE_PROVIDERS, answer)
+    if items:
+        more = bool(found and found[0]) and page < BROWSE_MAX_PAGES
+        return {"items": items, "has_more": more,
+                "provider": cfg.get("type"), "provider_label": _label(cfg),
+                "error": None}
+    if failed:
+        error = (f"{', '.join(sorted(set(failed)))} could not be reached -- "
+                 f"see the log")
+    elif asked and query:
+        error = f"{', '.join(sorted(set(asked)))} found nothing matching {query!r}"
+    elif asked:
+        error = (f"{', '.join(sorted(set(asked)))} has no games listed for "
+                 f"this platform")
+    else:
+        error = _gap(providers, BROWSE_PROVIDERS, "browse a platform", asked, failed)
+    return {"items": [], "has_more": False, "provider": None,
+            "provider_label": "", "error": error}

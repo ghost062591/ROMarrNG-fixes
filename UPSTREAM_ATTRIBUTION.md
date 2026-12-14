@@ -1,6 +1,6 @@
 # Upstream source attribution
 
-This ledger publicly credits 48 source records from [BlizzHacker/romarr](https://github.com/BlizzHacker/romarr) that informed, supplied, or were reconciled with behavior in this fork.
+This ledger publicly credits the initial 48-record audit from [BlizzHacker/romarr](https://github.com/BlizzHacker/romarr), then records later upstream synchronization, feature, security, and packaging sources with their own dispositions.
 
 The linked people made their reports, suggestions, discussions, or code contributions to the upstream project. This is source credit only: it does not claim that they contributed directly to this fork, endorsed it, or participated in the fork integration. Fork maintainers adapted, integrated, or verified the resulting behavior separately.
 
@@ -59,7 +59,29 @@ Each disposition is retained so credit does not overstate what the fork changed.
 - [PR #47](https://github.com/BlizzHacker/romarr/pull/47) — “fix(ui): remove stray backslash line-continuations that break the web UI script,” opened upstream by [@p4xel](https://github.com/p4xel). Audit disposition: **Implemented/adapted**.
 - [issue #48](https://github.com/BlizzHacker/romarr/issues/48) — “Dashboard is completely non-interactive: invalid JS line-continuation backslashes in ui.py break the inline script,” opened upstream by [@MandoMain](https://github.com/MandoMain). Audit disposition: **Implemented/adapted**.
 
-_Attribution ledger refreshed 2026-11-09; 48 source records._
+_Historical issue/PR audit: 48 source records through 2026-11-09. Upstream synchronization snapshot added 2026-12-14._
+
+## Upstream synchronization snapshot (2026-12-14)
+
+- [Upstream commit `a0b1a0ac111a0401453cd49b55719ab0baff7cf9`](https://github.com/BlizzHacker/romarr/commit/a0b1a0ac111a0401453cd49b55719ab0baff7cf9) — upstream `main` synchronization snapshot, committed by [@BlizzHacker](https://github.com/BlizzHacker). ROMarrNG integrated the current upstream application tree, including desktop/mobile clients, additional integrations and download clients, UI improvements, and package definitions. The upstream project supplied this source; ROMarrNG independently reconciled it with the fork's SeerrNG API, authentication, state and packaging contracts. This credits the snapshot commit and does not claim that its committer authored every included change or contributed directly to ROMarrNG.
+
+- The same upstream snapshot also informed ROMarrNG's compatibility corrections for complete DAT-verified multi-file imports, preserved package layouts, Switch folder-library identity, console package detection, and catalog backup routing. ROMarrNG independently corrected and verified these seams against its own import, library and SeerrNG contracts; the snapshot author is credited for the upstream commit, not as a direct contributor to this fork.
+
+The commit range contains many upstream changes. Existing source records above retain their individual issue/PR authors and dispositions; the upstream changelog and commit history remain the source for other upstream work not individually cited here.
+
+### Non-shipped or pending dispositions
+
+- Upstream Google Play, TestFlight/App Store, Microsoft Store, Unraid, Homebrew and other store identities and listings: **not adopted**. ROMarrNG has separate package identities; new store jobs are gated until fork-owned registrations and signing are ready.
+- Upstream OpenSSF compliance evidence, store submission claims, and maintainer/support channels: **not adopted** as ROMarrNG claims. They were removed or rewritten for this fork.
+- Upstream proposals and issue/PR ideas not explicitly selected in the migrated implementation: **not individually reviewed and not claimed as implemented**.
+- ROMarrNG SeerrNG integration contract and scoped provider authentication: **retained and maintained by this fork**; upstream generic integration behavior does not supersede the dedicated contract.
+- [PR #684](https://github.com/BlizzHacker/romarr/pull/684) — [@BlizzHacker](https://github.com/BlizzHacker), with co-author [@badkid](https://github.com/badkid), contributed the standalone and remote Chrome Companion upstream. ROMarrNG independently adapted the page scanner, crawler, local download flow, and optional `/api/v1/release/push` handoff. **Shipped** in ROMarrNG Companion.
+- [PR #686](https://github.com/BlizzHacker/romarr/pull/686) — [@BlizzHacker](https://github.com/BlizzHacker), with co-author [@badkid](https://github.com/badkid), contributed the standalone ChromeOS app upstream. ROMarrNG independently adapted its local library hashing and standalone flows into the Companion extension. **Shipped**.
+- [PR #687](https://github.com/BlizzHacker/romarr/pull/687) — [@BlizzHacker](https://github.com/BlizzHacker), with co-author [@badkid](https://github.com/badkid), contributed store publishing automation upstream. ROMarrNG independently adapted package building and release attachment with fork-owned names; external submissions remain gated until ROMarrNG listings and credentials are configured. **Build and release asset shipped; store submissions pending**.
+- [PR #688](https://github.com/BlizzHacker/romarr/pull/688) — [@BlizzHacker](https://github.com/BlizzHacker), with co-author [@badkid](https://github.com/badkid), contributed the upstream browser package workflow fix. ROMarrNG independently adapted and verified the workflow for the fork's release asset and gated store jobs. **Shipped**.
+- [PR #685](https://github.com/BlizzHacker/romarr/pull/685) — [@BlizzHacker](https://github.com/BlizzHacker), with co-author [@badkid](https://github.com/badkid), contributed the upstream Chrome Store README listing. **Not shipped**: its item ID belongs to upstream ROMarr. ROMarrNG has no configured Chrome Web Store listing; the README links to ROMarrNG documentation and release ZIP instead. A fork-owned listing remains pending and is not implied by this attribution.
+- [PR #689](https://github.com/BlizzHacker/romarr/pull/689) — [@BlizzHacker](https://github.com/BlizzHacker), with co-author [@badkid](https://github.com/badkid), contributed the upstream change that lets macOS jobs continue when public macOS runners cannot be acquired. ROMarrNG independently adopted the same temporary hosted-runner behavior; Linux and Windows checks remain required. **Shipped in CI**.
+- [CodeQL alert #252](https://github.com/BlizzHacker/romarr/security/code-scanning/252) — upstream ROMarr's automated double-escaping alert, fixed through [PR #690](https://github.com/BlizzHacker/romarr/pull/690) by [@BlizzHacker](https://github.com/BlizzHacker), with co-author [@badkid](https://github.com/badkid). ROMarrNG independently adopted single-pass HTML entity decoding and kept all Chrome Web Store publisher, item, and credential values fork-configured. **Shipped**.
 
 ## Download screening
 

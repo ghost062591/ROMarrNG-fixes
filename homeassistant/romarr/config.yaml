@@ -4,7 +4,7 @@
 # Assistant's /data/options.json natively, so there is no add-on-specific
 # build, no entrypoint shim, and no drift between the two.
 name: ROMarr
-version: "0.14.23"
+version: "0.15.0"
 slug: romarr
 description: The *arr for games — request a title, ROMarr searches your indexers and files the ROM into your library.
 url: https://github.com/snapetech-org/ROMarrNG
@@ -13,6 +13,8 @@ arch:
   - aarch64
 image: ghcr.io/snapetech-org/romarrng
 init: false
+environment:
+  ROMARR_INSTALL_METHOD: "homeassistant"
 ports:
   6868/tcp: 6868
 ports_description:
