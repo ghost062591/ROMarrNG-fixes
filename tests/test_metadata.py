@@ -398,4 +398,49 @@ def test_catalog_search_keeps_sort_and_where_without_a_query(monkeypatch):
     sent = calls[0].lower()
     assert "search" not in sent
     assert "sort name asc" in sent
-    assert "game_type = 0" in calls[0]
+    assert "game_type = (0,4,8,9,10,11)" in calls[0]
+
+
+def test_catalog_search_keeps_ports_and_expanded_games(monkeypatch):
+    """Handheld releases are often expanded games or ports in IGDB. They are
+    real ROMs and must stay requestable; DLC, bundles and updates must not."""
+    from romarr import metadata as module
+
+    def query(cfg, endpoint, body, *, strict=False):
+        return [
+            {"id": 1, "name": "Hunter Quest", "game_type": 0},
+            {"id": 2, "name": "Hunter Quest Ultimate", "game_type": 10},
+            {"id": 3, "name": "Hunter Quest Portable", "game_type": 11},
+            {"id": 4, "name": "Hunter Quest Remastered", "game_type": 9},
+            {"id": 5, "name": "Hunter Quest: DLC Pack", "game_type": 13},
+            {"id": 6, "name": "Hunter Quest Bundle", "game_type": 3},
+            {"id": 7, "name": "Hunter Quest: Title Update", "game_type": 14},
+            {"id": 8, "name": "Hunter Quest: Expansion", "game_type": 2},
+        ]
+
+    monkeypatch.setattr(module, "igdb_query", query)
+
+    games, _ = module.igdb_catalog_search({}, "hunter quest", 20, 0)
+
+    assert [game["title"] for game in games] == [
+        "Hunter Quest", "Hunter Quest Ultimate",
+        "Hunter Quest Portable", "Hunter Quest Remastered",
+    ]
+
+
+def test_catalog_game_detail_accepts_the_same_game_types(monkeypatch):
+    """A title offered by the search must also resolve when it is requested."""
+    from romarr import metadata as module
+
+    calls = []
+
+    def query(cfg, endpoint, body, *, strict=False):
+        calls.append(body)
+        return []
+
+    monkeypatch.setattr(module, "igdb_query", query)
+
+    module.igdb_catalog_game({}, 1234)
+
+    assert module.IGDB_CATALOG_GAMES in calls[0]
+    assert "game_type = 0;" not in calls[0]
