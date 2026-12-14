@@ -1635,7 +1635,7 @@ class DebridClient:
     # -- the client interface -----------------------------------------------
 
     def _finished(self) -> list[tuple]:
-        """`(name, links[, infohash])` for each finished item we own.
+        """`(name, links[, infohash[, download_id]])` for each finished item we own.
 
         A "link" is whatever this service needs to produce a URL later -- a
         string, or a tuple its own `_resolve` understands.
@@ -1673,6 +1673,8 @@ class DebridClient:
                        "state": self.DONE_STATE}
                 if rest and rest[0]:
                     row["hash"] = str(rest[0])
+                if len(rest) > 1 and rest[1]:
+                    row["id"] = str(rest[1])
                 out.append(row)
         return out
 
@@ -1973,6 +1975,15 @@ class TorBox(DebridClient):
     LEDGER = ".romarr-torbox.json"
     DEFAULT_URL = "https://api.torbox.app/v1/api"
 
+    def __init__(self, config: DebridConfig, session: requests.Session | None = None):
+        super().__init__(config, session)
+        self._added = threading.local()
+
+    @property
+    def last_job_id(self) -> str:
+        """The TorBox torrent ID from the last add on this thread."""
+        return getattr(self._added, "job_id", "")
+
     def reachable(self) -> bool:
         if not self.configured:
             return False
@@ -1980,6 +1991,7 @@ class TorBox(DebridClient):
         return bool(body and body.get("success"))
 
     def add(self, magnet_or_url: str, *, save_path: str | None = None) -> bool:
+        self._added.job_id = ""
         if not self.configured:
             return False
         # createtorrent is a multipart form even when all it carries is a
@@ -1992,9 +2004,10 @@ class TorBox(DebridClient):
                         (body or {}).get("detail"))
             return False
         self._remember(data["torrent_id"])
+        self._added.job_id = str(data["torrent_id"])
         return True
 
-    def _finished(self) -> list[tuple[str, list]]:
+    def _finished(self) -> list[tuple[str, list, str, str]]:
         body = self._get("/torrents/mylist") or {}
         mine = {self._entry_id(e) for e in self._ours()}
         out = []
@@ -2016,7 +2029,8 @@ class TorBox(DebridClient):
                     continue
                 links.append((ident, entry.get("id"),
                               entry.get("short_name") or entry.get("name") or ""))
-            out.append((torrent.get("name") or ident, links))
+            out.append((torrent.get("name") or ident, links,
+                        torrent.get("hash") or "", ident))
         return out
 
     def _resolve(self, link) -> tuple[str, str]:

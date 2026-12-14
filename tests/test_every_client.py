@@ -10,17 +10,21 @@ from __future__ import annotations
 
 import json
 import os
+import threading
+from concurrent.futures import ThreadPoolExecutor
 
 import pytest
 import requests
 
+from romarr.app import QueueItem
 from romarr.downloaders import (
     CLIENT_TYPES, DEBRID_CLIENTS, AllDebrid, Aria2, Aria2Config, BiglyBT,
     Blackhole, BlackholeConfig, DebridConfig, DebridLink, Flood, FloodConfig,
     FreeboxConfig, FreeboxDownload, Hadouken, HadoukenConfig, Linksnappy,
     NZBVortex, NzbVortexConfig, Offcloud, Porla, PorlaConfig, Premiumize,
     PutIo, TorBox, UTorrent, UTorrentConfig, Vuze, build_client, hand_off,
-    merge_secrets, pick_client, redact,
+    hand_off_with_id, match_queue_item, matching_queue_items, merge_secrets,
+    pick_client, redact,
 )
 
 
@@ -648,6 +652,80 @@ def test_torbox_mints_a_url_per_file(tmp_path):
     done = client.completed()
     assert [d["name"] for d in done] == ["Super Metroid (USA)"]
     assert (tmp_path / "Super Metroid (USA)" / "rom.smc").read_bytes() == ROM
+
+
+def test_torbox_renamed_completion_matches_legacy_and_duplicate_requests(tmp_path):
+    infohash = "ab" * 20
+    title = "Homebrew Demo  Version 1"
+
+    def handler(method, url, kw):
+        if url.endswith("/torrents/mylist"):
+            return Reply({"success": True, "data": [{
+                "id": 5, "name": title, "hash": infohash.upper(),
+                "download_finished": True, "download_present": True,
+                "files": [{"id": 0, "short_name": "demo.smc"}],
+            }]})
+        return torbox_handler(method, url, kw)
+
+    client = debrid(TorBox, tmp_path, Router(handler))
+    magnet = f"magnet:?xt=urn:btih:{infohash}"
+    assert hand_off_with_id(client, magnet) == (True, "5")
+    assert hand_off_with_id(client, magnet) == (True, "5")
+    assert client._ours() == ["5"]
+    (tmp_path / title).mkdir()
+    (tmp_path / title / "demo.smc").write_bytes(ROM)
+    done, = client.completed()
+
+    def request(job="", digest=infohash, client_id="box", release=title):
+        return QueueItem("Demo", "snes", release, 1, "grabbed",
+                         release_id=f"btih:{digest}", download_id=job,
+                         download_client_id=client_id)
+
+    legacy = request(release="Homebrew Demo / Version 1", client_id="")
+    duplicate = request(job="5", release="Another indexer title")
+    assert match_queue_item([legacy], done, client_id="box") is legacy
+    conflicts = [request(job="6"), request(job="5", digest="f" * 40),
+                 request(job="5", client_id="other")]
+    assert matching_queue_items(conflicts, done, client_id="box") == []
+    assert matching_queue_items([legacy, duplicate], done, client_id="box") == [
+        legacy, duplicate]
+
+
+def test_torbox_without_hash_matches_by_id_or_legacy_title(tmp_path):
+    client = debrid(TorBox, tmp_path, Router(torbox_handler))
+    client._remember("5")
+    cached = tmp_path / "Super Metroid (USA)"
+    cached.mkdir()
+    (cached / "rom.smc").write_bytes(ROM)
+    done, = client.completed()
+    renamed = QueueItem("Demo", "snes", "Different title", 1, "grabbed",
+                        download_id="5")
+    legacy = QueueItem("Demo", "snes", done["name"], 1, "grabbed")
+    assert match_queue_item([renamed], done) is renamed
+    assert match_queue_item([legacy], done) is legacy
+
+
+def test_torbox_last_job_id_is_local_to_each_submission_thread(tmp_path):
+    def handler(method, url, kw):
+        magnet = kw["files"]["magnet"][1]
+        if magnet == "rejected":
+            return Reply({"success": False})
+        return Reply({"success": True, "data": {"torrent_id": int(magnet[-1])}})
+
+    client = debrid(TorBox, tmp_path, Router(handler))
+    added = threading.Barrier(2, timeout=5)
+
+    def submit(job):
+        assert client.add(f"magnet:?xt=urn:btih:{job * 40}")
+        added.wait()
+        return client.last_job_id
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        assert list(pool.map(submit, ["5", "6"])) == ["5", "6"]
+    assert client.last_job_id == ""
+    assert client.add("magnet:?xt=urn:btih:" + "7" * 40)
+    assert not client.add("rejected")
+    assert client.last_job_id == ""
 
 
 def test_torbox_skips_a_torrent_no_longer_present(tmp_path):
