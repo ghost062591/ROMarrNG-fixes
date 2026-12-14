@@ -23483,6 +23483,7 @@ def serve(port: int = 6868, env: dict[str, str] | None = None):
     host = e.get("ROMARR_HOST", "0.0.0.0")
     # A configured TLS endpoint must never silently become plaintext.
     context = None
+    scheme = "http"
     cert, key = e.get("ROMARR_SSL_CERT", ""), e.get("ROMARR_SSL_KEY", "")
     if cert or key:
         import ssl
