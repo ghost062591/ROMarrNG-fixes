@@ -1,34 +1,23 @@
 # Changelog
 
-## [0.15.0] - Unreleased
+## [0.15.0] - 2026-12-14
 
 ### User-facing changes
 
 #### Added
 
-- **Desktop and mobile clients:** Integrated current upstream Android, Apple, Windows, and Chrome companion apps under ROMarrNG-owned package names and support links. Apple and store signing/publication remain disabled until fork-owned listings are registered.
-- **Packages:** Added and adapted AUR, Nix, Scoop, Chocolatey, Flatpak, winget, NAS, appliance, and Helm packaging definitions. Release automation now renders fork-owned versions, image references, and checksums from ROMarrNG assets.
-- **Integrations:** Added upstream connection providers, download clients, library utilities, and UI improvements while keeping SeerrNG's provider-scoped API key, request contract, idempotency, and DAT verification behavior.
+- **Packages:** ROMarrNG adds Android, Apple, Windows, Chrome clients plus AUR, Nix, Scoop, Chocolatey, Flatpak, winget, NAS, appliance, and Helm packages. Store publication remains gated until fork-owned listings exist. [@BlizzHacker](https://github.com/BlizzHacker) contributed [upstream commit a0b1a0ac](https://github.com/BlizzHacker/romarr/commit/a0b1a0ac111a0401453cd49b55719ab0baff7cf9); ROMarrNG adapted it.
+- **Integrations:** ROMarrNG adds connection providers, download clients, library utilities, and interface updates. SeerrNG's provider key, request contract, idempotency, and DAT verification remain supported. [@BlizzHacker](https://github.com/BlizzHacker) contributed [upstream commit a0b1a0ac](https://github.com/BlizzHacker/romarr/commit/a0b1a0ac111a0401453cd49b55719ab0baff7cf9); ROMarrNG adapted it.
+- **Downloads:** Completed downloads can now use VirusTotal SHA-256 reports to check archive contents and companion files before import. Detections are quarantined with their private snapshot; incomplete checks stay blocked. [@BlizzHacker](https://github.com/BlizzHacker) contributed the upstream idea in [PR #169](https://github.com/BlizzHacker/romarr/pull/169); ROMarrNG independently adapted it.
 
 #### Changed
 
-- **Fork identity:** Updated project documentation, app identifiers, package publishers, GHCR references, support links, and release destinations to ROMarrNG. Upstream store IDs and publishing accounts are not used.
-- **SeerrNG:** Preserved the dedicated integration API and documented its security and compatibility behavior; generic upstream integration routes remain compatible behind the scoped ROMarrNG gate.
+- **Packages:** Updated application identifiers, package publishers, GHCR references, support links, and release destinations to ROMarrNG. Store submissions use fork-owned listings; upstream store IDs and publishing accounts are not used.
 
 #### Fixed
 
-- **Upstream compatibility:** Restored complete DAT verification for multi-file games, preserved directory-based package layouts during import, exposed Switch identity in folder libraries, corrected PlayStation package classification, and restored local folder discovery for frontend metadata imports. Added the catalog database backup route and removed stale OpenAPI entries for handlers absent from this fork. These fixes were informed by the upstream application snapshot committed by [@BlizzHacker](https://github.com/BlizzHacker) in [ROMarr commit `a0b1a0ac111a0401453cd49b55719ab0baff7cf9`](https://github.com/BlizzHacker/romarr/commit/a0b1a0ac111a0401453cd49b55719ab0baff7cf9); ROMarrNG independently adapted and verified them for its library and SeerrNG contracts.
-- **Sign-in UI:** Imported the missing HTML escaping module used by error and Steam result pages, preventing runtime failures while rendering those views.
-
-#### Upstream attribution
-
-The current upstream source snapshot was committed by [@BlizzHacker](https://github.com/BlizzHacker) to [upstream ROMarr commit `a0b1a0ac111a0401453cd49b55719ab0baff7cf9`](https://github.com/BlizzHacker/romarr/commit/a0b1a0ac111a0401453cd49b55719ab0baff7cf9). The upstream project supplied the imported clients, integrations, package definitions, and application changes; ROMarrNG independently adapted and verified them. This source credit does not imply direct contribution to, endorsement of, or participation in ROMarrNG. Other previously reviewed upstream issues and pull requests remain recorded in [UPSTREAM_ATTRIBUTION.md](UPSTREAM_ATTRIBUTION.md).
-
-### Non-shipped items
-
-- Google Play, Apple App Store/TestFlight, Microsoft Store, and third-party catalog publication are not claimed as available. Their ROMarrNG identities are pending and workflows remain gated.
-- Upstream proposals not explicitly selected during synchronization are not claimed as implemented.
-
+- **Sign In:** Sign-in errors and Steam results now render without a missing HTML-escaping import. [@BlizzHacker](https://github.com/BlizzHacker) committed the fix upstream in [ROMarr commit a0b1a0ac111a0401453cd49b55719ab0baff7cf9](https://github.com/BlizzHacker/romarr/commit/a0b1a0ac111a0401453cd49b55719ab0baff7cf9); ROMarrNG independently adapted it.
+- **Compatibility:** Fixed multi-file DAT checks, directory package layouts, Switch identity in folder libraries, PlayStation classification, frontend metadata imports, and catalog backups. [@BlizzHacker](https://github.com/BlizzHacker) contributed [upstream commit a0b1a0ac](https://github.com/BlizzHacker/romarr/commit/a0b1a0ac111a0401453cd49b55719ab0baff7cf9); ROMarrNG independently adapted and verified it.
 
 ## [0.14.27] - 2026-12-14
 
