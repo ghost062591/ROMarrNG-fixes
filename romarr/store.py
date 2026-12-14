@@ -387,6 +387,10 @@ DEFAULT_SETTINGS: dict[str, Any] = {
     # historical fallback); "strict" treats the list as an allowlist.
     "region_mode": "prefer",
     "rename_on_import": True,
+    "virustotal_enabled": False,
+    "virustotal_api_key": "",
+    "virustotal_threshold": 2,
+    "virustotal_block_unknown": False,
     # Refuse a completed download on a cartridge platform when a DAT for that
     # platform is loaded and the bytes match none of it (#505). Disc sets and
     # arcade romsets keep importing unverified, where exact matching is not

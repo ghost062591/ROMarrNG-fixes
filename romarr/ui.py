@@ -10220,13 +10220,14 @@ RENDER.patches=async()=>{
 RENDER.history=async()=>{
   const d=await j('/api/v1/history?limit=100');
   $('#page').innerHTML=d.items.length?`<table><thead><tr><th>When</th><th>Event</th>
-    <th>Game</th><th>Platform</th><th>Release</th><th>Indexer</th></tr></thead><tbody>
+    <th>Game</th><th>Platform</th><th>Release</th><th>Indexer</th><th>Details</th></tr></thead><tbody>
     ${d.items.map(e=>`<tr><td style="color:var(--dim)" title="${esc(e.at)}">${esc(fmtDateTime(e.at))}</td>
       <td><span class="pill ${esc(e.kind)}">${esc(e.kind)}</span></td>
       <td>${esc(e.game)}</td><td>${esc(e.platform)}</td>
       <td style="color:var(--dim)">${esc(e.release||'—')}
         ${(e.kind==='compress'||e.kind==='unpack')&&e.detail?`<div class="help">${esc(e.detail)}</div>`:''}</td>
-      <td style="color:var(--dim)">${esc(e.indexer||'—')}</td></tr>`).join('')}</tbody></table>`
+      <td style="color:var(--dim)">${esc(e.indexer||'—')}</td>
+      <td>${esc(e.detail||'—')}</td></tr>`).join('')}</tbody></table>`
     :'<div class="empty">No history yet.</div>';
 };
 
@@ -10674,9 +10675,10 @@ RENDER.media=()=>settingsPage('Media Management',
   +chk('scanner_mwm_enabled','Require an antivirus result from MoveWeight Manager',SETTINGS.scanner_mwm_enabled)
   +fld('scanner_mwm_url','MoveWeight Manager URL',SETTINGS.scanner_mwm_url||'','text',
        'placeholder="https://mwm.example.com"')
-  +chk('scanner_vt_enabled','Require a known VirusTotal hash report before importing',SETTINGS.scanner_vt_enabled)
+  +chk('scanner_vt_enabled','Use the host-provided VirusTotal key for direct and unpacked-file scans',SETTINGS.scanner_vt_enabled)
   +`<p class="help">MWM needs ROMARR_MWM_TOKEN on this host and access to the same file paths.
-      VirusTotal needs ROMARR_VIRUSTOTAL_API_KEY. It receives file hashes only.
+      Direct and unpacked-file VirusTotal scans need ROMARR_VIRUSTOTAL_API_KEY.
+      The separate completed-download screening setting below uses its saved key.
       Enabled scanners must finish before a manual or completed download import can proceed.</p>`
   +chk('scan_extracted_files','Also scan the files an archive unpacks to, before they reach the library',SETTINGS.scan_extracted_files!==false)
   +chk('unpack_pc_repacks','Unpack FitGirl and DODI PC repacks into a game folder before import',SETTINGS.unpack_pc_repacks)
@@ -10686,6 +10688,13 @@ RENDER.media=()=>settingsPage('Media Management',
   +chk('clamav_enabled','Scan downloads with ClamAV before importing them',SETTINGS.clamav_enabled)
   +fld('clamav_address','ClamAV address',SETTINGS.clamav_address||'','text',
      'placeholder="tcp://clamav:3310 or /run/clamav/clamd.sock"')
+  +`<button class="btn ghost" id="clamav-test" type="button">Test ClamAV connection</button>
+    <p class="help" id="clamav-test-status" role="status" aria-live="polite"></p>`
+  +chk('virustotal_enabled','Screen completed downloads and archive contents with VirusTotal before import',SETTINGS.virustotal_enabled)
+  +fld('virustotal_api_key','VirusTotal API key',SETTINGS.virustotal_api_key||'','password','autocomplete="new-password"')
+  +fld('virustotal_threshold','VirusTotal detection threshold',SETTINGS.virustotal_threshold||2,'number','min="1" max="1000" step="1"')
+  +chk('virustotal_block_unknown','Hold files with no VirusTotal report',SETTINGS.virustotal_block_unknown)
+  +`<details><summary>Quarantined downloads</summary><div id="quarantine-list" aria-live="polite"></div></details>`
   +`<div style="color:var(--dim);font-size:11.5px;margin:-6px 0 12px">
      An infected download is refused and blocklisted; while ClamAV cannot be
      reached, finished downloads wait instead of going in unscanned. System &rarr;
@@ -10730,6 +10739,28 @@ RENDER.media=()=>settingsPage('Media Management',
     // XCI compression usually fails its round-trip; say so when it is ticked.
     const box=document.querySelector('[data-k="compress_switch_xci"]');
     if(!box) return;
+    const test=$('#clamav-test'), status=$('#clamav-test-status');
+    test.onclick=async()=>{
+      test.disabled=true; status.textContent='Testing ClamAV…';
+      try{
+        const result=await j('/api/v1/security/clamav/test',{method:'POST',
+          headers:{'content-type':'application/json'},body:JSON.stringify({
+            clamav_address:$('#s-clamav_address').value.trim()})});
+        status.textContent=result.message||'Could not test ClamAV.';
+      }catch(_){status.textContent='Could not test ClamAV. Check the address.';}
+      finally{test.disabled=false;}
+    };
+    const quarantine=$('#quarantine-list');
+    quarantine.parentElement.addEventListener('toggle',async()=>{
+      if(!quarantine.parentElement.open)return;
+      quarantine.textContent='Loading quarantine…';
+      try{
+        const {items}=await j('/api/v1/security/quarantine');
+        quarantine.innerHTML=items.length?`<ul>${items.map(item=>`<li>
+          <b>${esc(item.name)}</b> · ${esc(fmtDateTime(item.at))}
+          <div>${esc(item.detail)}</div></li>`).join('')}</ul>`:'No quarantined downloads.';
+      }catch(_){quarantine.textContent='Could not load quarantine.';}
+    });
     box.onchange=()=>{
       $('#s-xci-warn').style.display=box.checked?'':'none';
       if(box.checked) toast(XCI_WARNING);

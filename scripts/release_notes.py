@@ -383,10 +383,34 @@ def command_assemble(arguments: argparse.Namespace) -> int:
         for error in errors:
             print(f"- {error}", file=sys.stderr)
         return 1
+    changelog = Path(arguments.changelog).read_text(encoding="utf-8")
     if not notes:
+        sections = list(re.finditer(r"(?m)^## .+$", changelog))
+        current_section = ""
+        if sections:
+            section_end = sections[1].start() if len(sections) > 1 else len(changelog)
+            current_section = changelog[sections[0].start():section_end]
+        prepared = re.search(
+            r"(?ms)^### User-facing changes\s*\n(.*?)(?=^### |\Z)",
+            current_section,
+        )
+        has_prepared_notes = bool(
+            prepared
+            and re.search(r"(?m)^- \*\*[^*\n]+:\*\* .+\S", prepared.group(1))
+        )
+        if (
+            arguments.allow_existing_prepared_changelog
+            and arguments.require_prepared_changelog
+            and has_prepared_notes
+        ):
+            write_text(arguments.output, changelog)
+            print(
+                "Using the prepared changelog; its release-note fragments are "
+                "already present in the previous tag."
+            )
+            return 0
         print("The generated release notes contain no entries.", file=sys.stderr)
         return 1
-    changelog = Path(arguments.changelog).read_text(encoding="utf-8")
     curated_notes = format_curated_notes(notes)
     if arguments.require_prepared_changelog:
         # Only inspect the newest release section. Searching the whole file
@@ -559,6 +583,14 @@ def build_parser() -> argparse.ArgumentParser:
     assemble.add_argument("--changelog", required=True)
     assemble.add_argument("--output", required=True)
     assemble.add_argument("--require-prepared-changelog", action="store_true")
+    assemble.add_argument(
+        "--allow-existing-prepared-changelog",
+        action="store_true",
+        help=(
+            "when the fragment range is empty, accept the current changelog section "
+            "only if it already contains formatted user-facing entries"
+        ),
+    )
     assemble.set_defaults(handler=command_assemble)
 
     prepare = commands.add_parser("prepare", help="prepend a generated release section to CHANGELOG.md")

@@ -41,7 +41,7 @@ import dataclasses
 import json
 from collections import OrderedDict
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import ExitStack, contextmanager, suppress
+from contextlib import ExitStack, contextmanager, nullcontext, suppress
 from copy import copy, deepcopy
 import logging
 from typing import Iterator, NamedTuple
@@ -95,6 +95,7 @@ from . import health, support_bundle  # Health page, redacted support bundle
 from . import plugin_dashboard  # per-plugin dashboard (settings, how-to, try it)
 from .discord_bot import DiscordBot
 from . import clamav, scanners, nup, mdm
+from .malware import DownloadScreening, MalwareFound, ScanHeld, overlaps
 from . import repack_unpack
 from . import builtin_plugins  # add-on connections switch on here
 from .emulators import EmulatorHub
@@ -116,6 +117,7 @@ from . import switch_compress, switch_nsz, switch_pack
 from .switch_report import report as build_switch_report
 from .titled import (classify_tid, TitleDBIndex, build_index as build_titled_index,
                      identify_switch_rom, validate_switch_rom)
+from .profiles import normalise_infohash
 from .downloaders import (
     Transmission, Blackhole, CLIENT_TYPES, DebridClient, HubDownloader, NZBGet, NzbgetConfig, SABnzbd, SabConfig, SiteDownloader, build_client,
     TorBox, accepts_unverified_torrent, active_torrent_queue_hash, hand_off_with_id, match_queue_item, matching_queue_items, merge_secrets, pick_client, redact,
@@ -187,7 +189,8 @@ from .selection import (Release, best_release, clean_group_name, infer_platform,
 from .game_packages import (BASE, DEFAULT_PARTS, GAME_FOLDER_LIBRARIES, PACKAGE_PLATFORMS, PARTS,
                             describe_parts, imported_role, normalise_parts)
 from . import portal_player, portal_socket
-from .store import Event, QueueItem, SeerrRequest, Store, SwitchCompressionJob, now_iso
+from .store import (DEFAULT_SETTINGS, Event, QueueItem, SeerrRequest, Store,
+                    SwitchCompressionJob, now_iso)
 from .ui import favicon_svg as ui_favicon_svg
 from .ui import web_manifest, service_worker, app_icon
 from .ui import page as ui_page
@@ -1828,6 +1831,8 @@ class ROMarr:
         # lost everything you had asked for, which is the difference between a
         # tool and a demo.
         self.store = Store(e.get("ROMARR_DATA", "/opt/romarr/romarr.json"), env=e)
+        self.download_screening = DownloadScreening(
+            self.store.path.with_name(f".{self.store.path.stem}-download-screening"))
         # Large inventories and durable request work live beside the JSON
         # settings store; an explicit path supports isolated deployments.
         catalog_path = e.get("ROMARR_CATALOG_DATA") or str(
@@ -7887,6 +7892,8 @@ class ROMarr:
         source = Path(path)
         if not source.exists():
             return {"ok": False, "reason": f"{path} does not exist"}
+        if overlaps(source, self.download_screening.root):
+            return {"ok": False, "reason": "Screening storage is private and cannot be imported."}
 
         clean_slug = str(platform_slug or "").strip()
         if clean_slug:
@@ -15991,7 +15998,11 @@ class ROMarr:
         if name == "ImportCompleted":
             done = self.import_finished()
             waiting = [r for r in done if r.get("waiting")]
-            message = f"Imported {len(done) - len(waiting)}"
+            imported_count = sum(bool(item.get("ok")) for item in done)
+            blocked = sum("security" in item for item in done)
+            message = f"Imported {imported_count}"
+            if blocked:
+                message += f"; {blocked} blocked by download screening"
             if waiting:
                 # A repack still unpacking or waiting for its scan has not
                 # imported. With automatic import off, nothing else will.
@@ -16541,6 +16552,25 @@ class ROMarr:
                     if group:
                         self.notify(import_digest(group))
 
+    def _record_screening(self, state, name, platform, detail, items=()):
+        """Persist one screening result and update affected queue rows."""
+        with self._lock:
+            for item in items:
+                if item.state not in ("imported", "import-failed", "quarantined"):
+                    item.state = state
+                    item.detail = detail
+                    item.release_fault = False
+        self.store.record(Event(kind=state, game=name, release=name,
+                                platform=platform.slug, detail=detail))
+        if state == "scan-passed":
+            log.info("Download screening passed for %r: %s", name, detail)
+        else:
+            log.warning("Download screening %s for %r: %s", state, name, detail)
+            self.notify(Message(event=state,
+                                title="Download quarantined" if state == "quarantined"
+                                else "Download held for security review",
+                                body=f"{name}: {detail}"))
+
     def _import_finished(self, *, retry_failed: bool = True,
                          messages: list[Message] | None = None) -> list[dict]:
         """Import anything the download client has completed.
@@ -16568,6 +16598,23 @@ class ROMarr:
 
         results = []
         compression_candidates = []
+        settings = dict(self.store.settings)
+        screening = bool(settings.get("virustotal_enabled"))
+        screening_settings = {
+            **settings,
+            # ROMarrNG already supports ClamAV, Defender and MWM through its
+            # scanner adapter. The recursive quarantine stage handles the
+            # optional VirusTotal setting without running ClamAV twice.
+            "clamav_enabled": False,
+            "virustotal_enabled": screening,
+            "virustotal_api_key": (settings.get("virustotal_api_key")
+                                    or self._env.get("ROMARR_VIRUSTOTAL_API_KEY", "")),
+            "virustotal_threshold": (1 if settings.get("scanner_vt_enabled")
+                                     else settings.get("virustotal_threshold", 2)),
+            "virustotal_block_unknown": (settings.get("scanner_vt_enabled")
+                                         or settings.get("virustotal_block_unknown", False)),
+        }
+        screened = set()
         finished = []
         for client in self.clients:
             if not getattr(client, "configured", True):
@@ -16695,6 +16742,25 @@ class ROMarr:
                                             platform=platform.slug, detail=detail))
                     results.append({"name": name, "ok": False, "reason": detail})
                     continue
+            security_siblings = matching_queue_items(
+                self.queue, torrent, client_id=client_id)
+            transfer_id = normalise_infohash(torrent.get("hash")) or torrent.get("id")
+            incident_id = hashlib.sha256(json.dumps(
+                [client_id, transfer_id or [name, str(path)]]).encode()).hexdigest()
+            if self.download_screening.quarantined(incident_id):
+                detail = f"Transfer already quarantined ({incident_id})."
+                self._record_screening("quarantined", name, platform, detail,
+                                       security_siblings)
+                results.append({"name": name, "ok": False, "reason": detail,
+                                "security": "quarantined"})
+                continue
+            if (queue_item is not None and queue_item.state == "scan-held"
+                    and not (screening and retry_failed)):
+                continue
+            if screening and incident_id in screened:
+                continue
+            if screening:
+                screened.add(incident_id)
             if self._review_unchanged(queue_item, path):
                 # Waiting on a person in Queue, and nothing on disk moved: the
                 # preview, virus scan and archive reads would only repeat the
@@ -16842,29 +16908,63 @@ class ROMarr:
                     continue
 
             from .library import UnsupportedNestedArchive
+            target_root = self.library_root(target_cfg)
+            stage = nullcontext((path, ""))
+            if screening:
+                roots = [target_root, self.library]
+                roots.extend(self.library_root(cfg) for cfg, _ in self.game_libraries)
+                stage = self.download_screening.stage(
+                    path, roots, screening_settings,
+                    {"id": incident_id, "name": name, "platform": platform.slug,
+                     "at": datetime.now(timezone.utc).isoformat()})
             try:
-                outcomes = import_rom(
-                    path, platform, self.library_root(target_cfg),
-                    dats=self.dats,
-                    require_verified=self._require_verified_import(platform),
-                    disc_client=self._disc_match_client(platform.slug),
-                    rename=bool(self.store.settings.get("rename_on_import", True)),
-                    # A private unpack folder is linked, not copied: nothing else
-                    # writes to it and it is removed after the sweep.
-                    prefer_hardlinks=(unpacked is not None
-                                      or bool(self.store.settings.get("prefer_hardlinks", False))),
-                    switch_extras=bool(self.store.settings.get("switch_attach_extras", True)),
-                    package_folders=self._package_folders(target_cfg),
-                    game_title=getattr(queue_item, "game", "") or "",
-                    package_roles=package_roles,
-                    layout=self.library_layout(target_cfg),
-                    translation=is_translation(name),
-                    platform_folders=target_folders,
-                    member_paths=members,
-                    staged_scan=self._extracted_scanner(name, platform, queue_item),
-                    **self._import_hash_options(),
-                    **({"selected_primaries": selected_primaries} if selected_primaries is not None else {}),
-                    **({"bundle_routes": bundle_routes} if bundle_routes is not None else {}))
+                if screening and not raw_download_path:
+                    raise ScanHeld("download client did not report a completed path")
+                with stage as (screened_path, security_detail):
+                    if security_detail:
+                        self._record_screening("scan-passed", name, platform,
+                                               security_detail)
+                        with self._lock:
+                            for item in security_siblings:
+                                if item.state == "scan-held":
+                                    item.state = "grabbed"
+                                    item.detail = ""
+                    screened_members = members
+                    if members is not None:
+                        screened_members = ([screened_path] if path.is_file() else
+                                            [screened_path / member.relative_to(path)
+                                             for member in members])
+                    outcomes = import_rom(
+                        screened_path, platform, target_root,
+                        dats=self.dats,
+                        require_verified=self._require_verified_import(platform),
+                        disc_client=self._disc_match_client(platform.slug),
+                        rename=bool(settings.get("rename_on_import", True)),
+                        # A private unpack folder is linked, not copied: nothing else
+                        # writes to it and it is removed after the sweep.
+                        prefer_hardlinks=(unpacked is not None
+                                          or bool(settings.get("prefer_hardlinks", False))),
+                        switch_extras=bool(settings.get("switch_attach_extras", True)),
+                        package_folders=self._package_folders(target_cfg),
+                        game_title=getattr(queue_item, "game", "") or "",
+                        package_roles=package_roles,
+                        layout=self.library_layout(target_cfg),
+                        translation=is_translation(name),
+                        platform_folders=target_folders,
+                        member_paths=screened_members,
+                        staged_scan=self._extracted_scanner(name, platform, queue_item),
+                        **self._import_hash_options(),
+                        **({"selected_primaries": selected_primaries} if selected_primaries is not None else {}),
+                        **({"bundle_routes": bundle_routes} if bundle_routes is not None else {}))
+            except (MalwareFound, ScanHeld) as exc:
+                state = "quarantined" if isinstance(exc, MalwareFound) else "scan-held"
+                detail = str(exc)
+                if state == "quarantined":
+                    detail += f"; quarantined transfer {incident_id}"
+                self._record_screening(state, name, platform, detail, security_siblings)
+                results.append({"name": name, "ok": False, "reason": detail,
+                                "library": label, "security": state})
+                continue
             except UnsupportedNestedArchive as exc:
                 game_title = (queue_item.game if queue_item and getattr(queue_item, "game", "") else name)
                 detail = f"unsupported nested archive: {exc}"
@@ -19613,6 +19713,8 @@ def make_handler(service: ROMarr):
                 })
             if route.path == "/api/v1/library/schema":
                 return self._json(200, {"types": LIBRARY_TYPES})
+            if route.path == "/api/v1/security/quarantine":
+                return self._json(200, {"items": service.download_screening.incidents()})
             if route.path == "/api/v1/library/scrape/status":
                 return self._json(200, service.scrape_library_status())
             if route.path == "/api/v1/backlog":
@@ -22582,6 +22684,20 @@ def make_handler(service: ROMarr):
                 platform_name = str(body.get("platform") or "").strip()
                 return self._json(
                     200, service.grab_candidate(release_id, platform_name))
+            if route.path == "/api/v1/security/clamav/test":
+                from .settings_security import validate_settings
+                settings = {**service.store.settings,
+                            **{key: body[key] for key in ("clamav_address",)
+                               if key in body}}
+                validate_settings(settings, DEFAULT_SETTINGS)
+                try:
+                    address = str(settings.get("clamav_address") or "").strip()
+                    if not address:
+                        raise clamav.ScanUnavailable("enter a ClamAV address")
+                    version = clamav.version(address)
+                except clamav.ScanUnavailable as exc:
+                    return self._json(200, {"ok": False, "message": str(exc)})
+                return self._json(200, {"ok": True, "message": f"ClamAV {version} responded."})
             if route.path == "/api/import":
                 return self._json(200, {"imported": service.import_finished()})
             if route.path in ("/api/v1/downloadclient", "/api/v1/indexer"):

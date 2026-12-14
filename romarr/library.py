@@ -477,9 +477,14 @@ class _ZipSource(_Source):
         if archive is not None:
             archive.close()
 
-    def names(self):
+    def names(self, *, strict: bool = False):
         with self._reader() as archive:
-            return safe_members(archive, self.path.parent)
+            names = safe_members(archive, self.path.parent)
+            if strict:
+                files = [info for info in archive.infolist() if not info.is_dir()]
+                if len(names) != len(files):
+                    raise ValueError("archive contains unsafe member names")
+            return names
 
     def all_member_names(self) -> list[str]:
         """Every file entry, including any `names()` refuses as unsafe."""
@@ -553,10 +558,14 @@ class _BsdtarSource(_Source):
     #: Text encoding of the list command's output; None is the locale's.
     _list_encoding: str | None = None
 
-    def names(self):
+    def names(self, *, strict: bool = False):
         out = self._run(self._list_command(), text=True, encoding=self._list_encoding)
-        return [n for n in self._list(out.stdout)
-                if n and not n.endswith("/") and is_safe_name(n, self.path.parent)]
+        names = [n for n in self._list(out.stdout)
+                 if n and not n.endswith("/")]
+        safe = [n for n in names if is_safe_name(n, self.path.parent)]
+        if strict and len(safe) != len(names):
+            raise ValueError("archive contains unsafe member names")
+        return safe
 
     def read(self, name):
         data = self._run(self._extract_command(name)).stdout
@@ -1410,6 +1419,24 @@ def _source_for(download: Path, platform: Platform | None = None, *,
         src = _BsdtarSource(download, tool)
         return _maybe_wrap_mixed_nested(src, platform, staging_budget=staging_budget)
     return _PathSource(download, member_paths)
+
+
+def archive_source(download: Path) -> _ZipSource | _BsdtarSource | None:
+    """Open one supported archive layer for recursive malware screening."""
+    download = Path(download)
+    if not download.is_file() or download.is_symlink():
+        return None
+    suffix = download.suffix.lower()
+    if suffix in _STDLIB_ARCHIVES:
+        check_zip_central_directory(download, max_members=MAX_OUTER_ZIP_MEMBERS)
+        return _ZipSource(download)
+    if suffix not in ARCHIVE_SUFFIXES or not has_supported_bsdtar_signature(download):
+        return None
+    tool = bsdtar_path()
+    if tool is None:
+        raise MissingArchiveTool(
+            f"{download.name} is an archive and bsdtar is not installed")
+    return _BsdtarSource(download, tool)
 
 
 def _maybe_wrap_mixed_nested(

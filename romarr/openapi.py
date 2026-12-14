@@ -807,6 +807,8 @@ DESCRIPTIONS: dict[str, tuple[str, str]] = {
     "/api/v1/library/test": ("POST", "Test one library server."),
     "/api/v1/library/scrape": ("POST", "Box art and metadata for a Folder or RetroBat library (`library` = its id). Without `apply` it previews from disk and spends no provider quota; with `apply` it starts a background run (`limit` games, default 200) that never overwrites existing media or gamelist fields."),
     "/api/v1/library/scrape/status": ("GET", "Progress of the current or last media scrape."),
+    "/api/v1/security/quarantine": ("GET", "List stored download quarantine incidents."),
+    "/api/v1/security/clamav/test": ("POST", "Test the configured or submitted ClamAV connection address."),
     "/api/v1/backlog": ("GET", "List play-status backlog entries and counts. never_played=1 filters to entries without logged play time."),
     "/api/v1/backlog/browser-play": ("POST", "Start, pulse or close an opt-in visible EmulatorJS play lease for a known RomM game."),
     "/api/v1/backlog/roulette": ("GET", "Spin Backlog Roulette to pick a random unplayed game from the library."),

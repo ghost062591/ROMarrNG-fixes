@@ -138,7 +138,7 @@ def atomic_directory(root, destination, write, *, overwrite=False):
 def source_file(path):
     path = Path(path)
     with directory_fd(path.parent) as parent:
-        fd = os.open(path.name, os.O_RDONLY | os.O_NOFOLLOW, dir_fd=parent)
+        fd = os.open(path.name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=parent)
         with os.fdopen(fd, "rb") as source:
             if not stat.S_ISREG(os.fstat(source.fileno()).st_mode):
                 raise OSError("source is not a regular file")

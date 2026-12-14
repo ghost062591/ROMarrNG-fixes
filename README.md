@@ -31,7 +31,7 @@ Find games, verify ROMs, and import them into your library.
 
 ## What's new
 
-Read the [latest stable release](https://github.com/snapetech-org/ROMarrNG/releases/latest) for current changes and downloads, or browse the [release history](https://github.com/snapetech-org/ROMarrNG/releases) for earlier updates. Optional plugins use the upstream [ROM Hub catalog and plugin API](https://github.com/BlizzHacker/rom-hub/blob/master/docs/PLUGINS.md).
+Read the [latest stable release](https://github.com/snapetech-org/ROMarrNG/releases/latest) for current changes and downloads, or browse the [release history](https://github.com/snapetech-org/ROMarrNG/releases) for earlier updates. Completed downloads can be checked before import; see [download screening](docs/download-screening.md). Optional plugins use the upstream [ROM Hub catalog and plugin API](https://github.com/BlizzHacker/rom-hub/blob/master/docs/PLUGINS.md).
 
 ## Install in one line
 

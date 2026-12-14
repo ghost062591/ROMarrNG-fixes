@@ -76,6 +76,16 @@ The commit range contains many upstream changes. Existing source records above r
 - Upstream proposals and issue/PR ideas not explicitly selected in the migrated implementation: **not individually reviewed and not claimed as implemented**.
 - ROMarrNG SeerrNG integration contract and scoped provider authentication: **retained and maintained by this fork**; upstream generic integration behavior does not supersede the dedicated contract.
 
+## Download screening
+
+- [PR #68](https://github.com/BlizzHacker/romarr/pull/68) — [@0zLloen](https://github.com/0zLloen) contributed streamed ClamAV checks before import to upstream ROMarr. ROMarrNG independently adapted the pre-import check and holds transfers when ClamAV cannot scan them.
+- [PR #169](https://github.com/BlizzHacker/romarr/pull/169) — [@BlizzHacker](https://github.com/BlizzHacker) contributed upstream import screening with VirusTotal and private snapshots. ROMarrNG independently adapted hash lookups and screening of the private copy used for completed-download imports.
+
+### Reviewed upstream behavior outside this release
+
+- [PR #68](https://github.com/BlizzHacker/romarr/pull/68) — [@0zLloen](https://github.com/0zLloen) contributed an oversized-stream exception upstream. ROMarrNG holds incomplete scans for review, so that exception was declined.
+- [PR #169](https://github.com/BlizzHacker/romarr/pull/169) — [@BlizzHacker](https://github.com/BlizzHacker) contributed upstream scanner integrations for emulator installation and manual imports. Those workflows and the Defender and MWM providers are outside the completed-download screening scope.
+
 ## Embedded Switch identification — additional format and design sources
 
 The feature requested directly for ROMarrNG on 2026-12-07 is independently

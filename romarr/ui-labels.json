@@ -29129,6 +29129,69 @@
       "translationHashes": {},
       "translationStatus": {},
       "translationReview": {}
+    },
+    "ui.held-for-security-review.aaecfa6a94": {
+      "source": "Held for security review",
+      "sourceHash": "aaecfa6a946e7b7ae0b86064506d0dbb06933d3da272c374074dbabbbf56b008",
+      "translations": {
+        "ar": "معلّق للمراجعة الأمنية",
+        "de": "Zur Sicherheitsprüfung zurückgehalten",
+        "es": "Retenido para revisión de seguridad",
+        "fr": "En attente d’un contrôle de sécurité",
+        "hi": "सुरक्षा समीक्षा के लिए रोका गया",
+        "id": "Ditahan untuk peninjauan keamanan",
+        "ja": "セキュリティ確認のため保留",
+        "ko": "보안 검토를 위해 보류됨",
+        "pt-BR": "Retido para análise de segurança",
+        "vi": "Tạm giữ để kiểm tra bảo mật",
+        "zh-Hans": "已暂停，等待安全审核",
+        "zh-Hant": "已暫停，等待安全審查"
+      },
+      "translationHashes": {},
+      "translationStatus": {},
+      "translationReview": {}
+    },
+    "ui.screening-passed.e934d4c8e8": {
+      "source": "Screening passed",
+      "sourceHash": "e934d4c8e8c7af8e4b21d9d80ae0bd12c7fa8c46967aef8187f677208c9cb064",
+      "translations": {
+        "ar": "اجتاز الفحص",
+        "de": "Sicherheitsprüfung bestanden",
+        "es": "Análisis superado",
+        "fr": "Contrôle réussi",
+        "hi": "जाँच सफल",
+        "id": "Lolos pemindaian",
+        "ja": "スキャン合格",
+        "ko": "검사 통과",
+        "pt-BR": "Verificação concluída com sucesso",
+        "vi": "Đã qua kiểm tra",
+        "zh-Hans": "扫描通过",
+        "zh-Hant": "掃描通過"
+      },
+      "translationHashes": {},
+      "translationStatus": {},
+      "translationReview": {}
+    },
+    "ui.quarantined.bb132e07e0": {
+      "source": "Quarantined",
+      "sourceHash": "bb132e07e0f3fd1357a6baf6d035d3200a5037f0d1f5d72c36e41df451669177",
+      "translations": {
+        "ar": "في الحجر",
+        "de": "In Quarantäne",
+        "es": "En cuarentena",
+        "fr": "En quarantaine",
+        "hi": "क्वारंटीन में",
+        "id": "Dikarantina",
+        "ja": "隔離済み",
+        "ko": "격리됨",
+        "pt-BR": "Em quarentena",
+        "vi": "Đã cách ly",
+        "zh-Hans": "已隔离",
+        "zh-Hant": "已隔離"
+      },
+      "translationHashes": {},
+      "translationStatus": {},
+      "translationReview": {}
     }
   }
 }

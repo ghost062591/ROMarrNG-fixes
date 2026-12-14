@@ -5,11 +5,14 @@ name: docker
 # than no published image, because somebody else is now running it.
 
 
-run-name: ${{ inputs.release_tag != '' && format('action:{0}:pool:{1}:tag:{2}', inputs.action, inputs.runner_pool, inputs.release_tag) || format('action:{0}:pool:{1}', inputs.action || 'ci', inputs.runner_pool || 'public') }}
+run-name: ${{ format('action:{0}:pool:{1}:tag:{2}', inputs.action || (github.event_name == 'release' && 'publish' || 'ci'), inputs.runner_pool || 'public', inputs.release_tag || github.event.release.tag_name || '') }}
 on:
   push:
     branches: [main]
   pull_request:
+
+  release:
+    types: [published]
 
   workflow_dispatch:
     inputs:
@@ -31,7 +34,7 @@ on:
 # Keep every compatible hosted build. Explicit stable releases share a queue so
 # an older publish cannot overwrite aliases after a newer release.
 concurrency:
-  group: docker-${{ inputs.release_tag != '' && 'stable-releases' || github.run_id }}
+  group: docker-${{ inputs.release_tag != '' || github.event_name == 'release' && 'stable-releases' || github.run_id }}
   queue: max
   cancel-in-progress: false
 
@@ -177,7 +180,7 @@ jobs:
         if: github.event_name != 'pull_request'
         uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
         with:
-          ref: ${{ inputs.release_tag || github.sha }}
+          ref: ${{ inputs.release_tag || github.event.release.tag_name || github.sha }}
           fetch-depth: 0
           persist-credentials: false
 
@@ -200,10 +203,10 @@ jobs:
             org.opencontainers.image.description=The *arr for games: request a ROM, ROMarr finds it via Prowlarr, grabs it, and files it into your game library
           tags: |
             type=raw,value=nightly,enable={{is_default_branch}}
-            type=raw,value=latest,enable=${{ (github.event_name == 'workflow_dispatch' && inputs.release_tag != '') }}
-            type=raw,value=main,enable=${{ (github.event_name == 'workflow_dispatch' && inputs.release_tag != '') }}
-            type=raw,value=master,enable=${{ (github.event_name == 'workflow_dispatch' && inputs.release_tag != '') }}
-            type=raw,value=stable,enable=${{ (github.event_name == 'workflow_dispatch' && inputs.release_tag != '') }}
+            type=raw,value=latest,enable=${{ (github.event_name == 'workflow_dispatch' && inputs.release_tag != '' && !contains(inputs.release_tag, '-')) || (github.event_name == 'release' && !contains(github.event.release.tag_name, '-')) }}
+            type=raw,value=main,enable=${{ (github.event_name == 'workflow_dispatch' && inputs.release_tag != '' && !contains(inputs.release_tag, '-')) || (github.event_name == 'release' && !contains(github.event.release.tag_name, '-')) }}
+            type=raw,value=master,enable=${{ (github.event_name == 'workflow_dispatch' && inputs.release_tag != '' && !contains(inputs.release_tag, '-')) || (github.event_name == 'release' && !contains(github.event.release.tag_name, '-')) }}
+            type=raw,value=stable,enable=${{ (github.event_name == 'workflow_dispatch' && inputs.release_tag != '' && !contains(inputs.release_tag, '-')) || (github.event_name == 'release' && !contains(github.event.release.tag_name, '-')) }}
             type=raw,value=${{ inputs.release_tag }},enable=${{ inputs.release_tag != '' }}
             type=raw,value=alpha,enable=${{ startsWith(github.ref, 'refs/tags/') && contains(github.ref_name, '-alpha.') }}
             type=raw,value=beta,enable=${{ startsWith(github.ref, 'refs/tags/') && contains(github.ref_name, '-beta.') }}
@@ -218,26 +221,27 @@ jobs:
 
       - name: Validate release tag
         id: release
-        if: inputs.release_tag != ''
+        if: (inputs.release_tag != '' && !contains(inputs.release_tag, '-')) || (github.event_name == 'release' && !contains(github.event.release.tag_name, '-'))
         shell: bash
         env:
-          TAG: ${{ inputs.release_tag }}
-          ACTION: ${{ inputs.action }}
+          TAG: ${{ inputs.release_tag || github.event.release.tag_name }}
+          ACTION: ${{ inputs.action || (github.event_name == 'release' && 'publish' || 'ci') }}
         run: |
           set -euo pipefail
           if [[ "$ACTION" != "publish" ]]; then
             echo "An explicit release tag requires action=publish."
             exit 1
           fi
-          version="$(sed -n 's/^VERSION = "\([^"]*\)"/\1/p' romarr/app.py | head -n 1)"
-          if [[ "$TAG" != "v$version" ]]; then
-            echo "Tag $TAG does not match ROMarr.VERSION $version."
+          if [[ ! "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-(alpha|beta|rc)\.[0-9]+)?$ ]]; then
+            echo "Release tag must use vMAJOR.MINOR.PATCH with an optional alpha, beta or rc stage."
             exit 1
           fi
-          if [[ ! "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
-            echo "Release tag must use vMAJOR.MINOR.PATCH."
+          checked_tag="$(git describe --tags --exact-match HEAD)"
+          if [[ "$TAG" != "$checked_tag" ]]; then
+            echo "Tag $TAG does not match the checked-out tag $checked_tag."
             exit 1
           fi
+          python scripts/release/release_cli.py resolve --tag "$TAG" --root .
           git fetch origin main:refs/remotes/origin/main
           git merge-base --is-ancestor "$(git rev-parse HEAD)" origin/main || {
             echo "Release tag $TAG is not on main."
@@ -248,7 +252,7 @@ jobs:
             echo "Release tag $TAG is older than the latest version tag $latest_tag."
             exit 1
           fi
-          echo "version=$version" >> "$GITHUB_OUTPUT"
+          echo "version=${TAG#v}" >> "$GITHUB_OUTPUT"
 
       - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
       # The suite gates the code; nothing gated the image. A broken entrypoint,
@@ -437,7 +441,7 @@ jobs:
           provenance: false
 
       - name: Verify stable image aliases
-        if: inputs.release_tag != ''
+        if: inputs.release_tag != '' || github.event_name == 'release'
         env:
           VERSION: ${{ steps.release.outputs.version }}
         run: python scripts/check_stable_image_tags.py --version "$VERSION"
@@ -509,10 +513,10 @@ jobs:
 
       - name: Resolve release version
         id: release
-        if: inputs.release_tag != ''
+        if: inputs.release_tag != '' || github.event_name == 'release'
         shell: bash
         env:
-          RELEASE_TAG: ${{ inputs.release_tag }}
+          RELEASE_TAG: ${{ inputs.release_tag || github.event.release.tag_name }}
         run: echo "version=${RELEASE_TAG#v}" >> "$GITHUB_OUTPUT"
 
       - id: meta
