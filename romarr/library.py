@@ -36,10 +36,12 @@ from dataclasses import dataclass, field
 from functools import lru_cache
 from pathlib import Path, PurePosixPath
 
-from .dat import BAD_DUMP, UNKNOWN, VERIFIED, Match, cartridge_hashes, hash_bytes, hash_stream, lookup_hash_variants
+from .dat import (BAD_DUMP, UNKNOWN, VERIFIED, Match, cartridge_hashes,
+                  hash_bytes, hash_stream, lookup_hash_variants, rom_matches)
 from .platforms import Platform, resolve, romm_fs_slug
 from .nested_zip import (MAX_OUTER_ZIP_MEMBERS, NestedZipIndex, StagingBudget,
                          check_zip_central_directory)
+from .limits import Budget, limit
 from .selection import (_basename, _cue_and_gdi_names, _names_in_sheet,
                         _parent, pick_all_rom_sets, pick_rom_set)
 
@@ -1475,8 +1477,9 @@ def verify_set(source, members, dats) -> Match:
             return Match(UNKNOWN, detail=f"could not read {member!r} to verify")
         if not variants:
             return Match(UNKNOWN, detail=f"could not read {member!r} to verify")
-        match, _ = lookup_hash_variants(dats, variants)
+        match, hashes = lookup_hash_variants(dats, variants)
         verdicts.append(match)
+        computed.append(hashes)
 
     if not verdicts:
         return Match(UNKNOWN)
@@ -1958,8 +1961,12 @@ def _import_rom_from_source(source, candidates, chosen_sets, download, platform,
                                   platform_folders=platform_folders)
 
         if chosen.is_multi_file:
-            name = (_digital_set_name(download) if platform.media == "digital"
-                    else _set_name(chosen.primary))
+            if chosen.preserve_paths:
+                name = (Path(chosen.root.rstrip("/\\")).name if chosen.root.strip("/\\")
+                        else download.stem if download.is_file() else download.name)
+            else:
+                name = (_digital_set_name(download) if platform.media == "digital"
+                        else _set_name(chosen.primary))
             destination = target_dir / name
         else:
             destination = target_dir / _import_name(chosen.primary, verdict, rename=rename)
@@ -2103,8 +2110,13 @@ def _import_rom_from_source(source, candidates, chosen_sets, download, platform,
                 folded: dict[str, str] = {}
                 folded_dirs: set[str] = set()
                 for member in chosen.members:
-                    relative = (member.replace("\\", "/") if platform.media == "digital"
-                                else Path(member.replace("\\", "/")).name)
+                    relative = member.replace("\\", "/")
+                    if chosen.preserve_paths and chosen.root:
+                        prefix = chosen.root.replace("\\", "/").rstrip("/") + "/"
+                        if relative.casefold().startswith(prefix.casefold()):
+                            relative = relative[len(prefix):]
+                    elif platform.media != "digital" and not chosen.preserve_paths:
+                        relative = Path(relative).name
                     path = Path(relative)
                     if (not is_safe_name(relative, staged_dir)
                             or path.is_absolute() or ".." in path.parts

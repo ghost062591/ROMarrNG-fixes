@@ -141,6 +141,7 @@ class Game:
     languages: tuple[str, ...] = ()
     size_bytes: int | None = None
     switch: dict | None = None
+    locator: str = ""
 
 
 # Budget for the background shelf fetch. Nothing waits on it, so it is
@@ -1104,6 +1105,64 @@ class FolderLibrary:
                     reverse[clean_folder[5:].casefold()] = clean_slug
         self._folder_to_slug = reverse
 
+    def bind_switch_identification(self, identifier, *, revision=None) -> None:
+        """Use ROMarr's shared Switch catalogue without storing it in the backend."""
+        with self._snapshot_lock:
+            self._switch_identifier = identifier
+            self._switch_revision = revision
+            self._switch_cache.clear()
+
+    def _switch_fields(self, path: Path, platform) -> tuple[str, dict | None]:
+        if (self._switch_identifier is None or platform is None
+                or platform.slug != "switch"
+                or path.suffix.lower() not in {".nsp", ".nsz", ".xci", ".xcz"}):
+            return "", None
+        try:
+            stamp = path.stat()
+            key = (str(path), stamp.st_dev, stamp.st_ino, stamp.st_size,
+                   stamp.st_mtime_ns, stamp.st_ctime_ns,
+                   self._switch_revision() if self._switch_revision else None)
+            with self._snapshot_lock:
+                if key in self._switch_cache:
+                    cached_at, value = self._switch_cache[key]
+                    if time.monotonic() - cached_at < self.SNAP_TTL:
+                        self._switch_cache.move_to_end(key)
+                        return value
+                    del self._switch_cache[key]
+                result = self._switch_identifier(path)
+                evidence = {name: result.get(name) for name in (
+                    "title_id", "base_title_id", "kind", "source", "identity_scope",
+                    "metadata_status", "metadata_complete", "requires_review",
+                    "filename_conflict", "file_version", "version_source",
+                    "checksum_verified", "details")}
+                title = result.get("title")
+                name = (str(getattr(title, "name", "") or "")
+                        if not result.get("requires_review") and result.get("source")
+                        in {"ticket", "nca_header", "cnmt", "filename"} else "")
+                value = (name, evidence)
+                self._switch_cache[key] = (time.monotonic(), value)
+                while len(self._switch_cache) > 512:
+                    self._switch_cache.popitem(last=False)
+                return value
+        except (OSError, ValueError):
+            return "", None
+
+    def _folder_game(self, item_id: str, path: Path, locator: str,
+                     platform, run_id: str = "") -> dict:
+        """Create a folder-scan record, retaining Switch identity evidence."""
+        switch_name, switch = self._switch_fields(path, platform)
+        return {
+            "id": item_id,
+            "name": switch_name or (path.stem if path.is_file() else path.name),
+            "switch": switch,
+            "platform": platform.name if platform else "",
+            "platform_slug": platform.slug if platform else "",
+            "extension": path.suffix.lower() if path.is_file() else "",
+            "path": str(path),
+            "locator": locator,
+            "scan_generation": run_id,
+        }
+
     def _resolve_folder_platform(self, folder: str) -> str:
         """Map a folder name to its canonical platform slug using platform_folders overrides (#387)."""
         clean = str(folder or "").strip()
@@ -1381,11 +1440,14 @@ class FolderLibrary:
             resolved = resolve_platform(self._resolve_folder_platform(raw_plat))
             platform_slug = resolved.slug if resolved else self._resolve_folder_platform(raw_plat)
             platform_name = resolved.name if root_platform and resolved else raw_plat
-            yield Game(id=str(launch), name=self._title_of(game, launch, exts),
+            switch_name, switch = self._switch_fields(launch, resolved)
+            yield Game(id=str(game), name=switch_name or self._title_of(game, launch, exts),
                        platform=platform_name,
                        platform_slug=platform_slug,
+                       switch=switch,
                        extension=launch.suffix.lower(),
-                       file_name=launch.name, local_path=str(launch))
+                       file_name=launch.name, local_path=str(launch),
+                       locator=game.relative_to(self._root).as_posix())
 
     def scan_slice(self, seconds: float = 1.5) -> int:
         """Refresh a bounded snapshot; folder libraries have no remote scan job."""

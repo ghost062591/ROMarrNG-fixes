@@ -103,6 +103,8 @@ from .cartridge import CartridgeHub
 from .emulator_catalog import resource_catalog
 from .federation import SHELF_PAGE, platform_slug
 from .dat import Dat, DatIndex, dat_from_record, parse_dat
+from .catalog_store import CatalogStore
+from .game_assets import directory_asset
 from .dat_catalog import (
     catalog_policy, dat_catalog_game, dat_catalog_page, dat_catalog_platforms,
 )
@@ -112,7 +114,8 @@ from . import release_push  # Paste a link (#593)
 from .decompress import run_batch as run_decompress_batch
 from . import switch_compress, switch_nsz, switch_pack
 from .switch_report import report as build_switch_report
-from .titled import classify_tid, TitleDBIndex, build_index as build_titled_index, validate_switch_rom
+from .titled import (classify_tid, TitleDBIndex, build_index as build_titled_index,
+                     identify_switch_rom, validate_switch_rom)
 from .downloaders import (
     Transmission, Blackhole, CLIENT_TYPES, DebridClient, HubDownloader, NZBGet, NzbgetConfig, SABnzbd, SabConfig, SiteDownloader, build_client,
     TorBox, accepts_unverified_torrent, active_torrent_queue_hash, hand_off_with_id, match_queue_item, matching_queue_items, merge_secrets, pick_client, redact,
@@ -1674,6 +1677,7 @@ class ROMarr:
         # Kept so reload_libraries can seed from the environment on first run
         # without the caller having to hand it back in.
         self._env = e
+        self._switch_keys_path = str(e.get("SWITCH_KEYS_PATH") or "").strip() or None
         self._seerr_dispatch_pool = SeerrDispatchPool()
         self._seerr_request_lock = threading.RLock()
         self._patch_review_key = os.urandom(32)
@@ -1824,6 +1828,12 @@ class ROMarr:
         # lost everything you had asked for, which is the difference between a
         # tool and a demo.
         self.store = Store(e.get("ROMARR_DATA", "/opt/romarr/romarr.json"), env=e)
+        # Large inventories and durable request work live beside the JSON
+        # settings store; an explicit path supports isolated deployments.
+        catalog_path = e.get("ROMARR_CATALOG_DATA") or str(
+            self.store.path.with_name("romarr-catalog.sqlite3"))
+        self.catalog_store = CatalogStore(catalog_path)
+        self._recover_wanted_outbox()
         try:
             self.configure_shared_cache()
         except Exception:  # noqa: BLE001 - a bad Redis address must not stop startup
@@ -2658,6 +2668,9 @@ class ROMarr:
             join = getattr(count_thread, "join", None)
             if callable(is_alive) and is_alive() and callable(join):
                 join(timeout=5)
+        catalog = getattr(self, "catalog_store", None)
+        if catalog is not None:
+            catalog.close()
         handler = getattr(self, "_log_handler", None)
         if handler is not None:
             logging.getLogger().removeHandler(handler)
@@ -3190,8 +3203,9 @@ class ROMarr:
                         size=len(result), library=target_cfg.get("name", ""),
                         detail=f"manual patched import ({name.name}); output SHA-256: {info['output_sha256']}",
                         patch=info), durable=True)
+                    # nosemgrep: python.lang.security.insecure-hash-algorithms.insecure-hash-algorithm-sha1 -- ROM library identity index requires legacy SHA-1 alongside SHA-256; this digest is not used for security decisions.
                     self._index_hash(None, platform.slug, destination.stem, destination,
-                                     sha1=hashlib.sha1(result, usedforsecurity=False).hexdigest())
+                                     sha1=hashlib.sha1(result, usedforsecurity=False).hexdigest())  # nosemgrep: python.lang.security.insecure-hash-algorithms.insecure-hash-algorithm-sha1 -- ROM library identity requires legacy SHA-1; it is not used for security.
                 except OSError:
                     warning = "Patched ROM was saved, but its history or index could not be updated."
                 if self.store.settings.get("rescan_after_import", True):
@@ -5949,6 +5963,7 @@ class ROMarr:
         used.add(name)
         target = cache_dir / name
         try:
+            # nosemgrep: python.lang.security.audit.marshal.marshal-usage -- This is a local, versioned cache written below from parsed DAT records, not a network or user-supplied interchange format; malformed cache entries are discarded.
             fmt, cached_key, record = marshal.loads(target.read_bytes())
             if fmt == DAT_RECORD_FORMAT and cached_key == key:
                 return record
@@ -5958,7 +5973,7 @@ class ROMarr:
         try:
             cache_dir.mkdir(parents=True, exist_ok=True)
             tmp = target.with_suffix(".tmp")
-            tmp.write_bytes(marshal.dumps((DAT_RECORD_FORMAT, key, record)))
+            tmp.write_bytes(marshal.dumps((DAT_RECORD_FORMAT, key, record)))  # nosemgrep: python.lang.security.audit.marshal.marshal-usage -- Local versioned cache of parser-generated DAT records, not a network or user-supplied interchange format.
             os.replace(tmp, target)
         except (OSError, ValueError):
             pass  # a read-only config only costs the next start its speed
@@ -11652,6 +11667,7 @@ class ROMarr:
             physical = ""
             try:
                 with Path(output).open("rb") as file:
+                    # nosemgrep: python.lang.security.insecure-hash-algorithms.insecure-hash-algorithm-sha1 -- The file index tracks legacy ROM identity; it is not a security checksum.
                     physical = hashlib.file_digest(file, lambda: hashlib.sha1(usedforsecurity=False)).hexdigest()
             except OSError:
                 log.warning("compress: could not hash %s", Path(output).name, exc_info=True)
@@ -15195,6 +15211,7 @@ class ROMarr:
                 pool_maxsize=64,
                 max_retries=3,
             )
+            # nosemgrep: python.lang.security.audit.insecure-transport.requests.request-session-with-http.request-session-with-http -- The portal may target a same-host local library configured by the operator; origin and credentials are separately constrained.
             session.mount("http://", adapter)
             session.mount("https://", adapter)
             self._asset_session = session
@@ -15308,6 +15325,7 @@ class ROMarr:
                 return current, None
             session = requests.Session()
             adapter = requests.adapters.HTTPAdapter(pool_connections=64, pool_maxsize=64, max_retries=3)
+            # nosemgrep: python.lang.security.audit.insecure-transport.requests.request-session-with-http.request-session-with-http -- The portal may target a same-host local library configured by the operator; origin and credentials are separately constrained.
             session.mount("http://", adapter)
             session.mount("https://", adapter)
             self._portal_sessions[origin] = _PortalCookieJar(profile, session, now + _PORTAL_JAR_MAX_AGE)
@@ -19169,6 +19187,14 @@ def make_handler(service: ROMarr):
                 # queue depth and the library size.
                 return self._send(200, service.metrics().encode(),
                                   "text/plain; version=0.0.4; charset=utf-8")
+            if route.path == "/api/v1/backup/catalog":
+                # Keep the large inventory database in a consistent SQLite
+                # snapshot without copying it into process memory.
+                with tempfile.TemporaryDirectory(prefix="romarr-catalog-backup-") as temp:
+                    snapshot = service.catalog_store.backup_to(
+                        Path(temp) / "romarr-catalog.sqlite3")
+                    return self._send_file(snapshot, "romarr-catalog.sqlite3",
+                                           "application/vnd.sqlite3")
             if route.path == "/api/v1/backup":
                 include = query.get("secrets", ["0"])[0] in ("1", "true", "yes")
                 return self._json(200, make_backup(service.store.settings,
@@ -19523,6 +19549,20 @@ def make_handler(service: ROMarr):
                     {"name": name, "label": spec["label"],
                      "filename": spec["filename"]}
                     for name, spec in FRONTEND_FORMATS.items()]})
+            if route.path == "/api/v1/frontend/sources":
+                items = []
+                for cfg, backend in service.game_libraries:
+                    scan_status = getattr(backend, "scan_status", None)
+                    if not callable(scan_status):
+                        continue
+                    status = scan_status()
+                    items.append({
+                        "id": str(cfg.get("id") or cfg.get("name") or ""),
+                        "name": str(cfg.get("name") or cfg.get("path") or "Folder"),
+                        "type": str(cfg.get("type") or "folder"),
+                        "scan": bool(status.get("complete")),
+                    })
+                return self._json(200, {"items": items})
             if route.path == "/api/v1/frontend/portable":
                 def arg(name, default=""):
                     return query.get(name, [default])[0]

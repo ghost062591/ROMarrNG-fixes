@@ -19,6 +19,7 @@ One file, no build step, no framework. This runs in a 512MB container beside a
 download client and a database.
 """
 
+import html
 from html import escape
 import json
 import os

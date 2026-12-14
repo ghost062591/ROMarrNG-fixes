@@ -15,6 +15,11 @@
 - **Fork identity:** Updated project documentation, app identifiers, package publishers, GHCR references, support links, and release destinations to ROMarrNG. Upstream store IDs and publishing accounts are not used.
 - **SeerrNG:** Preserved the dedicated integration API and documented its security and compatibility behavior; generic upstream integration routes remain compatible behind the scoped ROMarrNG gate.
 
+#### Fixed
+
+- **Upstream compatibility:** Restored complete DAT verification for multi-file games, preserved directory-based package layouts during import, exposed Switch identity in folder libraries, corrected PlayStation package classification, and restored local folder discovery for frontend metadata imports. Added the catalog database backup route and removed stale OpenAPI entries for handlers absent from this fork. These fixes were informed by the upstream application snapshot committed by [@BlizzHacker](https://github.com/BlizzHacker) in [ROMarr commit `a0b1a0ac111a0401453cd49b55719ab0baff7cf9`](https://github.com/BlizzHacker/romarr/commit/a0b1a0ac111a0401453cd49b55719ab0baff7cf9); ROMarrNG independently adapted and verified them for its library and SeerrNG contracts.
+- **Sign-in UI:** Imported the missing HTML escaping module used by error and Steam result pages, preventing runtime failures while rendering those views.
+
 #### Upstream attribution
 
 The current upstream source snapshot was committed by [@BlizzHacker](https://github.com/BlizzHacker) to [upstream ROMarr commit `a0b1a0ac111a0401453cd49b55719ab0baff7cf9`](https://github.com/BlizzHacker/romarr/commit/a0b1a0ac111a0401453cd49b55719ab0baff7cf9). The upstream project supplied the imported clients, integrations, package definitions, and application changes; ROMarrNG independently adapted and verified them. This source credit does not imply direct contribution to, endorsement of, or participation in ROMarrNG. Other previously reviewed upstream issues and pull requests remain recorded in [UPSTREAM_ATTRIBUTION.md](UPSTREAM_ATTRIBUTION.md).

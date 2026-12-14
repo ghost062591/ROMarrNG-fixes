@@ -41,11 +41,13 @@ PSX = by_slug("psx")
 
 ROM = b"\x5A" * 65536
 CRC = f"{zlib.crc32(ROM) & 0xFFFFFFFF:08x}"
+# nosemgrep: python.lang.security.insecure-hash-algorithms.insecure-hash-algorithm-sha1 -- DAT fixtures exercise the format's published ROM identity digest, not a security primitive.
+DAT_SHA1 = hashlib.sha1(ROM).hexdigest()
 
 DAT = f"""<?xml version="1.0"?><datafile>
   <header><name>Nintendo - SNES</name></header>
   <game name="Super Metroid (USA)">
-    <rom name="Super Metroid (USA).sfc" size="{len(ROM)}" crc="{CRC.upper()}" sha1="{hashlib.sha1(ROM).hexdigest()}"/>
+    <rom name="Super Metroid (USA).sfc" size="{len(ROM)}" crc="{CRC.upper()}" sha1="{DAT_SHA1}"/>
   </game>
 </datafile>"""
 
@@ -80,11 +82,10 @@ def test_a_correct_rom_is_reported_verified(tmp_path, dats):
 
 @pytest.fixture
 def conflicting_dats():
-    contents = b"\x00" + ROM[1:]
-    crc = f"{zlib.crc32(contents) & 0xFFFFFFFF:08x}"
     index = DatIndex()
-    index.add(parse_dat(DAT.replace(f'crc="{CRC.upper()}"',
-                                   f'crc="{crc}" sha1="{hashlib.sha1(ROM).hexdigest()}"')))
+    # Keep the DAT's published CRC and SHA-1 aligned. `crc_collision(ROM)`
+    # then creates bytes with that same weak CRC and a different strong hash.
+    index.add(parse_dat(DAT))
     return index
 
 

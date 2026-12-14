@@ -65,6 +65,8 @@ _Historical issue/PR audit: 48 source records through 2026-11-09. Upstream synch
 
 - [Upstream commit `a0b1a0ac111a0401453cd49b55719ab0baff7cf9`](https://github.com/BlizzHacker/romarr/commit/a0b1a0ac111a0401453cd49b55719ab0baff7cf9) — upstream `main` synchronization snapshot, committed by [@BlizzHacker](https://github.com/BlizzHacker). ROMarrNG integrated the current upstream application tree, including desktop/mobile clients, additional integrations and download clients, UI improvements, and package definitions. The upstream project supplied this source; ROMarrNG independently reconciled it with the fork's SeerrNG API, authentication, state and packaging contracts. This credits the snapshot commit and does not claim that its committer authored every included change or contributed directly to ROMarrNG.
 
+- The same upstream snapshot also informed ROMarrNG's compatibility corrections for complete DAT-verified multi-file imports, preserved package layouts, Switch folder-library identity, console package detection, and catalog backup routing. ROMarrNG independently corrected and verified these seams against its own import, library and SeerrNG contracts; the snapshot author is credited for the upstream commit, not as a direct contributor to this fork.
+
 The commit range contains many upstream changes. Existing source records above retain their individual issue/PR authors and dispositions; the upstream changelog and commit history remain the source for other upstream work not individually cited here.
 
 ### Non-shipped or pending dispositions

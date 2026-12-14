@@ -223,6 +223,7 @@ class _Digest:
     def __init__(self) -> None:
         self.crc = 0
         self.md5 = hashlib.md5(usedforsecurity=False)
+        # nosemgrep: python.lang.security.insecure-hash-algorithms.insecure-hash-algorithm-sha1 -- DATs publish SHA-1 as a legacy ROM identity checksum; it is paired with DAT membership and is not used for security.
         self.sha1 = hashlib.sha1(usedforsecurity=False)
         self.size = 0
 
@@ -268,8 +269,13 @@ def _stream_digests(stream, suffix: str, chunk: int) -> tuple[_Digest, _Digest]:
 
 
 
-def hash_stream(stream, *, suffix: str = "", chunk: int = 1024 * 1024) -> dict:
-    """Hash a readable stream with bounded memory and copier header handling."""
+def hash_stream(stream, *, suffix: str = "", size: int | None = None,
+                chunk: int = 1024 * 1024) -> dict:
+    """Hash a readable stream with bounded memory and copier header handling.
+
+    `size` remains accepted for callers that already know the length; streamed
+    reads determine the actual size so archives use the same header rule.
+    """
     return _stream_digests(stream, suffix, chunk)[0].result()
 
 
@@ -328,27 +334,15 @@ def hash_file(path, *, chunk: int = 1024 * 1024) -> dict:
                            chunk=chunk)
 
 
-def hash_stream(handle, *, suffix="", size=0, chunk=1024 * 1024) -> dict:
-    """Hash an archive member with the same bounded memory as a disk file."""
-    start = header_size(suffix, size)
-    crc = 0
-    md5 = hashlib.md5(usedforsecurity=False)
-    # nosemgrep: python.lang.security.insecure-hash-algorithms.insecure-hash-algorithm-sha1 -- DAT formats require SHA-1 as a legacy ROM identity checksum, not for security decisions.
-    sha1 = hashlib.sha1(usedforsecurity=False)
-    size = 0
-    if start:
-        handle.read(start)
-    while True:
-        block = handle.read(chunk)
-        if not block:
-            break
-        crc = zlib.crc32(block, crc)
-        md5.update(block)
-        sha1.update(block)
-        size += len(block)
-    return {"size": size, "crc": f"{crc & 0xFFFFFFFF:08x}",
-            "md5": md5.hexdigest(), "sha1": sha1.hexdigest()}
-
+def rom_matches(rom: Rom, hashes: dict) -> bool:
+    """Return whether a computed member digest matches one DAT ROM entry."""
+    if rom.size and hashes.get("size") and rom.size != hashes["size"]:
+        return False
+    for key in ("sha1", "md5", "crc"):
+        expected, actual = getattr(rom, key), hashes.get(key)
+        if expected and actual:
+            return expected.lower() == str(actual).lower()
+    return False
 
 
 def file_hash_variants(path) -> tuple[dict, ...]:

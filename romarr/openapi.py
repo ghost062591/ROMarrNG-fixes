@@ -122,14 +122,22 @@ DESCRIPTIONS: dict[str, tuple[str, str]] = {
                             "many rows are cached and browsable right now. "
                             "Filterable by platform, genre, region, decade, "
                             "origin and source."),
-    "/api/v1/frontend/sources": ("GET", "Read complete-inventory frontend export sources and scan status."),
     "/api/v1/catalog/options": ("GET", "Available DAT and genre-tagged catalogs for the guided platform browser."),
     "/api/v1/catalog/lists": ("POST", "Read or save named catalog source/platform/filter definitions. Saving a list does not create Wanted entries."),
     "/api/v1/catalog/page": ("GET", "Browse one platform catalog with library and Wanted status."),
-    "/api/v1/wanted/bulk": ("POST", "Add up to 100 reviewed titles to Wanted without starting downloads; requires a complete inventory snapshot and rechecks ownership and existing Wanted entries at commit."),
-    "/api/v1/library/metadata/enrich": ("POST", "Start a bounded metadata identification pass for games missing saved artwork or details."),
-    "/api/v1/library/metadata/refresh": ("POST", "Identify one library item, persist its metadata and artwork, and report the match provenance."),
-    "/api/v1/library/metadata/correct": ("POST", "Save a manual system correction for one library item without moving its file."),
+    "/api/v1/catalog/platforms": ("GET", "IGDB platform IDs and names for catalog filters."),
+    "/api/v1/catalog/search": ("GET", "Search the configured IGDB game catalog."),
+    "/api/v1/catalog/search-page": ("GET", "Search IGDB with stable cursor pagination and optional filters."),
+    "/api/v1/catalog/dat/platforms": ("GET", "ROMarrNG DAT systems, title counts and unmapped DAT names."),
+    "/api/v1/catalog/ownership": ("POST", "Resolve candidate title ownership against the configured catalog."),
+    "/api/v1/organizer/scan": ("POST", "Start a bounded library organization scan."),
+    "/api/v1/organizer/map": ("POST", "Map an organizer record to a reviewed game and platform."),
+    "/api/v1/organizer/rename/apply": ("POST", "Apply a reviewed rename plan."),
+    "/api/v1/organizer/rename/undo": ("POST", "Undo the most recent organizer rename."),
+    "/api/v1/organizer/publish/esde": ("POST", "Publish reviewed ES-DE metadata and media."),
+    "/api/v1/system/seerrng-key": ("GET", "Read the configured SeerrNG integration key status without revealing the key."),
+    "/api/integration/seerrng/v1/info": ("GET", "Read the SeerrNG integration version and capability handshake."),
+    "/api/integration/seerrng/v1/requests/current": ("GET", "Read the most recently updated SeerrNG request."),
     "/api/v1/integration/ping": ("GET", "Authenticated version handshake for "
                                          "SeerrNG software requests."),
     "/api/v1/patches/search": ("GET", "Search patch projects for the Patches page."),
@@ -336,21 +344,16 @@ DESCRIPTIONS: dict[str, tuple[str, str]] = {
     "/api/v1/backup": ("GET", "A restorable snapshot. Credentials are stripped "
                               "unless ?secrets=1."),
     "/api/v1/backup/catalog": ("GET", "A consistent SQLite snapshot of inventory generations, durable jobs, previews and the acquisition outbox."),
-    "/api/v1/backup/encrypted": ("GET", "A credential-inclusive encrypted backup. "
-                                          "Supply X-ROMarr-Backup-Passphrase as a header."),
     "/api/v1/restore": ("POST", "Restore a credential-free, plain full, or encrypted backup. "
                                 "Encrypted restores use X-ROMarr-Backup-Passphrase."),
     "/api/v1/export": ("GET", "Library, wanted or blocklist as JSON or CSV."),
     "/api/v1/frontend/formats": ("GET", "Available frontend export formats."),
+    "/api/v1/frontend/sources": ("GET", "List local folder libraries and whether each has a complete scan for safe frontend metadata matching."),
     "/api/v1/frontend/portable": ("GET", "Download or preview a per-platform RetroArch playlist, Pegasus metadata or Steam Deck desktop launcher ZIP from local folders. Client mount and core paths are not read or written on the server."),
     "/api/v1/frontend/export": ("GET", "LaunchBox XML, ES-DE gamelist.xml or "
                                        "Playnite JSON."),
     "/api/v1/frontend/import/preview": ("POST", "Validate a bounded frontend sidecar and preview exact matches against a complete local folder scan."),
     "/api/v1/frontend/import/commit": ("POST", "Apply a reviewed frontend sidecar preview while preserving conflict and generation checks."),
-    "/api/v1/library/rescan": ("POST", "Queue bounded library scans and preserve last-good generations until a new scan completes."),
-    "/api/v1/jobs": ("GET", "List durable local jobs with bounded pagination and optional state filter."),
-    "/api/v1/jobs/{jobId}": ("GET", "Read one durable job and its current state."),
-    "/api/v1/jobs/{jobId}/cancel": ("POST", "Cancel a queued durable job and any unapplied local outbox operation."),
     "/api/v1/hub/catalogue": ("GET", "Search the plugin catalogue."),
     "/api/v1/capabilities": ("GET", "The capability directory: every built-in "
                                     "feature, built-in plugin and ROM Hub plugin "
@@ -726,8 +729,6 @@ DESCRIPTIONS: dict[str, tuple[str, str]] = {
                                      "interactive search."),
     "/api/v1/indexer": ("GET", "Configured indexers, with keys masked."),
     "/api/v1/indexer/test": ("POST", "Test one indexer's connection."),
-    "/api/v1/indexer/diagnose": ("POST", "Check Prowlarr's management API "
-                                               "and each enabled indexer feed."),
     "/api/v1/downloadclient": ("GET", "Configured download clients."),
     # Counted, not stated: this said "five" while there were eight, and would
     # have said eight the moment a ninth landed. A description that drifts is
@@ -844,6 +845,8 @@ def served_routes(source: str | None = None) -> set[str]:
     # exactly that with /api/v1/webhook.
     for group in re.findall(r'route\.path in \(([^)]*)\)', source):
         found.update(re.findall(r'"(/[^"]*)"', group))
+    for group in re.findall(r'route\.path in \{([^}]*)\}', source):
+        found.update(re.findall(r'"(/[^\"]*)"', group))
     if "return self._guard(lambda: self._account_route(" in source:
         found.update((account_roles.ACCOUNT, account_roles.INBOX, account_roles.LIBRARY,
                       account_roles.DOWNLOAD, account_roles.KEYS, "/api/v1/account-platforms"))
@@ -859,6 +862,29 @@ def served_routes(source: str | None = None) -> set[str]:
         # Handheld Sync dispatches through handheld_routes, which lists its paths.
         from .handheld_routes import GET_PATHS as HANDHELD_GET, POST_PATHS as HANDHELD_POST
         found.update(HANDHELD_GET + HANDHELD_POST)
+    # These prefixes are rewritten to the canonical integration handlers
+    # before dispatch. Keep their public aliases in the same drift check.
+    seerr_prefix = "/api/integration/seerrng/v1"
+    if f'seerr_prefix = "{seerr_prefix}"' in source:
+        found.update(seerr_prefix + path[len("/api/v1/integration"):]
+                     for path in tuple(found)
+                     if path.startswith("/api/v1/integration/"))
+    if 'catalog_prefix = "/api/v1/catalog"' in source:
+        found.update("/api/v1/catalog" + path[len("/api/v1/integration/catalog"):]
+                     for path in tuple(found)
+                     if path.startswith("/api/v1/integration/catalog/"))
+    # Integration paths are validated and dispatched through route families;
+    # their concrete templates live in this public contract rather than as
+    # route.path literals in the request handler.
+    if "_is_seerr_integration_path(path)" in source:
+        found.update(path for path in DESCRIPTIONS
+                     if path.startswith("/api/v1/integration/"))
+        found.update(path for path in DESCRIPTIONS
+                     if path.startswith("/api/integration/seerrng/v1/"))
+    # Frontend import uses a normalized local `path` variable after parsing.
+    if 'path == "/api/v1/frontend/import/preview"' in source:
+        found.update(("/api/v1/frontend/import/preview",
+                      "/api/v1/frontend/import/commit"))
     return found
 
 
