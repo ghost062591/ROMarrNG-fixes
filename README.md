@@ -210,6 +210,13 @@ any Wanted row, or `DELETE /api/v1/wanted/missing`. Until now the only way
 off that list was an import, so a typo went on costing an indexer search on
 every sweep and every RSS pass, forever, for a game that does not exist.
 
+### Download screening
+
+Enable ClamAV, VirusTotal SHA-256 lookups, or both in **Settings → Media
+Management** to screen completed downloads before they enter the library.
+Detections go to quarantine and incomplete scans stay on hold for review.
+[Configure download screening and review incidents](docs/download-screening.md).
+
 ### Lists, and the accounts that feed them
 
 ![Import Lists: a synced top-100 and the connected-accounts table](docs/img/lists.png)

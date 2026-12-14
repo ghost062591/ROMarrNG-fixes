@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import copy
 import math
+import re
 from urllib.parse import parse_qsl, urlsplit
 
 IDENTITY_KEYS = frozenset({
@@ -102,6 +103,14 @@ def validate_settings(settings: dict, defaults: dict) -> None:
                 raise ValueError(f"invalid type or range for {key}")
         if key in enums and value not in enums[key]:
             raise ValueError(f"invalid value for {key}")
+        if key in {"clamav_port", "virustotal_threshold"}:
+            maximum = 65535 if key == "clamav_port" else 1000
+            if type(value) is not int or not 1 <= value <= maximum:
+                raise ValueError(f"{key} must be an integer between 1 and {maximum}")
+        if key == "clamav_host" and not re.fullmatch(r"[A-Za-z0-9_.:%-]{1,253}", value):
+            raise ValueError("clamav_host must be a hostname or IP address")
+        if key == "virustotal_api_key" and value and not re.fullmatch(r"[!-~]{1,512}", value):
+            raise ValueError("invalid VirusTotal API key")
         if key in COLLECTIONS:
             if not isinstance(value, list) or len(value) > 10000:
                 raise ValueError(f"{key} must be a bounded list")

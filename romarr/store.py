@@ -243,6 +243,13 @@ DEFAULT_SETTINGS: dict[str, Any] = {
     # historical fallback); "strict" treats the list as an allowlist.
     "region_mode": "prefer",
     "rename_on_import": True,
+    "clamav_enabled": False,
+    "clamav_host": "clamav",
+    "clamav_port": 3310,
+    "virustotal_enabled": False,
+    "virustotal_api_key": "",
+    "virustotal_threshold": 2,
+    "virustotal_block_unknown": False,
     "overwrite_existing": False,
     # Profile: for ROMs the meaningful axis is region and revision, not
     # bitrate -- this is the games equivalent of a quality profile.

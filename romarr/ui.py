@@ -832,6 +832,8 @@ const GG_ADDRESS_HELP=`Use {url} on the same Docker network. Otherwise use ROMar
 const ROM_SITE_HELP=`ROM sites use plain HTTP through the Direct HTTP client. Some sites require a form that their own page submits, so those need the Headless Browser client to load the page and submit the form. Sites that require a CAPTCHA or bot-detection challenge are reported as unavailable instead of being bypassed.`;
 const DOWNLOAD_STATE_LABELS={queued:'Queued',grabbed:'Grabbed',imported:'Imported',
   failed:'Failed','import-failed':'Import failed',cancelled:'Cancelled',
+  'scan-held':'Held for security review','scan-passed':'Screening passed',
+  quarantined:'Quarantined',
   available:'Available',downloading:'Downloading',importing:'Importing',done:'Done',
   pending:'Pending',running:'Running',paused:'Paused',ignored:'Ignored',
   wanted:'Wanted',decompress:'Decompress',playing:'Playing',completed:'Completed',
@@ -3774,12 +3776,13 @@ RENDER.patches=async()=>{
 RENDER.history=async()=>{
   const d=await j('/api/v1/history?limit=100');
   $('#page').innerHTML=d.items.length?`<table><thead><tr><th>When</th><th>Event</th>
-    <th>Game</th><th>Platform</th><th>Release</th><th>Indexer</th></tr></thead><tbody>
+    <th>Game</th><th>Platform</th><th>Release</th><th>Indexer</th><th>Details</th></tr></thead><tbody>
     ${d.items.map(e=>`<tr><td style="color:var(--dim)">${esc(regionalDateTime(e.at))}</td>
       <td><span class="pill ${esc(e.kind)}">${statusMarkup(e.kind)}</span></td>
       <td>${esc(e.game)}</td><td>${esc(e.platform)}</td>
       <td style="color:var(--dim)">${esc(e.release||'—')}</td>
-      <td style="color:var(--dim)">${esc(e.indexer||'—')}</td></tr>`).join('')}</tbody></table>`
+      <td style="color:var(--dim)">${esc(e.indexer||'—')}</td>
+      <td>${esc(e.detail||'—')}</td></tr>`).join('')}</tbody></table>`
     :'<div class="empty">No history yet.</div>';
 };
 
@@ -4185,6 +4188,21 @@ RENDER.media=()=>settingsPage('Media Management',
   +fld('esde_media_path','Existing ES-DE media folder (optional)',SETTINGS.esde_media_path||'')
   +`<div class="help" style="margin:-6px 0 14px">Set these only when you want ROMarr to import an existing ES-DE setup visible inside this server. ROMarr publishes shared output to <code>metadata/esde/gamelists</code> and <code>metadata/esde/downloaded_media</code>. Link or configure ES-DE's gamelist directory to the shared <code>gamelists</code> folder and set its Game media directory to <code>downloaded_media</code>. Media files follow ROM names and folders, so artwork remains matched when clients mount the same library at different paths.</div>`
   +fld('dat_path','DAT directory',SETTINGS.dat_path||'')
+  +`<fieldset class="settings-group"><legend>Download screening</legend>
+    ${chk('clamav_enabled','Scan downloads with ClamAV',SETTINGS.clamav_enabled)}
+    ${fld('clamav_host','ClamAV hostname',SETTINGS.clamav_host)}
+    ${fld('clamav_port','ClamAV port',SETTINGS.clamav_port,'number','min="1" max="65535" step="1"')}
+    <button class="btn ghost" id="clamav-test" type="button">Test ClamAV connection</button>
+    <p class="help" id="clamav-test-status" role="status" aria-live="polite"></p>
+    ${chk('virustotal_enabled','Check SHA-256 hashes with VirusTotal',SETTINGS.virustotal_enabled)}
+    ${fld('virustotal_api_key','VirusTotal API key',SETTINGS.virustotal_api_key,'password','autocomplete="new-password"')}
+    ${fld('virustotal_threshold','VirusTotal detection threshold',SETTINGS.virustotal_threshold,'number','min="1" max="1000" step="1"')}
+    ${chk('virustotal_block_unknown','Hold files with no VirusTotal report',SETTINGS.virustotal_block_unknown)}
+    <p class="help">The threshold counts malicious and suspicious results together. VirusTotal receives only file hashes. Review incomplete scans in Activity → Queue. To rescan a held download, fix the scanner or policy and choose Import completed now.</p>
+    <details><summary>Quarantined downloads</summary>
+      <div id="quarantine-list" aria-live="polite"></div>
+    </details>
+  </fieldset>`
   +`<fieldset class="settings-group"><legend>Remote path mappings</legend>
      <p class="help" style="margin:4px 0 8px">
        Map the path a download client reports to the path ROMarr can see. Choose
@@ -4239,6 +4257,33 @@ RENDER.media=()=>settingsPage('Media Management',
      +'an allowlist — the plan counts every title omitted for having no dump '
      +'in your regions.'),
   ()=>{
+    const test=$('#clamav-test');
+    const status=$('#clamav-test-status');
+    test.onclick=async()=>{
+      test.disabled=true;
+      status.textContent='Testing ClamAV…';
+      try{
+        const result=await j('/api/v1/security/clamav/test',{method:'POST',
+          headers:{'content-type':'application/json'},body:JSON.stringify({
+            clamav_host:$('#s-clamav_host').value.trim(),
+            clamav_port:$('#s-clamav_port').valueAsNumber,
+          })});
+        status.textContent=result.message||'Enter a valid ClamAV hostname and port.';
+      }catch(_){status.textContent='Could not test ClamAV. Check the hostname and port.';}
+      finally{test.disabled=false;}
+    };
+    const quarantine=$('#quarantine-list');
+    quarantine.parentElement.addEventListener('toggle',async()=>{
+      if(!quarantine.parentElement.open)return;
+      quarantine.textContent='Loading quarantine…';
+      try{
+        const {items}=await j('/api/v1/security/quarantine');
+        quarantine.innerHTML=items.length?`<ul>${items.map(item=>`<li>
+          <b>${esc(item.name)}</b> · ${esc(regionalDateTime(item.at))}
+          <div>${esc(item.detail)}</div><code>${esc(item.id)}</code></li>`).join('')}</ul>`
+          :'No quarantined downloads.';
+      }catch(_){quarantine.textContent='Could not load quarantine.';}
+    });
     const rows=$('#remote-path-mappings');
     const addPath=$('#remote-path-mapping-add');
     addPath.onclick=()=>{

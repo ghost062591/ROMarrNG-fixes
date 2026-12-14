@@ -1364,5 +1364,8 @@
   "ui.embedded-game-family.8c77ca6c66": "8c77ca6c663d7038b93b8681a41cc3e27c8c83e3caad49875daaacff54f851d7",
   "ui.route-switch-updates-and-dlc-by-titl.5147945bf6": "5147945bf6022f838e559d3a8a10ea80d9a58cdd4721b9be240e0e2bd0ade1b8",
   "ui.reads-embedded-switch-ids-and-versio.3430617925": "0b1c7a5fbd074e6a5e2610780f5fe61b14d4ddb65ad740a0eaa3684d50b75870",
-  "ui.switch-reads-embedded-ids-and-versio.545318b12c": "545318b12c31671e4d6c4521f307c4e34fcf24a1318e2774a92677c49072e64c"
+  "ui.switch-reads-embedded-ids-and-versio.545318b12c": "545318b12c31671e4d6c4521f307c4e34fcf24a1318e2774a92677c49072e64c",
+  "ui.held-for-security-review.aaecfa6a94": "aaecfa6a946e7b7ae0b86064506d0dbb06933d3da272c374074dbabbbf56b008",
+  "ui.screening-passed.e934d4c8e8": "e934d4c8e8c7af8e4b21d9d80ae0bd12c7fa8c46967aef8187f677208c9cb064",
+  "ui.quarantined.bb132e07e0": "bb132e07e0f3fd1357a6baf6d035d3200a5037f0d1f5d72c36e41df451669177"
 }

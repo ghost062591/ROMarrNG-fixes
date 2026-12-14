@@ -43,6 +43,7 @@ import tarfile
 import tempfile
 import threading
 import unicodedata
+from contextlib import nullcontext
 from dataclasses import asdict, dataclass, field, replace
 from datetime import datetime, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -70,6 +71,8 @@ from .indexers import Prowlarr, ProwlarrConfig
 from .library import import_rom, map_remote_path, platform_dir
 from .game_assets import bundle_range, directory_asset, stream_directory
 from .collections import is_translation
+from .malware import (DownloadScreening, MalwareFound, ScanHeld, enabled as screening_enabled,
+                      overlaps, test_clamav)
 from .library import TRANSLATION_SUBDIR
 from .organizer import LibraryOrganizer
 from .patches import PatchCatalog, PatchError, prepare_patched_file, public_project
@@ -90,7 +93,7 @@ from .frontends import FORMATS as FRONTEND_FORMATS, IMPORT_FORMATS as FRONTEND_I
 from .metadata import PROVIDERS as METADATA_PROVIDERS
 from .notify import (FIELD_HELP, FIELD_LABELS, NOTIFIERS, Message, Notifier,
                      failed, grabbed, imported, send_test, update_available)
-from .profiles import Blocklist, ReleaseProfile, release_id
+from .profiles import Blocklist, ReleaseProfile, normalise_infohash, release_id
 from .upgrade import is_upgrade, merge_tags, scan as scan_directory
 from .metadata import (
     Metadata, calendar as metadata_calendar, igdb_catalog_config,
@@ -219,7 +222,7 @@ def _is_seerr_integration_path(path: str) -> bool:
         for prefix in ("/api/integration/seerrng/v1", "/api/v1/integration")
     )
 
-VERSION = "0.14.26"
+VERSION = "0.14.27"
 
 # What ROMarr labels its own downloads with, so its jobs are distinguishable
 # from everything else in a shared client -- the same reason Radarr and Sonarr
@@ -1126,6 +1129,9 @@ class ROMarr:
         # lost everything you had asked for, which is the difference between a
         # tool and a demo.
         self.store = Store(e.get("ROMARR_DATA", "/opt/romarr/romarr.json"))
+        self.download_screening = DownloadScreening(
+            self.store.path.with_name(f".{self.store.path.stem}-download-screening"))
+        self._import_lock = threading.Lock()
         # Large inventories and durable work live beside the configured state
         # file. Keep the older per-game metadata sidecar separate so existing
         # installations upgrade without a file move or schema ambiguity.
@@ -3372,6 +3378,8 @@ class ROMarr:
         source = Path(path)
         if not source.exists():
             return {"ok": False, "reason": f"{path} does not exist"}
+        if overlaps(source, self.download_screening.root):
+            return {"ok": False, "reason": "Screening storage is private and cannot be imported."}
 
         platform = resolve(platform_slug) if platform_slug else None
         if platform is None:
@@ -6342,7 +6350,12 @@ class ROMarr:
             return self.search_missing()
         if name == "ImportCompleted":
             done = self.import_finished()
-            return {"imported": done, "message": f"Imported {len(done)}"}
+            imported_count = sum(item["ok"] for item in done)
+            blocked = sum("security" in item for item in done)
+            message = f"Imported {imported_count}"
+            if blocked:
+                message += f"; {blocked} blocked by download screening"
+            return {"imported": done, "message": message}
         if name == "RssSync":
             return {"message": self.rss_sync()}
         if name == "FailedDownloads":
@@ -6421,6 +6434,32 @@ class ROMarr:
         return result
 
     def import_finished(self, *, retry_failed: bool = True) -> list[dict]:
+        if not self._import_lock.acquire(blocking=False):
+            return []
+        try:
+            return self._import_finished(retry_failed=retry_failed)
+        finally:
+            self._import_lock.release()
+
+    def _record_screening(self, state, name, platform, detail, items=()):
+        with self._lock:
+            for item in items:
+                if item.state not in ("imported", "import-failed", "quarantined"):
+                    item.state = state
+                    item.detail = detail
+                    item.release_fault = False
+        self.store.record(Event(kind=state, game=name, release=name,
+                                platform=platform.slug, detail=detail))
+        if state == "scan-passed":
+            log.info("Download screening passed for %r: %s", name, detail)
+        else:
+            log.warning("Download screening %s for %r: %s", state, name, detail)
+            self.notify(Message(event=state,
+                                title="Download quarantined" if state == "quarantined"
+                                else "Download held for security review",
+                                body=f"{name}: {detail}"))
+
+    def _import_finished(self, *, retry_failed: bool) -> list[dict]:
         """Import anything the download client has completed.
 
         Runs on the scheduler as well as from the Tasks page, so it has to be
@@ -6470,28 +6509,39 @@ class ROMarr:
             except Exception as err:
                 # One unreachable client must not stop the others importing.
                 log.warning("%s completed() failed: %s", getattr(client, "name", client), err)
+        settings = dict(self.store.settings)
+        screening = screening_enabled(settings)
+        checked = set()
         for torrent, client_id in finished:
             name = torrent.get("name", "")
-            # The client reports the path IT sees. When it runs in a different
-            # container that path means nothing here, and the import fails with
-            # "download path does not exist" while the file sits right there.
-            path = map_remote_path(
-                torrent.get("content_path") or torrent.get("save_path", ""),
-                self.store.settings.get("remote_path_mappings"),
-                client_id=client_id,
-            )
-            platform = None
-            queue_item = None
+            reported_path = torrent.get("content_path") or torrent.get("save_path", "")
+            # The client reports the path it sees, which can differ from ours.
+            path = map_remote_path(reported_path, settings.get("remote_path_mappings"),
+                                   client_id=client_id)
             with self._lock:
-                match = match_queue_item(self.queue, torrent, client_id=client_id)
-                if match is not None:
-                    queue_item = match
-                    if match.state not in ("imported", "import-failed"):
-                        platform = resolve(match.platform)
-            if queue_item is not None and queue_item.state in ("imported", "import-failed"):
+                matches = matching_queue_items(self.queue, torrent, client_id=client_id)
+            if not matches:
                 continue
-            if platform is None:
+            queue_item = matches[0]
+            platform = resolve(queue_item.platform)
+            if platform is None or queue_item.state in ("imported", "import-failed", "quarantined"):
                 continue
+            siblings = [item for item in matches if item.platform == platform.slug]
+            transfer_id = normalise_infohash(torrent.get("hash")) or torrent.get("id")
+            identity = json.dumps([client_id, transfer_id or [name, str(path)]])
+            incident_id = hashlib.sha256(identity.encode()).hexdigest()
+            if self.download_screening.quarantined(incident_id):
+                detail = f"Transfer already quarantined ({incident_id})."
+                self._record_screening("quarantined", name, platform, detail, siblings)
+                results.append({"name": name, "ok": False, "reason": detail,
+                                "security": "quarantined"})
+                continue
+            if any(item.state == "scan-held" for item in siblings) and not (screening and retry_failed):
+                continue
+            if screening and (incident_id, platform.slug) in checked:
+                continue
+            checked.add((incident_id, platform.slug))
+
             # Which library this platform belongs to. A platform rule wins over
             # the default, so "PSX goes to Gaseous" is one row in the Libraries
             # page rather than a second ROMarr.
@@ -6514,21 +6564,49 @@ class ROMarr:
             target_cfg, target_lib = target
             label = target_cfg.get("name") or getattr(target_lib, "name", "library")
 
-            route_switch = bool(self.store.settings.get("switch_auto_route"))
-            outcomes = import_rom(
-                path, platform, self.library_root(target_cfg),
-                dats=self.dats, require_verified=False,
-                layout=self.library_layout(target_cfg),
-                folder_name=(self.organizer._folder_name_for_platform(
-                    platform.slug, self.library_root(target_cfg))
-                    if target_cfg.get("type") == "folder" else ""),
-                translation=is_translation(queue_item.release if queue_item else name),
-                rename=bool(self.store.settings.get("rename_on_import", True)),
-                switch_index=self.ensure_titled() if platform.slug == "switch" else None,
-                switch_keys_path=self._switch_keys_path,
-                route_switch_catalog=route_switch,
-                switch_updates_dir=str(self.store.settings.get("switch_updates_dir") or "Updates"),
-                switch_dlc_dir=str(self.store.settings.get("switch_dlc_dir") or "DLC"))
+            route_switch = bool(settings.get("switch_auto_route"))
+            target_root = self.library_root(target_cfg)
+            stage = nullcontext((path, ""))
+            if screening:
+                incident = {"id": incident_id, "name": name, "platform": platform.slug,
+                            "at": datetime.now(timezone.utc).isoformat()}
+                roots = [target_root, self.library]
+                roots.extend(self.library_root(cfg) for cfg, _ in self.game_libraries)
+                stage = self.download_screening.stage(path, roots, settings, incident)
+            try:
+                if screening and not reported_path:
+                    raise ScanHeld("download client did not report a completed path")
+                with stage as (screened_path, security_detail):
+                    if security_detail:
+                        self._record_screening("scan-passed", name, platform, security_detail)
+                        with self._lock:
+                            for item in siblings:
+                                if item.state == "scan-held":
+                                    item.state = "grabbed"
+                                    item.detail = ""
+                    outcomes = import_rom(
+                        screened_path, platform, target_root,
+                        dats=self.dats, require_verified=False,
+                        layout=self.library_layout(target_cfg),
+                        folder_name=(self.organizer._folder_name_for_platform(
+                            platform.slug, target_root)
+                            if target_cfg.get("type") == "folder" else ""),
+                        translation=is_translation(queue_item.release),
+                        rename=bool(settings.get("rename_on_import", True)),
+                        switch_index=self.ensure_titled() if platform.slug == "switch" else None,
+                        switch_keys_path=self._switch_keys_path,
+                        route_switch_catalog=route_switch,
+                        switch_updates_dir=str(settings.get("switch_updates_dir") or "Updates"),
+                        switch_dlc_dir=str(settings.get("switch_dlc_dir") or "DLC"))
+            except (MalwareFound, ScanHeld) as exc:
+                state = "quarantined" if isinstance(exc, MalwareFound) else "scan-held"
+                detail = str(exc)
+                if state == "quarantined":
+                    detail += f"; quarantined transfer {incident_id}"
+                self._record_screening(state, name, platform, detail, siblings)
+                results.append({"name": name, "ok": False, "reason": detail,
+                                "library": label, "security": state})
+                continue
             if not outcomes:
                 self.store.record(Event(kind="failed", game=name,
                                         platform=platform.slug,
@@ -7830,6 +7908,8 @@ def make_handler(service: ROMarr):
                     redact_library(lib) for lib in service.store.list_items("libraries")]})
             if route.path == "/api/v1/library/schema":
                 return self._json(200, {"types": LIBRARY_TYPES})
+            if route.path == "/api/v1/security/quarantine":
+                return self._json(200, {"items": service.download_screening.incidents()})
             if route.path == "/api/v1/config":
                 return self._json(200, service.safe_settings())
             if route.path == "/api/v1/system/status":
@@ -9062,6 +9142,17 @@ def make_handler(service: ROMarr):
                 if not release_id:
                     return self._json(400, {"error": "id is required"})
                 return self._json(200, service.grab_candidate(release_id))
+            if route.path == "/api/v1/security/clamav/test":
+                from .settings_security import validate_settings
+                settings = {**service.store.settings,
+                            **{key: body[key] for key in ("clamav_host", "clamav_port")
+                               if key in body}}
+                validate_settings(settings, DEFAULT_SETTINGS)
+                try:
+                    test_clamav(settings)
+                except ScanHeld as exc:
+                    return self._json(200, {"ok": False, "message": str(exc)})
+                return self._json(200, {"ok": True, "message": "ClamAV responded to PING."})
             if route.path == "/api/import":
                 return self._json(200, {"imported": service.import_finished()})
             if route.path in ("/api/v1/downloadclient", "/api/v1/indexer"):

@@ -269,6 +269,8 @@ DESCRIPTIONS: dict[str, tuple[str, str]] = {
                              "platform, grabs by indexer, shelf totals."),
     "/api/v1/game/meta": ("GET", "The shelf: status, rating and notes, for "
                                  "one game (?platform=&game=) or all."),
+    "/api/v1/security/quarantine": ("GET", "List stored download quarantine incidents."),
+    "/api/v1/security/clamav/test": ("POST", "Test the configured or submitted ClamAV TCP connection."),
     "/api/v1/importlist": ("GET", "Import lists and how many titles each has "
                                   "fed into Wanted."),
     "/api/v1/importlist/schema": ("GET", "The list types and their fields."),

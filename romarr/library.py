@@ -221,9 +221,13 @@ class _ZipSource(_Source):
         self.verification_budget = Budget()
         preflight_zip(path)
 
-    def names(self):
+    def names(self, *, strict=False):
         with zipfile.ZipFile(self.path) as archive:
             names = safe_members(archive, self.path.parent)
+            if strict:
+                files = [info for info in archive.infolist() if not info.is_dir()]
+                if len(names) != len(files):
+                    raise ValueError("archive contains unsafe member names")
             if any(info.file_size > self.budget.member for info in archive.infolist()):
                 raise ValueError("archive member exceeds its byte budget")
             if sum(info.file_size for info in archive.infolist()) > self.budget.maximum:
@@ -290,14 +294,17 @@ class _BsdtarSource(_Source):
                     process.kill()
                     process.wait()
 
-    def names(self):
+    def names(self, *, strict=False):
         out = io.BytesIO()
         self._stream(["-tf", str(self.path)], out, maximum=16 << 20)
         names = [n.strip() for n in out.getvalue().decode("utf-8", "replace").splitlines()
                  if n.strip() and not n.endswith("/")]
         if len(names) > limit("ROMARR_MAX_ARCHIVE_FILES", 10000):
             raise ValueError("archive has too many members")
-        return [n for n in names if is_safe_name(n, self.path.parent)]
+        safe = [n for n in names if is_safe_name(n, self.path.parent)]
+        if strict and len(safe) != len(names):
+            raise ValueError("archive contains unsafe member names")
+        return safe
 
     def read(self, name):
         out = io.BytesIO()
@@ -425,6 +432,11 @@ def _source_for(download: Path, platform: Platform | None = None) -> _Source:
             and download.is_file()):
         return _PathSource(download)
 
+    return archive_source(download) or _PathSource(download)
+
+
+def archive_source(download: Path) -> _ZipSource | _BsdtarSource | None:
+    """Select the same archive reader for screening and importing."""
     suffix = download.suffix.lower()
     if download.is_file() and suffix in _STDLIB_ARCHIVES:
         return _ZipSource(download)
@@ -442,7 +454,7 @@ def _source_for(download: Path, platform: Platform | None = None) -> _Source:
                 f"{download.name} does not have a valid {suffix[1:].upper()} signature"
             )
         return _BsdtarSource(download, tool)
-    return _PathSource(download)
+    return None
 
 
 def list_candidates(download: Path) -> list[str]:

@@ -1,5 +1,17 @@
 # Changelog
 
+## [0.14.27] - 2026-12-14
+
+### User-facing changes
+
+#### Added
+
+- **Downloads:** Completed downloads and their archive contents can now be screened with ClamAV and VirusTotal SHA-256 lookups. ROMarrNG quarantines detections and holds incomplete scans for review before import. Enable either scanner in Settings → Media Management.
+
+### Upstream credit
+
+[@0zLloen](https://github.com/0zLloen) contributed pre-import ClamAV screening to upstream ROMarr in [PR #68](https://github.com/BlizzHacker/romarr/pull/68). [@BlizzHacker](https://github.com/BlizzHacker) contributed import screening with VirusTotal and private snapshots upstream in [PR #169](https://github.com/BlizzHacker/romarr/pull/169). ROMarrNG independently adapted these ideas for its completed-download pipeline.
+
 ## [0.14.26] - 2026-12-14
 
 ### User-facing changes
