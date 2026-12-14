@@ -1,5 +1,14 @@
 # Changelog
 
+## [0.14.26] - 2026-12-14
+
+### User-facing changes
+
+#### Fixed
+
+- **Downloads:** Completed TorBox downloads can now import when the torrent name differs from the indexer title. Existing queue entries with a matching infohash also benefit.
+- **Catalog:** Game catalogue search now also offers ports, expanded games, remakes and remasters, so enhanced handheld editions and ports can be found and requested. DLC, bundles and updates stay hidden.
+
 ## [0.14.25] - 2026-12-14
 
 ### User-facing changes
