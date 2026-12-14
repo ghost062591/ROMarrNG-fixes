@@ -4,7 +4,6 @@ from __future__ import annotations
 import json
 import shutil
 import subprocess
-import subprocess
 import sys
 import zipfile
 from pathlib import Path
@@ -53,11 +52,12 @@ def test_scanner_rejects_embedded_url_credentials():
     console.log(JSON.stringify([
       s.isSafeHttpOrMagnet('https://user:pass@example.org/game.zip'),
       s.isSafeHttpOrMagnet('https://example.org/game.zip'),
-      s.isSafeHttpOrMagnet('magnet:?xt=urn:btih:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa')
+      s.isSafeHttpOrMagnet('magnet:?xt=urn:btih:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa'),
+      s.decodeHtmlEntities('&amp;lt; &AMP; &#039; &unknown;')
     ]));
     """
     result = json.loads(subprocess.check_output(["node", "-e", script], text=True))
-    assert result == [False, True, True]
+    assert result == [False, True, True, "&lt; & ' &unknown;"]
 
 
 @pytest.mark.skipif(shutil.which("node") is None, reason="node not installed")
