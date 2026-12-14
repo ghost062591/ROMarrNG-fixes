@@ -24,7 +24,10 @@ if ($env:OS -ne 'Windows_NT') {
     throw 'This launcher is for Windows. On Linux use python -m romarr or Docker.'
 }
 $repo = Split-Path -Parent $PSScriptRoot
-$requirements = Join-Path $repo 'requirements.txt'
+# Use the pinned, hashed environment so a machine-level pip policy requiring
+# hashes also works for this launcher. requirements.txt contains ranges for
+# tools which don't consume the lock directly.
+$requirements = Join-Path $repo 'requirements.lock'
 if (-not (Test-Path -LiteralPath (Join-Path $repo 'romarr\__main__.py'))) {
     throw 'Keep this script inside the scripts folder of a complete ROMarr checkout.'
 }
