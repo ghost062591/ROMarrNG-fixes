@@ -28,14 +28,12 @@ on:
         type: string
         required: false
 
-# A new push to a pull request cancels that pull request's older run, so a
-# busy evening of pushes does not spend the repository's hourly API quota on
-# images nobody will look at (CodeQL then fails with "API rate limit exceeded
-# for installation"). Pushes to main and tags each keep their own run, because
-# every one of them publishes.
+# Keep every compatible hosted build. Explicit stable releases share a queue so
+# an older publish cannot overwrite aliases after a newer release.
 concurrency:
-  group: docker-${{ github.event_name == 'pull_request' && format('pr-{0}', github.event.pull_request.number) || github.sha }}
-  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+  group: docker-${{ inputs.release_tag != '' && 'stable-releases' || github.run_id }}
+  queue: max
+  cancel-in-progress: false
 
 # Jobs that publish ask for packages: write themselves; nothing else needs it.
 permissions:
@@ -202,8 +200,11 @@ jobs:
             org.opencontainers.image.description=The *arr for games: request a ROM, ROMarr finds it via Prowlarr, grabs it, and files it into your game library
           tags: |
             type=raw,value=nightly,enable={{is_default_branch}}
-            type=raw,value=latest,enable=${{ startsWith(github.ref, 'refs/tags/') && !contains(github.ref_name, '-') }}
-            type=raw,value=stable,enable=${{ startsWith(github.ref, 'refs/tags/') && !contains(github.ref_name, '-') }}
+            type=raw,value=latest,enable=${{ (github.event_name == 'workflow_dispatch' && inputs.release_tag != '') }}
+            type=raw,value=main,enable=${{ (github.event_name == 'workflow_dispatch' && inputs.release_tag != '') }}
+            type=raw,value=master,enable=${{ (github.event_name == 'workflow_dispatch' && inputs.release_tag != '') }}
+            type=raw,value=stable,enable=${{ (github.event_name == 'workflow_dispatch' && inputs.release_tag != '') }}
+            type=raw,value=${{ inputs.release_tag }},enable=${{ inputs.release_tag != '' }}
             type=raw,value=alpha,enable=${{ startsWith(github.ref, 'refs/tags/') && contains(github.ref_name, '-alpha.') }}
             type=raw,value=beta,enable=${{ startsWith(github.ref, 'refs/tags/') && contains(github.ref_name, '-beta.') }}
             type=raw,value=rc,enable=${{ startsWith(github.ref, 'refs/tags/') && contains(github.ref_name, '-rc.') }}
@@ -216,12 +217,18 @@ jobs:
         run: python scripts/check_image_alias_policy.py
 
       - name: Validate release tag
+        id: release
         if: inputs.release_tag != ''
         shell: bash
         env:
           TAG: ${{ inputs.release_tag }}
+          ACTION: ${{ inputs.action }}
         run: |
           set -euo pipefail
+          if [[ "$ACTION" != "publish" ]]; then
+            echo "An explicit release tag requires action=publish."
+            exit 1
+          fi
           version="$(sed -n 's/^VERSION = "\([^"]*\)"/\1/p' romarr/app.py | head -n 1)"
           if [[ "$TAG" != "v$version" ]]; then
             echo "Tag $TAG does not match ROMarr.VERSION $version."
@@ -241,6 +248,7 @@ jobs:
             echo "Release tag $TAG is older than the latest version tag $latest_tag."
             exit 1
           fi
+          echo "version=$version" >> "$GITHUB_OUTPUT"
 
       - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
       # The suite gates the code; nothing gated the image. A broken entrypoint,
@@ -275,6 +283,10 @@ jobs:
         id: smoke
         env:
           SOURCE_COMMITTED_AT: ${{ steps.source.outputs.committed_at }}
+          EXPECTED_BUILD_TYPE: ${{ startsWith(github.ref, 'refs/tags/') && 'release' || 'development' }}
+          EXPECTED_SOURCE_REF: ${{ github.ref }}
+          EXPECTED_SOURCE_REVISION: ${{ github.sha }}
+          EXPECTED_SOURCE_REPOSITORY: ${{ github.repository }}
         run: |
           set -e
           mkdir -p "$RUNNER_TEMP/romarr-config" "$RUNNER_TEMP/romarr-roms" \
@@ -316,10 +328,10 @@ jobs:
             || { echo "git missing; catalogue plugins cannot install"; exit 1; }
           docker exec smoke python -c "import requests, rom_hub; from rom_hub.ia_session import archive_transport; from rom_hub.sandbox import install; install()" \
             || { echo "a dependency did not install"; exit 1; }
-          docker exec -e EXPECTED_BUILD_TYPE="${{ startsWith(github.ref, 'refs/tags/') && 'release' || 'development' }}" \
-             -e EXPECTED_SOURCE_REF="$GITHUB_REF" \
-             -e EXPECTED_SOURCE_REVISION="$GITHUB_SHA" \
-             -e EXPECTED_SOURCE_REPOSITORY="$GITHUB_REPOSITORY" \
+          docker exec -e EXPECTED_BUILD_TYPE="$EXPECTED_BUILD_TYPE" \
+             -e EXPECTED_SOURCE_REF="$EXPECTED_SOURCE_REF" \
+             -e EXPECTED_SOURCE_REVISION="$EXPECTED_SOURCE_REVISION" \
+             -e EXPECTED_SOURCE_REPOSITORY="$EXPECTED_SOURCE_REPOSITORY" \
              -e EXPECTED_SOURCE_COMMITTED_AT="$SOURCE_COMMITTED_AT" \
              smoke python -c 'import os; from romarr.build_info import get_build_info; from romarr.version import VERSION; b=get_build_info(VERSION); assert b["type"] == os.environ["EXPECTED_BUILD_TYPE"] and b["source_ref"] == os.environ["EXPECTED_SOURCE_REF"] and b["source_revision"] == os.environ["EXPECTED_SOURCE_REVISION"] and b["source_repository"] == os.environ["EXPECTED_SOURCE_REPOSITORY"] and b["source_committed_at"] == os.environ["EXPECTED_SOURCE_COMMITTED_AT"]; print(b)' \
             || { echo "build identity is missing or inconsistent"; exit 1; }
@@ -423,6 +435,12 @@ jobs:
           # UIs display as an "unknown/unknown" platform. The image is what is
           # wanted here, not the attestation.
           provenance: false
+
+      - name: Verify stable image aliases
+        if: inputs.release_tag != ''
+        env:
+          VERSION: ${{ steps.release.outputs.version }}
+        run: python scripts/check_stable_image_tags.py --version "$VERSION"
 
       # Sign the pushed digest and attest where it came from. This lives here,
       # in the workflow that builds and pushes the image, because provenance has
@@ -541,6 +559,10 @@ jobs:
       - name: Boot it
         env:
           SOURCE_COMMITTED_AT: ${{ steps.source.outputs.committed_at }}
+          EXPECTED_BUILD_TYPE: ${{ startsWith(github.ref, 'refs/tags/') && 'release' || 'development' }}
+          EXPECTED_SOURCE_REF: ${{ github.ref }}
+          EXPECTED_SOURCE_REVISION: ${{ github.sha }}
+          EXPECTED_SOURCE_REPOSITORY: ${{ github.repository }}
         run: |
           set -euo pipefail
           refs=()
@@ -554,10 +576,10 @@ jobs:
             refs+=("$IMAGE@$digest")
           done
           docker exec smoke python -c "import playwright, rom_hub; from rom_hub.ia_session import archive_transport; from playwright.sync_api import sync_playwright"
-          docker exec -e EXPECTED_BUILD_TYPE="${{ startsWith(github.ref, 'refs/tags/') && 'release' || 'development' }}" \
-             -e EXPECTED_SOURCE_REF="$GITHUB_REF" \
-             -e EXPECTED_SOURCE_REVISION="$GITHUB_SHA" \
-             -e EXPECTED_SOURCE_REPOSITORY="$GITHUB_REPOSITORY" \
+          docker exec -e EXPECTED_BUILD_TYPE="$EXPECTED_BUILD_TYPE" \
+             -e EXPECTED_SOURCE_REF="$EXPECTED_SOURCE_REF" \
+             -e EXPECTED_SOURCE_REVISION="$EXPECTED_SOURCE_REVISION" \
+             -e EXPECTED_SOURCE_REPOSITORY="$EXPECTED_SOURCE_REPOSITORY" \
              -e EXPECTED_SOURCE_COMMITTED_AT="$SOURCE_COMMITTED_AT" \
              smoke python -c 'import os; from romarr.build_info import get_build_info; from romarr.version import VERSION; b=get_build_info(VERSION); assert b["type"] == os.environ["EXPECTED_BUILD_TYPE"] and b["source_ref"] == os.environ["EXPECTED_SOURCE_REF"] and b["source_revision"] == os.environ["EXPECTED_SOURCE_REVISION"] and b["source_repository"] == os.environ["EXPECTED_SOURCE_REPOSITORY"] and b["source_committed_at"] == os.environ["EXPECTED_SOURCE_COMMITTED_AT"]; print(b)'
           docker exec smoke sh -c 'command -v bsdtar >/dev/null && command -v git >/dev/null'
