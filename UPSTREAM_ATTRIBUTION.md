@@ -1,6 +1,6 @@
 # Upstream source attribution
 
-This ledger publicly credits 48 source records from [BlizzHacker/romarr](https://github.com/BlizzHacker/romarr) that informed, supplied, or were reconciled with behavior in this fork.
+This ledger publicly credits the initial 48-record audit from [BlizzHacker/romarr](https://github.com/BlizzHacker/romarr), then records later upstream synchronization, feature, security, and packaging sources with their own dispositions.
 
 The linked people made their reports, suggestions, discussions, or code contributions to the upstream project. This is source credit only: it does not claim that they contributed directly to this fork, endorsed it, or participated in the fork integration. Fork maintainers adapted, integrated, or verified the resulting behavior separately.
 
