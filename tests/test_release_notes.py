@@ -6,6 +6,8 @@ import sys
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / "scripts"))
+import release_notes
 
 
 def git(repository: Path, *arguments: str) -> str:
@@ -55,3 +57,54 @@ def test_release_tag_check_ignores_future_tags(tmp_path):
 
     assert result.returncode == 0, result.stderr
     assert "covers all 1 ROMarrNG published release tag(s)" in result.stdout
+
+
+def test_assemble_uses_prepared_notes_when_fragments_are_already_tagged(
+    tmp_path, monkeypatch, capsys
+):
+    changelog = tmp_path / "release-notes.md"
+    output = tmp_path / "assembled.md"
+    prepared = (
+        "## [0.14.26] - 2026-12-14\n\n"
+        "### User-facing changes\n\n"
+        "#### Fixed\n\n"
+        "- **Downloads:** Completed downloads can now import when names differ.\n"
+    )
+    changelog.write_text(prepared, encoding="utf-8")
+    monkeypatch.setattr(release_notes, "notes_for_range", lambda *_: ([], []))
+    arguments = type("Arguments", (), {
+        "previous_tag": "v0.14.25",
+        "head": "HEAD",
+        "changelog": str(changelog),
+        "output": str(output),
+        "require_prepared_changelog": True,
+        "allow_existing_prepared_changelog": True,
+    })()
+
+    assert release_notes.command_assemble(arguments) == 0
+    assert output.read_text(encoding="utf-8") == prepared
+    assert "already present in the previous tag" in capsys.readouterr().out
+
+
+def test_assemble_does_not_accept_an_empty_prepared_changelog(
+    tmp_path, monkeypatch, capsys
+):
+    changelog = tmp_path / "release-notes.md"
+    output = tmp_path / "assembled.md"
+    changelog.write_text(
+        "## [0.14.26] - 2026-12-14\n\n### User-facing changes\n",
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(release_notes, "notes_for_range", lambda *_: ([], []))
+    arguments = type("Arguments", (), {
+        "previous_tag": "v0.14.25",
+        "head": "HEAD",
+        "changelog": str(changelog),
+        "output": str(output),
+        "require_prepared_changelog": True,
+        "allow_existing_prepared_changelog": True,
+    })()
+
+    assert release_notes.command_assemble(arguments) == 1
+    assert not output.exists()
+    assert "contain no entries" in capsys.readouterr().err

@@ -633,7 +633,8 @@ jobs:
             --head "$GITHUB_SHA" \
             --changelog release-notes.md \
             --output release-notes.md \
-            --require-prepared-changelog
+            --require-prepared-changelog \
+            --allow-existing-prepared-changelog
           {
             echo ""
             echo "**Container image**: \`${IMAGE}:${VERSION}\`"

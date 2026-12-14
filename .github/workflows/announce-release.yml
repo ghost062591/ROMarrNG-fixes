@@ -1,0 +1,108 @@
+name: Announce published release
+
+on:
+  workflow_dispatch:
+    inputs:
+      release_tag:
+        description: Existing published release tag on main (for example v0.14.26)
+        type: string
+        required: true
+      receipt_run_id:
+        description: Previous announcement run ID to resume after partial delivery
+        type: string
+        required: false
+
+permissions:
+  contents: read
+  actions: read
+
+concurrency:
+  group: release-announcement-${{ inputs.release_tag }}
+  queue: max
+  cancel-in-progress: false
+
+jobs:
+  announce:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - name: Check out current announcement code
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: main
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Validate the published release and prepare its notes
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ inputs.release_tag }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [[ ! "$RELEASE_TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "Release tag must use vMAJOR.MINOR.PATCH format." >&2
+            exit 1
+          fi
+          git fetch --no-tags origin "refs/tags/${RELEASE_TAG}:refs/tags/${RELEASE_TAG}"
+          git merge-base --is-ancestor "${RELEASE_TAG}^{commit}" origin/main
+          release_json="$(gh release view "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" --json tagName,isDraft,publishedAt,body)"
+          jq -e --arg tag "$RELEASE_TAG" \
+            '.tagName == $tag and .isDraft == false and .publishedAt != null and (.body | type == "string" and length > 0)' \
+            <<<"$release_json" >/dev/null
+          jq -r '.body' <<<"$release_json" > "$RUNNER_TEMP/release-notes.md"
+
+      - name: Restore receipts from a previous announcement run
+        if: inputs.receipt_run_id != ''
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RECEIPT_RUN_ID: ${{ inputs.receipt_run_id }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [[ ! "$RECEIPT_RUN_ID" =~ ^[0-9]+$ ]]; then
+            echo "Receipt run ID must be numeric." >&2
+            exit 1
+          fi
+          artifact_name="$(gh api "repos/${GITHUB_REPOSITORY}/actions/runs/${RECEIPT_RUN_ID}/artifacts" \
+            --jq '[.artifacts[] | select(.expired == false and (.name | startswith("discord-release-receipts-")))] | sort_by(.created_at) | last | .name // empty')"
+          if [[ -z "$artifact_name" ]]; then
+            echo "No retained Discord receipt artifact was found for that run." >&2
+            exit 1
+          fi
+          restore_dir="$RUNNER_TEMP/receipt-restore"
+          gh run download "$RECEIPT_RUN_ID" --repo "$GITHUB_REPOSITORY" \
+            --name "$artifact_name" --dir "$restore_dir"
+          mapfile -t receipt_files < <(find "$restore_dir" -type f -name discord-release-receipts.json -print)
+          if [[ "${#receipt_files[@]}" -ne 1 ]]; then
+            echo "Expected exactly one Discord receipt file in the artifact." >&2
+            exit 1
+          fi
+          install -m 600 "${receipt_files[0]}" "$RUNNER_TEMP/discord-release-receipts.json"
+
+      - name: Announce release and link it from ROMarrNG
+        env:
+          DISCORD_RELEASE_WEBHOOK: ${{ secrets.DISCORD_RELEASE_WEBHOOK }}
+          DISCORD_ROMARRNG_WEBHOOK: ${{ secrets.DISCORD_ROMARRNG_WEBHOOK }}
+          RELEASE_TAG: ${{ inputs.release_tag }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          version="${RELEASE_TAG#v}"
+          python scripts/announce_release.py \
+            --notes "$RUNNER_TEMP/release-notes.md" \
+            --tag "$RELEASE_TAG" \
+            --image "ghcr.io/${GITHUB_REPOSITORY_OWNER,,}/romarrng:${version}" \
+            --release-url "${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/releases/tag/${RELEASE_TAG}" \
+            --workflow-url "${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}" \
+            --receipt-file "$RUNNER_TEMP/discord-release-receipts.json"
+
+      - name: Retain Discord announcement receipts
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: discord-release-receipts-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/discord-release-receipts.json
+          if-no-files-found: ignore
+          retention-days: 14
