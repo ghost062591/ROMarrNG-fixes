@@ -59,7 +59,7 @@ def main():
         cert = root / "hub-proof.crt"
         key = root / "hub-proof.key"
         private_key = rsa.generate_private_key(public_exponent=65537,
-                                               key_size=2048)
+                                               key_size=3072)
         subject = x509.Name([
             x509.NameAttribute(NameOID.COMMON_NAME, "127.0.0.1"),
         ])
