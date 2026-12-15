@@ -1,9 +1,7 @@
 # ROM Hub and what it needs, so ROM Hub plugins work in the Android app.
 # Every package is pinned, transitive ones included, so a build never picks up
-# an unreviewed release. All are pure Python except pydantic-core, which
-# neither PyPI nor Chaquopy publishes for Android:
-# scripts/build-android-wheels.sh builds it, and app/build.gradle points pip
-# at the result. rom-hub is pinned to a commit with its in-process host and
+# an unreviewed release. scripts/build-android-wheels.sh builds native wheels for
+# pydantic-core, cffi, cryptography, and pycryptodomex. rom-hub is pinned to a commit with its in-process host and
 # its installs without git (rom_hub.broker.inprocess, Registry._fetch_archive).
 rom-hub @ https://github.com/BlizzHacker/rom-hub/archive/de473504e3fce79d164dc8fc33145b7ae900bb87.tar.gz
 pydantic==2.14.4
@@ -26,11 +24,11 @@ simple-websocket==1.1.0
 wsproto==1.3.2
 websocket-client==1.9.2
 # ROMarr's server package is embedded in the Android app as well as ROM Hub.
-# Keep its unconditional imports available on-device, using the same pins as
-# the server requirements lock. Chaquopy's Android package index only provides
-# cryptography 42.0.8, which satisfies Authlib and ROMarr's Android code.
+# Keep server imports available on-device. The local cryptography wheel links
+# to the OpenSSL shipped with Chaquopy’s pinned Python runtime.
 authlib==1.9.11
-cryptography==42.0.8
+cryptography==50.0.2
+joserfc==1.8.0
 cffi==2.1.1
 pycparser==3.12
 defusedxml==0.7.1

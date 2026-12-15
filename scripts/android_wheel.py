@@ -1,6 +1,6 @@
 """Assemble an Android wheel for a PyO3 extension that cargo already built.
 
-scripts/build-android-wheels.sh cross-compiles pydantic-core's Rust core for
+scripts/build-android-wheels.sh cross-compiles pydantic-core and cryptography for
 each Android ABI the app ships; this packs the result as the wheel Chaquopy's
 pip installs: the package's own Python files from the sdist, the compiled
 module under the name Android's Python looks for, and a dist-info whose
@@ -41,12 +41,17 @@ def build(sdist: Path, library: Path, abi: str, api: int, out: Path) -> Path:
     dist = name.replace("-", "_")
     triple = TRIPLES[abi]
     tag = f"cp313-cp313-android_{api}_{abi.replace('-', '_')}"
-    package = sdist / "python" / dist
+    if dist == "cryptography":
+        package = sdist / "src" / dist
+        extension = f"{dist}/hazmat/bindings/_rust.cpython-313-{triple}.so"
+    else:
+        package = sdist / "python" / dist
+        extension = f"{dist}/_{dist}.cpython-313-{triple}.so"
     files: list[tuple[str, bytes]] = []
     for path in sorted(package.rglob("*")):
         if path.is_file() and "__pycache__" not in path.parts:
             files.append((f"{dist}/{path.relative_to(package).as_posix()}", path.read_bytes()))
-    files.append((f"{dist}/_{dist}.cpython-313-{triple}.so", library.read_bytes()))
+    files.append((extension, library.read_bytes()))
     info = f"{dist}-{version}.dist-info"
     files.append((f"{info}/METADATA", meta.encode("utf-8")))
     files.append((f"{info}/WHEEL", (
@@ -54,9 +59,9 @@ def build(sdist: Path, library: Path, abi: str, api: int, out: Path) -> Path:
         "Generator: romarr scripts/android_wheel.py\n"
         "Root-Is-Purelib: false\n"
         f"Tag: {tag}\n").encode("utf-8")))
-    licence = sdist / "LICENSE"
-    if licence.is_file():
-        files.append((f"{info}/licenses/LICENSE", licence.read_bytes()))
+    for licence in sorted(sdist.glob("LICENSE*")):
+        if licence.is_file():
+            files.append((f"{info}/licenses/{licence.name}", licence.read_bytes()))
     record = []
     for arcname, data in files:
         digest = base64.urlsafe_b64encode(hashlib.sha256(data).digest()).rstrip(b"=").decode()

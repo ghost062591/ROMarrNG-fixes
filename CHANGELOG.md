@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- **Android:** Builds the native Python dependencies for ARM64 and x86-64, including `cryptography` 50.0.2 linked against Chaquopy’s OpenSSL.
+
 ## [0.15.0] - 2026-12-14
 
 ### User-facing changes

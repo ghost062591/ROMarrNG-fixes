@@ -39,14 +39,26 @@ tasks.register('stageROMarr', Sync) {
   new File(destinationDir, '_version.py').text = "__version__ = '${android.defaultConfig.versionName}'\n"
  }
 }
-// ROM Hub plugins need pydantic-core, which nobody publishes for Android:
-// scripts/build-android-wheels.sh builds it into this directory.
+// Build the local native wheels against the same runtime this app embeds.
 def androidWheels = file(System.getenv('ROMARR_ANDROID_WHEELS') ?: '../wheels')
+def nativeWheels = [
+ 'pydantic-core': 'cp313-cp313',
+ cffi: 'cp313-cp313',
+ cryptography: 'cp313-cp313',
+ pycryptodomex: 'cp313-abi3',
+]
 tasks.register('checkAndroidWheels') {
  doLast {
-  ['arm64_v8a', 'x86_64'].each { abi ->
-   if (!new File(androidWheels, "pydantic_core-2.50.5-cp313-cp313-android_24_${abi}.whl").isFile())
-    throw new GradleException("No pydantic-core wheel for ${abi} in ${androidWheels}: run scripts/build-android-wheels.sh first")
+  def pins = file('requirements-plugins.txt').readLines()
+  nativeWheels.each { name, tag ->
+   def line = pins.find { it.startsWith(name + '==') }
+   if (line == null) throw new GradleException("Missing Android dependency pin for ${name}")
+   def version = line.split('==', 2)[1]
+   ['arm64_v8a', 'x86_64'].each { abi ->
+    def wheel = "${name.replace('-', '_')}-${version}-${tag}-android_24_${abi}.whl"
+    if (!new File(androidWheels, wheel).isFile())
+     throw new GradleException("Missing ${wheel} in ${androidWheels}. Run scripts/build-android-wheels.sh first.")
+   }
   }
  }
 }

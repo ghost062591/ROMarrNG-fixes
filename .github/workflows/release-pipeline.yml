@@ -300,7 +300,7 @@ jobs:
           yes | "$sdk/cmdline-tools/latest/bin/sdkmanager" --licenses > /dev/null || true
           "$sdk/cmdline-tools/latest/bin/sdkmanager" "platforms;android-36" "build-tools;36.0.0"
           echo "ANDROID_HOME=$sdk" >> "$GITHUB_ENV"
-      - name: Build pydantic-core for Android, which ROM Hub plugins need
+      - name: Build native Python wheels for Android
         # The bundle is built from the tag's own source. A tag from before
         # Android ran plugins has no such script and builds without them.
         env:

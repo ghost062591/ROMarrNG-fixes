@@ -3,8 +3,7 @@ name: Android plugins
 # ROM Hub plugins in the Android app. A phone has no git and the app's Python
 # cannot start a second interpreter, so ROM Hub installs each plugin from its
 # forge's archive and runs it on a thread of the app (rom_hub.broker.inprocess).
-# Its pydantic core is published for no Android ABI, so this builds it
-# (scripts/build-android-wheels.sh), builds the app with it, boots an x86_64
+# Builds the native Python wheels, embeds them in the app, boots an x86_64
 # emulator and runs PluginsTest: the starter pack installs from Settings and
 # every installed plugin answers the host's handshake inside the app.
 
@@ -14,6 +13,7 @@ on:
       - "desktop/android/**"
       - "romarr/hub.py"
       - "romarr/preinstalled_plugins.py"
+      - "locks/android-wheel-build.txt"
       - "scripts/build-android-wheels.sh"
       - "scripts/android_wheel.py"
       - "scripts/build-android.sh"
@@ -24,6 +24,7 @@ on:
       - "desktop/android/**"
       - "romarr/hub.py"
       - "romarr/preinstalled_plugins.py"
+      - "locks/android-wheel-build.txt"
       - "scripts/build-android-wheels.sh"
       - "scripts/android_wheel.py"
   workflow_dispatch:
@@ -52,7 +53,7 @@ jobs:
         with:
           python-version: "3.13"
 
-      - name: Build pydantic-core for Android (arm64-v8a and x86_64)
+      - name: Build native Python wheels for Android (arm64-v8a and x86_64)
         run: ROMARR_BUILD_PYTHON="$(command -v python)" scripts/build-android-wheels.sh
 
       - name: Android SDK, emulator and system image
