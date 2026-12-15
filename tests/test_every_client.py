@@ -681,17 +681,17 @@ def test_torbox_renamed_completion_matches_legacy_and_duplicate_requests(tmp_pat
 
     client = debrid(TorBox, tmp_path, Router(handler))
     magnet = f"magnet:?xt=urn:btih:{infohash}"
-    assert hand_off_with_id(client, magnet) == (True, "5")
-    assert hand_off_with_id(client, magnet) == (True, "5")
-    assert client._ours() == ["5"]
-    (tmp_path / title).mkdir()
-    (tmp_path / title / "demo.smc").write_bytes(ROM)
+    assert hand_off_with_id(client, magnet) == (True, "torbox:5")
+    assert hand_off_with_id(client, magnet) == (True, "torbox:5")
+    assert [client._entry_id(entry) for entry in client._ours()] == ["5"]
+    (tmp_path / "torbox-5").mkdir()
+    (tmp_path / "torbox-5" / "demo.smc").write_bytes(ROM)
     done, = client.completed()
 
     def request(job="", digest=infohash, client_id="box", release=title):
         return QueueItem("Demo", "snes", release, 1, "grabbed",
                          release_id=f"btih:{digest}", download_id=job,
-                         download_client_id=client_id)
+                         download_client=client_id)
 
     legacy = request(release="Homebrew Demo / Version 1", client_id="")
     duplicate = request(job="5", release="Another indexer title")
@@ -733,7 +733,7 @@ def test_torbox_last_job_id_is_local_to_each_submission_thread(tmp_path):
         return client.last_job_id
 
     with ThreadPoolExecutor(max_workers=2) as pool:
-        assert list(pool.map(submit, ["5", "6"])) == ["5", "6"]
+        assert list(pool.map(submit, ["5", "6"])) == ["torbox:5", "torbox:6"]
     assert client.last_job_id == ""
     assert client.add("magnet:?xt=urn:btih:" + "7" * 40)
     assert not client.add("rejected")

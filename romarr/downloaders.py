@@ -5490,11 +5490,19 @@ def active_torrent_queue_hash(item, client_id: str) -> str:
     return torrent_queue_hash(download_id or "", release_id or "")
 
 
+def _completed_job_ids(download: dict) -> set[str]:
+    job = str(download.get("id") or "").strip()
+    if not job:
+        return set()
+    legacy_torbox = re.fullmatch(r"torbox:([0-9]+)", job)
+    return {job, legacy_torbox[1]} if legacy_torbox else {job}
+
+
 def matching_queue_items(queue, download: dict, *, client_id: str = "") -> list:
     """Find every request attached to a completed download identity."""
     from .profiles import normalise_infohash
     found = normalise_infohash(download.get("hash"))
-    job = str(download.get("id") or "").strip()
+    jobs = _completed_job_ids(download)
     exact, fallback = [], []
     for item in queue:
         owner = str(getattr(item, "download_client", "") or "")
@@ -5503,11 +5511,11 @@ def matching_queue_items(queue, download: dict, *, client_id: str = "") -> list:
         identity = str(getattr(item, "release_id", "") or "").lower()
         row_hash = normalise_infohash(identity[5:]) if identity.startswith("btih:") else ""
         row_id = str(getattr(item, "download_id", "") or "")
-        if job and row_id and row_id != job:
+        if jobs and row_id and row_id not in jobs:
             continue
         if found and row_hash and row_hash != found:
             continue
-        if (found and row_hash == found) or (job and row_id == job):
+        if (found and row_hash == found) or row_id in jobs:
             exact.append(item)
         elif download.get("name") and getattr(item, "release", None) == download["name"]:
             fallback.append(item)
@@ -5567,8 +5575,8 @@ def match_queue_item(queue, download: dict, *,
         return chosen_tags[0] if len(chosen_tags) == 1 else None
 
     found = str(download.get("hash") or "").strip().lower()
-    job = str(download.get("id") or "").strip()
-    if found or job:
+    jobs = _completed_job_ids(download)
+    if found or jobs:
         compatible = [item for item in queue if client_matches(item)]
         exact = [item for item in compatible
                  if reporting_id and str(getattr(item, "download_client", "") or "").strip() == reporting_id]
@@ -5578,7 +5586,7 @@ def match_queue_item(queue, download: dict, *,
         # share its hash, and only the job id tells them apart.
         for pool in (exact, legacy):
             for item in pool:
-                if job and item.download_id == job:
+                if item.download_id in jobs:
                     return item
         for pool in (exact, legacy):
             for item in pool:
@@ -5599,7 +5607,7 @@ def match_queue_item(queue, download: dict, *,
             return bool(tags)  # A matching tag would already have matched.
         if found and release_id.startswith("btih:"):
             return True  # An equal hash would already have matched above.
-        return bool(job and download_id)
+        return bool(jobs and download_id)
 
     name = download.get("name", "")
     title_candidates = [item for item in queue
