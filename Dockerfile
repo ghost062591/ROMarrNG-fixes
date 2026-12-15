@@ -12,18 +12,29 @@ RUN npm ci --prefix /opt/romarr/igir --omit=dev --ignore-scripts --engine-strict
 # Select the complete runtime lock. Discord remains optional and unavailable on armv7.
 ARG TARGETARCH
 ARG ROMARR_WITH_DISCORD=0
-COPY locks/alpine-runtime.txt locks/alpine-discord.txt /tmp/
-RUN lock=/tmp/alpine-runtime.txt \
- && if [ "$ROMARR_WITH_DISCORD" = "1" ] && [ "$TARGETARCH" != "arm" ]; then lock=/tmp/alpine-discord.txt; fi \
- && python -m pip install --isolated --no-cache-dir --index-url https://pypi.org/simple \
-      --prefix=/install --only-binary=:all: --require-hashes -r "$lock"
+COPY locks/alpine-runtime.txt locks/alpine-discord.txt locks/alpine-arm-build.txt locks/browser-build.txt /tmp/
+RUN set -eu; \
+    lock=/tmp/alpine-runtime.txt; \
+    set -- --only-binary=:all:; \
+    if [ "$TARGETARCH" = "arm" ]; then \
+      apk add --no-cache build-base cargo libffi-dev openssl-dev pkgconf; \
+      python -m pip install --isolated --no-cache-dir --require-hashes \
+        --index-url https://pypi.org/simple --only-binary=:all: -r /tmp/browser-build.txt; \
+      python -m pip install --isolated --no-cache-dir --require-hashes \
+        --index-url https://pypi.org/simple --only-binary=:all: --no-binary=cffi \
+        --no-build-isolation -r /tmp/alpine-arm-build.txt; \
+      set -- "$@" --no-binary=cffi,cryptography,pycryptodomex --no-build-isolation --ignore-installed; \
+    elif [ "$ROMARR_WITH_DISCORD" = "1" ]; then \
+      lock=/tmp/alpine-discord.txt; \
+    fi; \
+    python -m pip install --isolated --no-cache-dir --index-url https://pypi.org/simple \
+      --prefix=/install --require-hashes "$@" -r "$lock"
 
 # Build the checksum-verified ROM Hub source using the pinned backend shared
 # with the browser image, without contacting an index or resolving dependencies.
-COPY locks/browser-build.txt /tmp/rom-hub-build.txt
 RUN python -m venv /tmp/rom-hub-build \
  && /tmp/rom-hub-build/bin/python -m pip install --isolated --no-cache-dir \
-      --index-url https://pypi.org/simple --only-binary=:all: --require-hashes -r /tmp/rom-hub-build.txt
+      --index-url https://pypi.org/simple --only-binary=:all: --require-hashes -r /tmp/browser-build.txt
 ADD --checksum=sha256:3e783a5d43b946113b1e87a5494622cf44dd5c463df1f420b1635ef41b27a8fd https://codeload.github.com/BlizzHacker/rom-hub/tar.gz/985ddf50373dc42fcab578ee2792537f02333814 /tmp/rom-hub.tar.gz
 RUN --network=none /tmp/rom-hub-build/bin/python -m pip wheel --isolated \
       --no-cache-dir --no-index --no-deps --no-build-isolation \
@@ -57,7 +68,7 @@ ENV PATH="/usr/local/bin:${PATH}"
 # opt-in FitGirl/DODI repack unpacker (romarr/repack_unpack.py). It never
 # runs an installer.
 RUN apk upgrade --no-cache \
- && apk add --no-cache su-exec tzdata libarchive-tools libseccomp git rclone fuse3 setpriv nodejs innoextract
+ && apk add --no-cache su-exec tzdata libarchive-tools libseccomp libffi libgcc git rclone fuse3 setpriv nodejs innoextract
 COPY --from=builder /opt/romarr/igir /opt/romarr/igir
 RUN ln -s /opt/romarr/igir/node_modules/.bin/igir /usr/local/bin/igir \
  && version="$(node -p 'require("/opt/romarr/igir/node_modules/igir/package.json").version')" \
@@ -123,14 +134,6 @@ RUN rm -rf /usr/local/lib/python*/ensurepip \
 # build if a future pyseccomp changes the line instead of silently publishing
 # another unconstrained image.
 RUN python -c "import pathlib,sysconfig; p=pathlib.Path(sysconfig.get_path('purelib'))/'pyseccomp.py'; s=p.read_text(); old='_libseccomp_path = ctypes.util.find_library(\"seccomp\")'; assert s.count(old)==1; p.write_text(s.replace(old, old+' or \"/usr/lib/libseccomp.so.2\"'))"
-
-# Ship the matching Chromium build with the main image. Browser downloads run
-# as the same unprivileged account as ROMarr; install-time dependencies and
-# binaries stay in the image so runtime does not need package-manager access.
-ENV PLAYWRIGHT_BROWSERS_PATH=/ms-playwright
-RUN python -m playwright install --with-deps chromium \
- && chmod -R a+rX /ms-playwright \
- && rm -rf /var/lib/apt/lists/*
 
 # Every published architecture is built and exercised on a native CI runner.
 RUN python -c "import rom_hub, pyseccomp; from rom_hub.sandbox import install; install()"

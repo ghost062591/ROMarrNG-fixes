@@ -76,6 +76,7 @@ def _candidate(value: str) -> str:
     value = html.unescape(value.strip()).replace(r"\'", "'")
     if (not re.search(r"[A-Za-z]", value) or len(value) > 300
             or any(code in value for code in ("$" + "{", "\n", "<", ">", "/api/", "://", "example."))
+            or re.search(r"\{(?:html\.escape\([^}]+\)|provider_label)\}", value)
             or value.startswith(("/", "#", "+", ".", "'"))
             or re.fullmatch(r"[\w.-]*\.[\w.-]+", value)):
         return ""
@@ -119,10 +120,10 @@ def build_report(ui_path: Path, locale_dir: Path) -> tuple[dict, dict]:
     ui = ui_path.read_text(encoding="utf-8").replace(r"\u2014", "\u2014")
     pages, settings = renderer_pages(ui)
     source = read_catalog(locale_dir / "en.json")
-    # Capability descriptions may be rendered from the API, not literal
-    # markup. Validate their exact keys against the two shipped registries.
+    # Validate exact text from renderer templates, the stable catalog, and
+    # backend responses shown in the interface.
     sources = [ui]
-    for name in ("capabilities.py", "capabilities_builtin.json", "targets/ui_page.py"):
+    for name in ("ui-labels.json", "app.py", "capabilities.py", "capabilities_builtin.json", "targets/ui_page.py"):
         path = ui_path.parent / name
         if path.is_file():
             sources.append(path.read_text(encoding="utf-8"))

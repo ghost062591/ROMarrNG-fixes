@@ -26,7 +26,7 @@ import re
 from dataclasses import dataclass
 from threading import Lock
 from urllib.parse import (
-    parse_qsl, unquote_plus, urlencode, urljoin, urlsplit, urlunsplit,
+    parse_qsl, quote, quote_plus, unquote_plus, urlencode, urljoin, urlsplit, urlunsplit,
 )
 
 import requests
@@ -46,7 +46,7 @@ _DIAGNOSTIC_URL = re.compile(r"(?i)\bhttps?://[^\s\"'<>]+")
 
 def _safe_diagnostic_detail(value: object, api_key: str = "") -> str:
     """Keep useful indexer errors without returning credentials or feed URLs."""
-    detail = unescape(str(value or ""))
+    detail = html.unescape(str(value or ""))
     if api_key and len(api_key) >= 4:
         for secret in (api_key, quote(api_key, safe=""), quote_plus(api_key)):
             detail = detail.replace(secret, "[redacted]")

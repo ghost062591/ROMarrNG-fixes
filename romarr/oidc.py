@@ -527,6 +527,6 @@ def _check_network_target(host: str, allow_private: bool) -> None:
 # stricter session-authentication flow.
 from .oidc_compat import (  # noqa: E402
     COOKIE_NONCE, COOKIE_STATE, COOKIE_TTL, COOKIE_VERIFIER,
-    OidcClient, OidcError, b64url_encode, client_from_settings, generate_pkce,
+    OidcClient, OidcError, _claim_groups, b64url_encode, client_from_settings, generate_pkce, new_random,
     signature_verification_enabled,
 )

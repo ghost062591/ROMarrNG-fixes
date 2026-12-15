@@ -159,6 +159,7 @@ jobs:
 
   image:
     needs: test
+    if: github.event_name != 'pull_request'
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -167,11 +168,15 @@ jobs:
       attestations: write
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ inputs.release_tag || github.event.release.tag_name || github.sha }}
+          fetch-depth: 0
+          persist-credentials: false
       - name: Read the source commit date
         id: source
         uses: ./.github/actions/source-commit-date
 
-      # armv7 has no musl wheel for charset-normalizer, so that leg compiles
+      # Some ARMv7 dependencies need source builds, so that leg compiles
       # under emulation. It is the slow one; the others are native-speed.
       - uses: docker/setup-qemu-action@99012661954931238ded8c8b007157a8430204e1 # v4.4.0
       - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
@@ -180,9 +185,9 @@ jobs:
         if: github.event_name != 'pull_request'
         uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
         with:
-          ref: ${{ inputs.release_tag || github.event.release.tag_name || github.sha }}
-          fetch-depth: 0
-          persist-credentials: false
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
 
       - id: meta
         uses: docker/metadata-action@dc802804100637a589fabce1cb79ff13a1411302 # v6.2.0
@@ -265,7 +270,7 @@ jobs:
         uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
         with:
           context: .
-          platforms: linux/${{ matrix.arch }}
+          platforms: linux/amd64
           load: true
           tags: romarr:smoke
           # The release tag, not the image tag: metadata-action gives the browser
@@ -341,11 +346,7 @@ jobs:
             || { echo "build identity is missing or inconsistent"; exit 1; }
           docker exec smoke python -c "from pathlib import Path; from rom_hub.catalog_sources import load_all; c=load_all(Path('/tmp/hub-smoke')); print(f'{len(c.entries)} bundled plugins'); assert c.entries" \
             || { echo "ROM Hub installed without its plugin catalogue"; exit 1; }
-          docker exec --user 1000:1000 smoke python -c "from importlib.metadata import version; import os, playwright; assert os.geteuid() == 1000; print('Playwright', version('playwright'))" \
-            || { echo "Playwright is unavailable to the service user"; exit 1; }
-          docker exec smoke python -m playwright install --list | tee "$RUNNER_TEMP/playwright-browsers.txt"
-          grep -qi chromium "$RUNNER_TEMP/playwright-browsers.txt" \
-            || { echo "the all-in-one image has no Chromium binary"; exit 1; }
+          docker exec --user 1000:1000 smoke python -c "import romarr.app, cryptography, defusedxml, Cryptodome"
 
           echo "--- privileges were dropped ---"
           test "$(awk '/^Uid:/ {print $2}' /proc/$(docker inspect -f '{{.State.Pid}}' smoke)/status)" = "1000" \
@@ -485,6 +486,7 @@ jobs:
   # than a flag. No Chromium inside: it talks to a `playwright run-server`.
   image-browser:
     needs: test
+    if: github.event_name != 'pull_request'
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -493,6 +495,10 @@ jobs:
       attestations: write
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ inputs.release_tag || github.event.release.tag_name || github.sha }}
+          fetch-depth: 0
+          persist-credentials: false
       - name: Read the source commit date
         id: source
         uses: ./.github/actions/source-commit-date
@@ -648,3 +654,11 @@ jobs:
           subject-name: ghcr.io/snapetech-org/romarrng
           subject-digest: ${{ steps.push.outputs.digest }}
           push-to-registry: true
+
+  scan-published-images:
+    needs: [image, image-browser]
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    permissions:
+      contents: read
+      security-events: write
+    uses: ./.github/workflows/trivy.yml

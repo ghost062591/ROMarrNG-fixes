@@ -19377,7 +19377,8 @@ window.addEventListener('storage',event=>{if(event.key!==key&&event.key!==null)r
 """.replace("__UI_CATALOG__", UI_CATALOG_JSON)
 
 def login_page(*, claimed: bool, totp: bool = False,
-               oidc: dict | None = None) -> str:
+               oidc: dict | None = None, oidc_enabled: bool = False,
+               oidc_provider: str = "", oidc_failed: bool = False) -> str:
     """The sign-in screen, or the first-run claim screen.
 
     Server-rendered and served unauthenticated, because the whole failure was
@@ -19394,7 +19395,7 @@ def login_page(*, claimed: bool, totp: bool = False,
         label = str(oidc.get("display_name") or "SSO")
         sso_button = (
             f'<a class="sso" href="/oidc/login">Sign in with '
-            f'{label.replace("<", "").replace(">", "")}</a>'
+            f'{html.escape(label)}</a>'
             '<div class="sso-or"><span>or</span></div>')
     if claimed:
         title, action = "Sign in", "Sign in"

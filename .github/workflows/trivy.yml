@@ -24,13 +24,6 @@ name: trivy-image
 on:
   schedule:
     - cron: "41 5 * * 3"
-  # Rescan the nightly images as soon as docker.yml republishes them from a
-  # push to main. Only the published image is read; no code is checked out
-  # from the triggering run.
-  workflow_run:
-    workflows: [docker]
-    types: [completed]
-    branches: [main]
   pull_request:
     paths:
       - "Dockerfile"
@@ -67,12 +60,7 @@ env:
 jobs:
   published:
     name: scan published image (${{ matrix.name }})
-    if: >-
-      github.event_name != 'pull_request'
-      && (github.event_name != 'workflow_run'
-          || (github.event.workflow_run.conclusion == 'success'
-              && github.event.workflow_run.event == 'push'
-              && github.event.workflow_run.head_repository.full_name == github.repository))
+    if: github.event_name != 'pull_request'
     runs-on: ubuntu-latest
     timeout-minutes: 20
     permissions:

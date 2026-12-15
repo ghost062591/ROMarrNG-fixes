@@ -19,6 +19,7 @@ from .switch_attach import ATTACH_PLATFORMS, attach_dir as switch_attach_dir, is
 from . import game_packages
 
 import contextlib
+import io
 import json
 import logging
 import errno
@@ -42,6 +43,7 @@ from .platforms import Platform, resolve, romm_fs_slug
 from .nested_zip import (MAX_OUTER_ZIP_MEMBERS, NestedZipIndex, StagingBudget,
                          check_zip_central_directory)
 from .limits import Budget, limit
+from .safe_files import source_file
 from .selection import (_basename, _cue_and_gdi_names, _names_in_sheet,
                         _parent, pick_all_rom_sets, pick_rom_set)
 

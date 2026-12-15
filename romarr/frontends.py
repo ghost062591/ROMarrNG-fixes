@@ -21,6 +21,8 @@ from __future__ import annotations
 
 import json
 import logging
+import ntpath
+import re
 from pathlib import PurePosixPath, PureWindowsPath
 import xml.etree.ElementTree as ET
 from xml.dom import minidom

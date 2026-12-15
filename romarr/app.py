@@ -44,7 +44,7 @@ from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack, contextmanager, nullcontext, suppress
 from copy import copy, deepcopy
 import logging
-from typing import Iterator, NamedTuple
+from typing import Any, Iterator, NamedTuple
 import os
 import platform as host_platform
 import socket
@@ -54,6 +54,7 @@ import pathlib
 import re
 import secrets as _secrets
 import tarfile
+import mimetypes
 import tempfile
 import threading
 import subprocess
@@ -75,6 +76,7 @@ from .backlog import BacklogStore, pc_intel_links
 from . import arcade_rebuild
 from .catalog_metadata import LaunchBoxCatalog
 from . import rom_patches
+from .patches import PatchError, prepare_patched_file, public_project
 from .scene_feed import SceneFeed
 from .time_to_beat import TimeToBeat
 from .play_journal import MAX_IMAGE_BYTES as SCREENSHOT_MAX_BYTES
@@ -105,7 +107,7 @@ from .emulator_catalog import resource_catalog
 from .federation import SHELF_PAGE, platform_slug
 from .dat import Dat, DatIndex, dat_from_record, parse_dat
 from .catalog_store import CatalogStore
-from .game_assets import directory_asset
+from .game_assets import bundle_range, directory_asset, stream_directory
 from .dat_catalog import (
     catalog_policy, dat_catalog_game, dat_catalog_page, dat_catalog_platforms,
 )
@@ -124,7 +126,7 @@ from .downloaders import (
 )
 from .indexers import INDEXER_TYPES, build_indexer, indexer_timeout, merge_indexer_secrets, redact_indexer
 from .indexers import Prowlarr, ProwlarrConfig, ProwlarrDownloadError, parse_prowlarr_indexer_ids
-from .library import _custom_platform_folder, import_rom, map_remote_path, mapped_download_members, platform_dir
+from .library import TRANSLATION_SUBDIR, _custom_platform_folder, import_rom, map_remote_path, mapped_download_members, platform_dir
 from .organizer import LibraryOrganizer
 from .selective_import import selected_import_path
 from .collections import is_translation
@@ -196,6 +198,7 @@ from .ui import web_manifest, service_worker, app_icon
 from .ui import page as ui_page
 from .ui import link_page as ui_link_page
 from .ui import login_page as ui_login_page
+from .ui import steam_result_page as ui_steam_result_page
 from .version import compare_key, derive_version, is_unknown
 from .sidecars import read_nfo
 from .build_info import get_build_info
@@ -2033,7 +2036,7 @@ class ROMarr:
             policy=json.dumps({k: v for k, v in e.items() if k.startswith(
                 ("ROMARR_OIDC_", "ROMARR_SSO_", "ROMARR_AUTH", "ROMARR_TRUSTED_PROXIES"))}, sort_keys=True),
         )
-        self.oidc = OIDCAuth(OIDCSettings.from_env(e))
+        self.env_oidc = OIDCAuth(OIDCSettings.from_env(e))
 
         # A password handed in by the environment claims the install before it
         # ever serves a request, which is what a container template should do:
@@ -2055,7 +2058,7 @@ class ROMarr:
         # every request, while the log pointed at a Settings page that was
         # itself behind the gate.
         self.claimed = bool(self.store.settings.get("_password_hash")
-                            or supplied_key or self.oidc.enabled or mode == "forward")
+                            or supplied_key or self.env_oidc.enabled or mode == "forward")
         if self.auth.enabled and not self.claimed:
             log.warning(
                 "ROMarr is unclaimed: the first visitor to the web UI sets the "
@@ -6018,8 +6021,6 @@ class ROMarr:
                 self.store.settings["dat_path"] = str(directory)
                 self.dats = DatIndex()
             log.warning("DAT_PATH %s is not a directory", root)
-            if load_titled:
-                self.reload_titled()
             return {"loaded": 0, "path": str(root),
                     "error": f"{root} is not a directory"}
         found, stopped = _find_dats(root)
@@ -7174,6 +7175,7 @@ class ROMarr:
         """Return public settings with credentials and internal metadata removed."""
         out = redact_settings(self.store.settings, public=True)
         out.pop("library_metadata", None)
+        out.pop("_oidc_client_secret", None)
         return out
 
     def reload_policy(self) -> None:
@@ -17510,7 +17512,7 @@ def make_handler(service: ROMarr):
             self.end_headers()
 
         def _clear_oidc_state_cookie(self, oidc_state: str):
-            same_site = "None" if service.oidc.apple_issuer else "Lax"
+            same_site = "None" if service.env_oidc.apple_issuer else "Lax"
             self.send_header(
                 "Set-Cookie",
                 f"{oidc_state_cookie_name(oidc_state)}=; HttpOnly; "
@@ -17518,7 +17520,8 @@ def make_handler(service: ROMarr):
             )
 
         def _complete_oidc_callback(self, state: str, code: str, error: str = ""):
-            if not service.auth.enabled or not service.oidc.enabled:
+            if (not service.auth.enabled or not service.env_oidc.enabled
+                        or service.oidc_roles is not None):
                 return self._send(404, b"not found")
             cookie_state = parse_cookies(
                 self.headers.get("Cookie", "")
@@ -17529,7 +17532,7 @@ def make_handler(service: ROMarr):
                     oidc_state=state,
                 )
             try:
-                _, subject, return_to = service.oidc.finish(
+                _, subject, return_to = service.env_oidc.finish(
                     state, cookie_state, code
                 )
             except OIDCAuthError as error:
@@ -17539,7 +17542,7 @@ def make_handler(service: ROMarr):
                     oidc_state=state,
                 )
             token = service.auth.issue_session({
-                "iss": service.oidc.settings.issuer_url,
+                "iss": service.env_oidc.settings.issuer_url,
                 "sub": subject,
             })
             return self._send_session(
@@ -18605,10 +18608,11 @@ def make_handler(service: ROMarr):
                     return self._send(404, b"not found", "text/plain; charset=utf-8")
                 return self._send(200, icon_asset, "image/svg+xml; charset=utf-8")
             if route.path == "/auth/oidc/login":
-                if not service.auth.enabled or not service.oidc.enabled:
+                if (not service.auth.enabled or not service.env_oidc.enabled
+                        or service.oidc_roles is not None):
                     return self._send(404, b"not found")
                 try:
-                    authorize_url, state, ttl = service.oidc.begin(
+                    authorize_url, state, ttl = service.env_oidc.begin(
                         (query.get("next") or [""])[0]
                     )
                 except OIDCAuthError as error:
@@ -18619,7 +18623,7 @@ def make_handler(service: ROMarr):
                 self.send_header("Location", authorize_url)
                 self.send_header("Cache-Control", "no-store")
                 self.send_header("Referrer-Policy", "no-referrer")
-                same_site = "None" if service.oidc.apple_issuer else "Lax"
+                same_site = "None" if service.env_oidc.apple_issuer else "Lax"
                 self.send_header(
                     "Set-Cookie",
                     f"{oidc_state_cookie_name(state)}={state}; HttpOnly; SameSite={same_site}; "
@@ -18643,7 +18647,12 @@ def make_handler(service: ROMarr):
                         200,
                         ui_login_page(claimed=service.claimed,
                                       totp=service.auth.totp.enabled,
-                                      oidc=service.oidc_status())
+                                      oidc=(service.oidc_status() if not service.env_oidc.enabled
+                                            or service.oidc_roles is not None else None),
+                                      oidc_enabled=(service.env_oidc.enabled
+                                                    and service.oidc_roles is None),
+                                      oidc_provider=service.env_oidc.settings.provider,
+                                      oidc_failed=(query.get("oidcFailed") == ["true"]))
                         .encode("utf-8"),
                         "text/html; charset=utf-8")
                 if route.path == "/login":

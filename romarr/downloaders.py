@@ -1450,10 +1450,8 @@ class Rtorrent:
     @staticmethod
     def _build_proxy(base_url: str, timeout: float):
         """Build an XML-RPC ServerProxy enforcing `timeout` on sockets."""
-        import xmlrpc.client
-
         is_https = str(base_url).lower().startswith("https://")
-        base_cls = xmlrpc.client.SafeTransport if is_https else xmlrpc.client.Transport
+        base_cls = _safe_xmlrpc_client.SafeTransport if is_https else _safe_xmlrpc_client.Transport
 
         class _TimeoutTransport(base_cls):
             """XML-RPC transport applying an explicit per-request timeout."""
@@ -1464,7 +1462,7 @@ class Rtorrent:
                 conn.timeout = timeout
                 return conn
 
-        return xmlrpc.client.ServerProxy(
+        return _safe_xmlrpc_client.ServerProxy(
             base_url, transport=_TimeoutTransport(), allow_none=True)
 
     def _server(self, *, timeout: float | None = None):
@@ -2687,7 +2685,9 @@ class DebridClient:
         wanted = entry.get("select") if isinstance(entry, dict) else None
         if not wanted:
             return ""
-        return hashlib.sha1("\n".join(wanted).encode("utf-8")).hexdigest()[:12]
+        # Keep IDs compatible with selective jobs already persisted in the queue.
+        digest = hashlib.sha1("\n".join(wanted).encode("utf-8"), usedforsecurity=False)  # nosemgrep: python.lang.security.insecure-hash-algorithms.insecure-hash-algorithm-sha1
+        return digest.hexdigest()[:12]
 
     @classmethod
     def _selected(cls, entry, path: str) -> bool:
@@ -2776,7 +2776,9 @@ class DebridClient:
         False when the ledger could not be written: a job nothing recorded
         would be reported as grabbed and never fetched.
         """
-        key = "link:" + hashlib.sha1(url.encode("utf-8")).hexdigest()[:24]
+        # This is a persisted deduplication key for the same URL, never a verifier.
+        digest = hashlib.sha1(url.encode("utf-8"), usedforsecurity=False)  # nosemgrep: python.lang.security.insecure-hash-algorithms.insecure-hash-algorithm-sha1
+        key = "link:" + digest.hexdigest()[:24]
         folder = self._job_folder_name(name, _basename_of(url) or key[5:])
         self._remember(key, link=url, name=folder)
         return any(self._entry_id(e) == key for e in self._ours())
@@ -3555,7 +3557,7 @@ class TorBox(DebridClient):
         "DOWNLOAD_TOO_LARGE": "This torrent exceeds the TorBox account's size limit.",
     }
 
-    def __init__(self, config, session=None):
+    def __init__(self, config: DebridConfig, session: requests.Session | None = None):
         """Keep each submission's result on its calling thread."""
         super().__init__(config, session)
         self._submission = threading.local()
@@ -3580,15 +3582,6 @@ class TorBox(DebridClient):
         """Accept TorBox's integer IDs, including zero, as canonical strings."""
         ident = str(value)
         return ident if re.fullmatch(r"0|[1-9][0-9]{0,18}", ident) else ""
-
-    def __init__(self, config: DebridConfig, session: requests.Session | None = None):
-        super().__init__(config, session)
-        self._added = threading.local()
-
-    @property
-    def last_job_id(self) -> str:
-        """The TorBox torrent ID from the last add on this thread."""
-        return getattr(self._added, "job_id", "")
 
     def reachable(self) -> bool:
         """Verify the API key against the authenticated user endpoint."""
@@ -4713,8 +4706,6 @@ class SiteDownloader(_LedgerClient):
     def __init__(self, config: SiteConfig, session: requests.Session | None = None,
                  policy: SitePolicy | None = None, driver=None):
         self._config = config
-        with _SITE_LOCKS_LOCK:
-            self._ledger_lock = _SITE_LOCKS.setdefault(str(Path(config.save_path).absolute()), threading.RLock())
         self._session = session or PublicSession()
         self._policy = policy or SitePolicy(
             user_agent=config.user_agent, delay=config.delay,
@@ -4958,7 +4949,7 @@ class SiteDownloader(_LedgerClient):
                 self._policy._sleep(_retry_after(after, self._config.delay))
                 continue
             response.raise_for_status()
-            return _stream_to(response, target, url, budget=budget)
+            return _stream_to(response, target, url, budget=Budget())
         raise RuntimeError("the site asked us to come back later, three times")
 
     def _browser_fetch(self, url: str, target: Path) -> Path:
