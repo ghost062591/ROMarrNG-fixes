@@ -277,6 +277,12 @@ def to_playnite(rows: list[dict]) -> str:
                 "romPath": str(row.get("path") or ""),
                 "id": str(row.get("id") or ""),
                 "verified": str(row.get("verified") or ""),
+                "description": str(row.get("desc") or ""),
+                "releaseDate": str(row.get("released") or ""),
+                "genres": [str(value) for value in (row.get("genres") or [])],
+                "rating": float(row.get("rating") or 0),
+                "coverPath": str(row.get("cover_path") or ""),
+                "matchedBy": str(row.get("matched_by") or ""),
                 **({"libraryKey": str(row["library_key"])} if row.get("library_key") else {}),
                 **({"tags": list(row["tags"])} if row.get("tags") else {}),
             }

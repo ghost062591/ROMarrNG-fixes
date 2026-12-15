@@ -5629,7 +5629,7 @@ def accepts_unverified_torrent(client) -> bool:
     ))
 
 
-def pick_client(protocol: str, clients: list) -> object | None:
+def pick_client(protocol: str, clients: list, *, platform_slug: str = "") -> object | None:
     """The first configured, reachable client that speaks this protocol.
 
     Configured is checked before reachable so an unconfigured client is simply
@@ -5644,17 +5644,22 @@ def pick_client(protocol: str, clients: list) -> object | None:
     that only know the protocol.
     """
     wanted = (protocol or "torrent").lower()
+    platform = str(platform_slug or "").strip().lower()
+    eligible = [
+        client for client in clients
+        if getattr(client, "enabled", True)
+        and getattr(client, "configured", True)
+        and (not platform or not getattr(client, "platforms", ())
+             or platform in client.platforms)
+    ]
+    if platform:
+        eligible.sort(key=lambda client: platform not in getattr(client, "platforms", ()))
     if wanted == "hoster":
         from .hosters import HosterRoute
 
-        return HosterRoute.for_clients(clients)
-    for client in clients:
-        if getattr(client, "protocol", "") != wanted:
-            continue
-        if not getattr(client, "configured", True):
-            continue
-        return client
-    return None
+        return HosterRoute.for_clients(eligible)
+    return next((client for client in eligible
+                 if getattr(client, "protocol", "") == wanted), None)
 
 
 # --- configuration schema --------------------------------------------------
@@ -6452,6 +6457,11 @@ def _stamp_client(client, cfg: dict, label: str):
     client.config_id = cfg.get("id")
     client.display_name = cfg.get("name") or label
     client.enabled = bool(cfg.get("enable", True))
+    platforms = cfg.get("platforms") or ()
+    if isinstance(platforms, str):
+        platforms = platforms.split(",")
+    client.platforms = tuple(str(value).strip().lower() for value in platforms
+                             if str(value).strip())
     remote_path = str(cfg.get("remote_path") or "").strip()
     local_path = str(cfg.get("local_path") or "").strip()
     if remote_path and local_path:

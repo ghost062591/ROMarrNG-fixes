@@ -1152,7 +1152,8 @@ class FolderLibrary:
             return "", None
 
     def _folder_game(self, item_id: str, path: Path, locator: str,
-                     platform, run_id: str = "") -> dict:
+                     platform, run_id: str = "", *, media_files=(),
+                     media_status="", media_missing=()) -> dict:
         """Create a folder-scan record, retaining Switch identity evidence."""
         switch_name, switch = self._switch_fields(path, platform)
         return {
@@ -1164,6 +1165,12 @@ class FolderLibrary:
             "extension": path.suffix.lower() if path.is_file() else "",
             "path": str(path),
             "locator": locator,
+            "library_id": self._source_id,
+            "origin": "local",
+            "provenance": "local",
+            "media_files": list(media_files),
+            "media_status": media_status,
+            "media_missing": list(media_missing),
             "scan_generation": run_id,
         }
 

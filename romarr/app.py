@@ -4319,13 +4319,13 @@ class ROMarr:
             return False
         return bool(hub.searchable_plugins())
 
-    def _selective_torrent_client(self):
+    def _selective_torrent_client(self, platform_slug=""):
         """Choose a configured torrent client that can select one exact file."""
         return pick_client("torrent", [
             client for client in self.clients
             if isinstance(client, QBittorrent) or getattr(client, "supports_selective", False)
             or getattr(client, "selects_collection_files", False)
-        ])
+        ], platform_slug=platform_slug)
 
     def _minerva_search_ready(self, searchable: list[str]) -> bool:
         """MiNERVA can search and grab with a selective torrent client alone."""
@@ -4783,11 +4783,12 @@ class ROMarr:
             asked = self._request_parts(game, platform, parts)
         except ValueError as err:
             return {"ok": False, "error": str(err)}
-        client = pick_client(pick.protocol, self.clients)
+        client = pick_client(pick.protocol, self.clients, platform_slug=platform_slug)
         unknown_torrent = getattr(pick, "torrent_privacy_unknown", False)
         if unknown_torrent and client is not None:
             client = pick_client("torrent", [c for c in self.clients
-                                             if accepts_unverified_torrent(c)])
+                                             if accepts_unverified_torrent(c)],
+                                 platform_slug=platform_slug)
             if client is None:
                 # A privacy refusal is not a failed download and must not
                 # create a Wanted entry that gets retried automatically.
@@ -4801,16 +4802,16 @@ class ROMarr:
             client = pick_client(pick.protocol, [
                 c for c in self.clients
                 if not isinstance(c, TorBox) or c.allows_private_torrents
-            ]) or client
+            ], platform_slug=platform_slug) or client
         if (pick.protocol == "torrent" and not unknown_torrent
                 and getattr(pick, "file_selection_required", False)):
-            selective = self._selective_torrent_client()
+            selective = self._selective_torrent_client(platform_slug)
             if selective is not None:
                 client = selective
         if client is None and not unknown_torrent and getattr(pick, "mirrors", ()):
             # A Hydra row offers its other links too: with no client for the
             # magnet, a mirror the file-host route can fetch still gets it.
-            route = pick_client("hoster", self.clients)
+            route = pick_client("hoster", self.clients, platform_slug=platform_slug)
             if route is not None:
                 pick = dataclasses.replace(pick, protocol="hoster",
                                            download_url=pick.mirrors[0],
@@ -10132,8 +10133,116 @@ class ROMarr:
             rows.append(source)
         return rows
 
-    def frontend_rows(self, platform: str = "") -> list[dict]:
+    def _frontend_library_rows(self, platform: str, library_id: str) -> list[dict]:
+        """Read every row in a complete source and keep only real launch paths."""
+        from .libraries import FolderLibrary
+
+        requested = str(platform or "").strip()
+        selected = resolve(requested) if requested else None
+        if requested and selected is None:
+            raise ValueError(f"Unknown platform: {requested}")
+        wanted = selected.slug if selected else ""
+        sources = [(cfg, backend) for cfg, backend in self.game_libraries
+                   if not library_id or str(cfg.get("id") or cfg.get("name") or "")
+                   == str(library_id)]
+        if not sources:
+            raise ValueError("Choose a configured library first.")
+        rows: list[dict] = []
+        skipped = 0
+        expected_total = 0
+        for cfg, backend in sources:
+            status = (backend.scan_status()
+                      if callable(getattr(backend, "scan_status", None)) else None)
+            if isinstance(backend, FolderLibrary) and backend.durable_scan:
+                if not status or not status.get("complete"):
+                    raise ValueError(
+                        "The folder inventory has no complete scan generation yet. "
+                        "Wait for scanning to finish, then export again.")
+            counts = library_counts(backend)
+            expected = counts.get("total")
+            if expected is None:
+                raise ValueError(
+                    f"{cfg.get('name') or backend.name} cannot prove a complete export count.")
+            expected = int(expected)
+            if expected > 500_000:
+                raise ValueError("This frontend export is over the 500,000-item safety limit.")
+            offset = 0
+            while offset < expected:
+                batch = backend.games(limit=1000, offset=offset,
+                                      timeout=getattr(backend, "BACKGROUND_TIMEOUT", 300))
+                if not batch:
+                    raise ValueError(
+                        f"{cfg.get('name') or backend.name} returned a short page; "
+                        "the export was stopped before creating an incomplete file.")
+                for game in batch:
+                    slug = str(game.platform_slug or "")
+                    mapped = resolve(slug or game.platform)
+                    slug = mapped.slug if mapped else slug
+                    if wanted and slug != wanted:
+                        continue
+                    expected_total += 1
+                    path = str(game.path or "").strip()
+                    locator = str(game.locator or "").strip()
+                    if not path and locator and cfg.get("path"):
+                        path = str(Path(cfg["path"]) / Path(locator))
+                    entry = Path(path) if path else None
+                    relative_path = locator
+                    if entry is not None and entry.is_dir():
+                        platform = resolve(slug)
+                        if not platform or not platform.directory_layout:
+                            entry = None
+                        else:
+                            candidate = entry.joinpath(*platform.directory_layout[0].split("/"))
+                            entry = candidate if candidate.is_file() else None
+                            if entry is not None:
+                                relative_path = f"{locator}/{platform.directory_layout[0]}"
+                    if entry is None or not entry.is_file():
+                        skipped += 1
+                        continue
+                    if not locator:
+                        root = str(cfg.get("path") or "")
+                        if root:
+                            try:
+                                locator = Path(path).relative_to(Path(root)).as_posix()
+                            except ValueError:
+                                locator = ""
+                    if not locator:
+                        skipped += 1
+                        continue
+                    saved = self.store.library_metadata(
+                        str(game.library_id or cfg.get("id") or "default"), str(game.id))
+                    rows.append({
+                        "id": str(game.id), "library_id": str(game.library_id or ""),
+                        "title": str(saved.get("metadata_title") or game.name),
+                        "platform": slug, "platform_slug": slug,
+                        "filename": entry.name, "path": str(entry),
+                        "locator": locator, "relative_path": relative_path,
+                        "region": str(saved.get("region") or ""),
+                        "released": str(saved.get("released") or game.released or ""),
+                        "rating": saved.get("rating") or game.rating or 0,
+                        "genres": list(saved.get("genres") or game.genres or ()),
+                        "desc": str(saved.get("summary") or game.summary or ""),
+                        "cover": str(saved.get("cover_url") or game.cover or ""),
+                        "notes": str(saved.get("notes") or ""),
+                        "verified": "",
+                        "source_fields": dict(saved.get("frontend_source_fields") or {}),
+                    })
+                offset += len(batch)
+                if offset > expected:
+                    raise ValueError("The source changed while it was being exported.")
+            if offset != expected:
+                raise ValueError("The source changed while it was being exported.")
+        self._frontend_export_stats = {
+            "total": expected_total, "exported": len(rows),
+            "unsupported": skipped,
+            "complete": len(rows) + skipped == expected_total,
+        }
+        return rows
+
+    def frontend_rows(self, platform: str = "", library_id: str = "") -> list[dict]:
         """Export the full cached library with filenames supplied by its backend."""
+        if library_id:
+            return self._frontend_library_rows(platform, library_id)
         games = self._library_cache[0] or ()
         wanted = platform.strip().lower()
         sources = {cfg.get("name") or getattr(backend, "name", "library"): cfg
