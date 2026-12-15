@@ -24,12 +24,18 @@ on:
         description: 'Optional numeric companion version (for example 0.15.1)'
         required: false
         type: string
+      validate_chocolatey:
+        description: Validate Chocolatey for the specified stable version without publishing
+        required: false
+        type: boolean
+        default: false
 
 permissions:
   contents: read
 
 jobs:
   build-extension-zip:
+    if: github.event_name != 'workflow_dispatch' || !inputs.validate_chocolatey
     name: Build and validate ROMarrNG Companion ZIP
     runs-on: ubuntu-latest
     timeout-minutes: 10
@@ -131,27 +137,37 @@ jobs:
         run: python3 scripts/stores/publish_edge_addons.py --zip "$RUNNER_TEMP/romarrng-chrome-companion.zip"
 
   chocolatey:
-    name: Submit fork-owned Chocolatey package
-    if: github.event_name == 'release' && !github.event.release.prerelease && vars.ROMARRNG_ENABLE_STORE_PUBLISH == 'true'
+    name: Validate and publish ROMarrNG Chocolatey
+    if: >-
+      (github.event_name == 'release' && !github.event.release.prerelease && vars.ROMARRNG_ENABLE_STORE_PUBLISH == 'true') ||
+      (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && inputs.validate_chocolatey)
     runs-on: windows-latest
     timeout-minutes: 120
     environment: release
-    env:
-      ROMARRNG_CHOCOLATEY_API_KEY: ${{ secrets.ROMARRNG_CHOCOLATEY_API_KEY }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - name: Pack fork package
+      - name: Pack and smoke-test the release
         shell: pwsh
-        run: choco pack packaging/chocolatey/romarr.nuspec --outputdirectory "$env:RUNNER_TEMP\choco"
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ github.event.release.tag_name }}
+          VALIDATION_VERSION: ${{ inputs.version }}
+        run: |
+          $tag = $env:RELEASE_TAG
+          if (-not $tag) { $tag = "v$env:VALIDATION_VERSION" }
+          ./packaging/chocolatey/pack-and-test.ps1 -Repository $env:GITHUB_REPOSITORY -ReleaseTag $tag -OutputDirectory "$env:RUNNER_TEMP/choco"
       - name: Push to Chocolatey
-        if: env.ROMARRNG_CHOCOLATEY_API_KEY != ''
+        if: github.event_name == 'release' && env.ROMARRNG_CHOCOLATEY_API_KEY != ''
+        env:
+          ROMARRNG_CHOCOLATEY_API_KEY: ${{ github.event_name == 'release' && secrets.ROMARRNG_CHOCOLATEY_API_KEY || '' }}
         shell: pwsh
         run: |
-          $pkg = Get-ChildItem "$env:RUNNER_TEMP\choco\*.nupkg" | Select-Object -First 1
-          if (-not $pkg) { throw 'Chocolatey package was not built' }
+          $pkg = Get-ChildItem "$env:RUNNER_TEMP/choco/*.nupkg" | Select-Object -First 1
+          if (-not $pkg) { throw 'Chocolatey package was not built.' }
           choco push $pkg.FullName --source https://push.chocolatey.org/ --api-key $env:ROMARRNG_CHOCOLATEY_API_KEY
+          if ($LASTEXITCODE -ne 0) { throw 'Chocolatey rejected the package push.' }
 
   winget:
     name: Submit fork-owned Winget package update

@@ -4,17 +4,20 @@
     <id>romarrng</id>
     <version>0.15.0</version>
     <title>ROMarrNG</title>
-    <authors>Snapetech</authors>
+    <authors>ROMarr contributors, SnapeTech</authors>
+    <copyright>Copyright (c) 2026 MOVE WEIGHT</copyright>
     <projectUrl>https://github.com/snapetech-org/ROMarrNG</projectUrl>
     <packageSourceUrl>https://github.com/snapetech-org/ROMarrNG/tree/main/packaging/chocolatey</packageSourceUrl>
     <licenseUrl>https://github.com/snapetech-org/ROMarrNG/blob/main/LICENSE</licenseUrl>
     <iconUrl>https://cdn.jsdelivr.net/gh/snapetech-org/ROMarrNG@b5d96b32e72a595935991f44b566cc6fb8efd2f2/packaging/unraid/icon.png</iconUrl>
     <projectSourceUrl>https://github.com/snapetech-org/ROMarrNG/tree/main</projectSourceUrl>
     <bugTrackerUrl>https://github.com/snapetech-org/ROMarrNG/issues</bugTrackerUrl>
+    <docsUrl>https://github.com/snapetech-org/ROMarrNG/blob/main/docs/GETTING-STARTED.md</docsUrl>
+    <releaseNotes>https://github.com/snapetech-org/ROMarrNG/releases</releaseNotes>
     <requireLicenseAcceptance>false</requireLicenseAcceptance>
     <tags>romarrng games roms portable</tags>
     <summary>Find, verify and file games into your library</summary>
-    <description>ROMarrNG requests games, verifies them against DAT checksums, and organizes them into your existing library. The portable Windows desktop package is x64 and keeps settings in your local application data.</description>
+    <description>ROMarrNG requests games, verifies them against DAT checksums, and organizes them into your existing library. This package installs the Windows x64 portable desktop bundle. Start ROMarrNG from the generated shim. Desktop settings default to %LOCALAPPDATA%\ROMarr and remain after package removal.</description>
   </metadata>
   <files>
     <file src="tools\**" target="tools" />

@@ -87,18 +87,21 @@ jobs:
           if (-not (Test-Path -LiteralPath (Join-Path $env:SCOOP 'apps/romarrng/current/ROMarrNG.exe'))) {
             throw 'Scoop did not install ROMarrNG.exe.'
           }
-      - name: Pack and install Chocolatey
+  chocolatey:
+    runs-on: windows-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Pack and test the latest stable release
         shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: |
-          $output = New-Item -ItemType Directory -Path (Join-Path $env:RUNNER_TEMP 'romarr-choco')
-          choco pack ./packaging/chocolatey/romarr.nuspec --output-directory $output.FullName
-          if ($LASTEXITCODE -ne 0) { throw 'Chocolatey failed to pack the manifest.' }
-          choco install romarr --source $output.FullName --yes --no-progress
-          if ($LASTEXITCODE -ne 0) { throw 'Chocolatey failed to install the package.' }
-          $app = Get-ChildItem -Path "$env:ChocolateyInstall/lib/romarrng/tools/ROMarrNG-*/ROMarrNG.exe" -File
-          if (@($app).Count -ne 1 -or -not (Test-Path -LiteralPath "$($app.FullName).gui")) {
-            throw 'Chocolatey did not install the desktop executable and its GUI marker.'
-          }
+          $tag = gh release view --repo $env:GITHUB_REPOSITORY --json tagName --jq '.tagName'
+          if ($LASTEXITCODE -ne 0) { throw 'Could not resolve the latest stable ROMarrNG release.' }
+          ./packaging/chocolatey/pack-and-test.ps1 -Repository $env:GITHUB_REPOSITORY -ReleaseTag $tag -OutputDirectory "$env:RUNNER_TEMP/choco"
 
   cosmos:
     runs-on: ubuntu-latest
