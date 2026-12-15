@@ -13,6 +13,7 @@ browser drives them.
 """
 
 import io
+from email.message import Message
 import json
 
 import pytest
@@ -78,8 +79,11 @@ class FakeHandler:
         payload = json.dumps(body or {}).encode()
         self.rfile = io.BytesIO(payload)
         self.wfile = io.BytesIO()
-        self.headers = {"Content-Length": str(len(payload)),
-                        **(headers or {})}
+        self.headers = Message()
+        for key, value in {"Content-Length": str(len(payload)),
+                           "Content-Type": "application/json",
+                           **(headers or {})}.items():
+            self.headers[key] = value
         self.status = None
 
     def send_response(self, code, *a):
@@ -105,6 +109,8 @@ class FakeHandler:
 def drive(service, method, path, body=None, headers=None):
     Real = make_handler(service)
     fake = FakeHandler(service, path, body, headers)
+    for name in ("_content_length", "_read_json_body"):
+        setattr(fake, name, getattr(Real, name).__get__(fake))
     fn = getattr(Real, "_post" if method == "POST" else "_get")
     fn(fake)
     raw = fake.wfile.getvalue()

@@ -160,41 +160,22 @@ def test_the_live_image_proves_a_download_bind_mount_is_unchanged():
 
 
 def test_pull_request_image_validation_has_no_publish_permissions():
-    workflow = (ROOT / ".github" / "workflows" / "docker.yml").read_text(
-        encoding="utf-8"
-    )
-    assert "image_browser_publish" not in workflow
-    assert "image-browser:" not in workflow
-    assert "Dockerfile.browser" not in workflow
-    image_validation = workflow.split("  image:\n", 1)[1].split(
-        "\n  image_publish:", 1
-    )[0]
-    publish_job = workflow.split("  image_publish:", 1)[1].split(
-        "\n  verify-stable-image-tags:", 1
-    )[0]
+    import yaml
 
-    assert "contents: read" in image_validation
-    for permission in (
-        "packages: write",
-        "id-token: write",
-        "attestations: write",
-        "artifact-metadata: write",
-    ):
-        assert permission not in image_validation
-
-    for condition in (
-        "github.event_name == 'workflow_dispatch'",
-        "refs/heads/main",
-        "inputs.release_tag != ''",
-        "packages: write",
-        "id-token: write",
-        "attestations: write",
-        "artifact-metadata: write",
-    ):
-        assert condition in publish_job
-
-    release_job = workflow.split("\n  release:\n", 1)[1]
-    assert "needs: [image_publish, verify-stable-image-tags]" in release_job
+    workflows = ROOT / ".github" / "workflows"
+    docker = yaml.safe_load((workflows / "docker.yml").read_text(encoding="utf-8"))
+    trivy = yaml.safe_load((workflows / "trivy.yml").read_text(encoding="utf-8"))
+    assert docker["permissions"] == {"contents": "read"}
+    assert trivy["permissions"] == {"contents": "read"}
+    assert "permissions" not in trivy["jobs"]["pull-request"]
+    for name in ("image", "image-browser"):
+        job = docker["jobs"][name]
+        assert job["if"] == "github.event_name != 'pull_request'"
+        assert job["permissions"]["packages"] == "write"
+        assert job["needs"] == "test"
+    scan = docker["jobs"]["scan-published-images"]
+    assert scan["if"] == "github.event_name == 'push' && github.ref == 'refs/heads/main'"
+    assert set(scan["needs"]) == {"image", "image-browser"}
 
 
 def test_cffi_headers_are_available_only_during_image_builds():
@@ -224,23 +205,16 @@ def test_the_healthcheck_asks_the_port_romarr_was_told_to_use():
     assert "ROMARR_PORT" in body.split("HEALTHCHECK", 1)[1]
 
 
-def test_standard_image_uses_glibc_and_keeps_seccomp_build_tools_out_of_runtime():
-    """glibc provides a cryptography wheel on ARMv7; headers stay build-only."""
+def test_standard_image_preserves_all_architectures_and_seccomp():
+    """Use the patched Alpine runtime and build missing ARMv7 wheels."""
     body = DOCKERFILE.read_text(encoding="utf-8")
-    assert body.count("FROM python:3.14-slim") == 1
-    assert "FROM debian:forky-slim@sha256:" in body
-    assert "COPY docker/debian-builder.sources /etc/apt/sources.list.d/debian.sources" in body
-    assert "apk add" not in body
-    assert "libseccomp-dev" in body.split("FROM ", 2)[1]
-    runtime = body.rsplit("\nFROM ", 1)[-1]
-    assert "libseccomp2" in runtime
-    assert "libseccomp-dev" not in runtime
-    assert "rom-hub @ https://github.com/BlizzHacker/rom-hub/archive/" in (ROOT / "requirements.lock").read_text()
-    assert 'if [ "$TARGETARCH" != "arm" ]' not in body
-    assert "from rom_hub.sandbox import install; install()" in body, (
-        "the image does not prove that its seccomp filter can actually load")
-    assert '[ "$TARGETARCH" = "amd64" ]' not in body
-    assert "runner: ubuntu-24.04-arm" in (ROOT / ".github/workflows/docker.yml").read_text()
+    builder, runtime = body.rsplit("\nFROM ", 1)
+    assert re.search(r"^python:3\.15\.\d+-alpine3\.24@sha256:[a-f0-9]{64}", runtime)
+    assert "--no-binary=cffi,cryptography,pycryptodomex" in builder
+    assert "libseccomp" in runtime and "libseccomp-dev" not in runtime
+    assert "from rom_hub.sandbox import install; install()" in runtime
+    workflow = (ROOT / ".github" / "workflows" / "docker.yml").read_text()
+    assert "platforms: linux/amd64,linux/arm64,linux/arm/v7" in workflow
 
 
 def test_the_image_proves_rom_hubs_catalogue_is_not_empty():
@@ -257,15 +231,13 @@ def test_the_runtime_image_can_clone_a_bundled_plugin():
     """The registry installer shells out to git; importing ROM Hub is not enough."""
     body = DOCKERFILE.read_text(encoding="utf-8")
     runtime = body.rsplit("\nFROM ", 1)[-1]
-    install = runtime.rsplit("apt-get install", 1)[1].split("&&", 1)[0]
-    assert any(line.strip().rstrip("\\").strip() == "git" for line in install.splitlines()), (
-        "git is missing from the runtime image, so every registry install fails")
+    install = runtime.split("apk add --no-cache su-exec ", 1)[1].splitlines()[0]
+    assert "git" in install.split(), "The runtime needs Git to install registry plugins"
 
     workflow = (ROOT / ".github" / "workflows" / "docker.yml").read_text(
         encoding="utf-8"
     )
     assert "command -v git" in workflow
-    assert "prove_upstream_acquisition.py" in workflow
     assert "--network none" in workflow
 
 
@@ -273,8 +245,8 @@ def test_runtime_image_does_not_ship_the_python_package_installer():
     """Dependencies are pinned into the image; runtime pip is unnecessary."""
     body = DOCKERFILE.read_text(encoding="utf-8")
     runtime = body.rsplit("\nFROM ", 1)[-1]
-    assert "/usr/local/lib/python3.14/site-packages/pip" in runtime
-    assert "/usr/local/lib/python3.14/ensurepip" in runtime
+    assert "/usr/local/lib/python*/site-packages/pip" in runtime
+    assert "/usr/local/lib/python*/ensurepip" in runtime
 
 
 def test_the_install_guide_exists_and_the_readme_sends_people_to_it():

@@ -8,8 +8,8 @@ android {
   minSdk 24
   targetSdk 36
   testInstrumentationRunner 'androidx.test.runner.AndroidJUnitRunner'
-  versionCode Integer.parseInt(System.getenv('ROMARR_ANDROID_VERSION_CODE') ?: '40')
-  versionName (System.getenv('ROMARR_ANDROID_VERSION') ?: '0.15.0')
+  versionCode Integer.parseInt(System.getenv('ROMARR_ANDROID_VERSION_CODE') ?: '41')
+  versionName (System.getenv('ROMARR_ANDROID_VERSION') ?: '0.15.1')
   ndk { abiFilters 'arm64-v8a', 'x86_64' }
  }
  signingConfigs {
@@ -71,10 +71,11 @@ chaquopy {
    // --only-binary narrower than :all:. The pin to the exact version built
    // into this directory is what makes pip take that wheel.
    options '--find-links', androidWheels.absolutePath
-   install 'requests==2.32.5'; install 'urllib3==2.8.0'; install 'idna==3.20'; install 'charset-normalizer==3.5.2'; install 'certifi==2026.10.23'
+   install 'requests==2.34.2'; install 'urllib3==2.8.0'; install 'idna==3.20'; install 'charset-normalizer==3.5.2'; install 'certifi==2026.10.23'
    install '-r', 'requirements-plugins.txt'
   }
-  extractPackages 'romarr'
+  // PyCryptodome loads native libraries with ctypes from its package directory.
+  extractPackages 'romarr', 'Cryptodome'
  }
  sourceSets { main { srcDir layout.buildDirectory.dir('generated/python') } }
 }

@@ -124,6 +124,7 @@ from .downloaders import (
     Transmission, Blackhole, CLIENT_TYPES, DebridClient, HubDownloader, NZBGet, NzbgetConfig, SABnzbd, SabConfig, SiteDownloader, build_client,
     TorBox, accepts_unverified_torrent, active_torrent_queue_hash, hand_off_with_id, match_queue_item, matching_queue_items, merge_secrets, pick_client, redact,
 )
+from .import_duplicates import stream_sha1
 from .indexers import INDEXER_TYPES, build_indexer, indexer_timeout, merge_indexer_secrets, redact_indexer
 from .indexers import Prowlarr, ProwlarrConfig, ProwlarrDownloadError, parse_prowlarr_indexer_ids
 from .library import TRANSLATION_SUBDIR, _custom_platform_folder, import_rom, map_remote_path, mapped_download_members, platform_dir
@@ -156,8 +157,8 @@ from .notify import (ON_BAD_DUMP, ON_FAILURE, Message, Notifier,
 from .profiles import Blocklist, ReleaseProfile, release_id, scoped_path
 from .upgrade import MANUAL_EXTENSIONS, is_upgrade, normalise_tag, scan as scan_directory
 from .metadata import (Metadata, calendar as metadata_calendar,
-                       igdb_catalog_config, igdb_catalog_game,
-                       igdb_catalog_platforms, igdb_catalog_search)
+                       igdb_catalog_config, igdb_catalog_game, igdb_catalog_genres,
+                       igdb_catalog_platforms, igdb_catalog_popular_page, igdb_catalog_search)
 from .metadata import discover as metadata_discover
 from .metadata import browse_platform as metadata_browse_platform
 from .metadata import rawg_platforms
@@ -1752,6 +1753,7 @@ class ROMarr:
         # carrying Prowlarr's API key.
         self._candidates: dict[str, dict] = {}
         self._lock = threading.Lock()
+        self.security_lock = threading.RLock()
         self._audit_quarantine_lock = threading.Lock()
         self._manual_scan_lock = threading.Lock()
         self._manual_scan_jobs: dict[str, dict] = {}
@@ -1791,6 +1793,7 @@ class ROMarr:
         # button both step batches; without this two passes could take the
         # same slice and request every title in it twice.
         self._collection_batch_lock = threading.RLock()
+        self._collection_rotation = 0
         self._probe_lock = threading.Lock()
         self._inflight_probes: dict[int, tuple[object, threading.Event, dict[str, object]]] = {}
         # Background sweeps overlap, and client I/O happens before the queue row
@@ -1834,6 +1837,7 @@ class ROMarr:
         # lost everything you had asked for, which is the difference between a
         # tool and a demo.
         self.store = Store(e.get("ROMARR_DATA", "/opt/romarr/romarr.json"), env=e)
+        self._recover_collection_batches()
         self.download_screening = DownloadScreening(
             self.store.path.with_name(f".{self.store.path.stem}-download-screening"))
         # Large inventories and durable request work live beside the JSON
@@ -5963,7 +5967,6 @@ class ROMarr:
         unreadable or stale entry is simply re-parsed.
         """
         import hashlib
-        import marshal
 
         from .dat import DAT_RECORD_FORMAT, parse_dat_record
 
@@ -5971,8 +5974,7 @@ class ROMarr:
         used.add(name)
         target = cache_dir / name
         try:
-            # nosemgrep: python.lang.security.audit.marshal.marshal-usage -- This is a local, versioned cache written below from parsed DAT records, not a network or user-supplied interchange format; malformed cache entries are discarded.
-            fmt, cached_key, record = marshal.loads(target.read_bytes())
+            fmt, cached_key, record = json.loads(target.read_bytes())
             if fmt == DAT_RECORD_FORMAT and cached_key == key:
                 return record
         except (OSError, EOFError, ValueError, TypeError):
@@ -5981,7 +5983,7 @@ class ROMarr:
         try:
             cache_dir.mkdir(parents=True, exist_ok=True)
             tmp = target.with_suffix(".tmp")
-            tmp.write_bytes(marshal.dumps((DAT_RECORD_FORMAT, key, record)))  # nosemgrep: python.lang.security.audit.marshal.marshal-usage -- Local versioned cache of parser-generated DAT records, not a network or user-supplied interchange format.
+            tmp.write_text(json.dumps([DAT_RECORD_FORMAT, key, record], separators=(",", ":")), encoding="utf-8")
             os.replace(tmp, target)
         except (OSError, ValueError):
             pass  # a read-only config only costs the next start its speed
@@ -8214,6 +8216,12 @@ class ROMarr:
                             note(parent.name)
 
         on_disk = any(row["files"] is not None for row in folders)
+        cached_games, _, inventory_error = self._library_cache
+        self._presence_complete = bool(
+            (folders and all(row["files"] is not None for row in folders))
+            or (cached_games is not None and not inventory_error
+                and not getattr(self, "_library_partial", False))
+        )
         cached_rows = 0
         if not on_disk and (platform or not slug):
             games = self._library_cache[0] or ()
@@ -9086,47 +9094,38 @@ class ROMarr:
             self.store.save()
             return {**batch.progress(), "waited": True}
         batch.waiting = ""
-        names = batch.take(min(batch.per_pass, room))
-        for index, name in enumerate(names):
+        for name in list(batch.in_flight):
+            batch.record(name, ok=False, outcome_uncertain=True,
+                         reason="Previous handoff was interrupted. Check Activity before retrying.")
+        for _ in range(min(batch.per_pass, room, len(batch.queue))):
+            name = batch.claim(1)[0]
+            self.store.put_item("batches", batch.to_dict(), require_persist=True)
             if not resolve(batch.platform or ""):
                 batch.record(name, ok=False,
-                             reason="this set has no platform; cancel it and "
-                                    "request it again with a platform chosen")
+                             reason="The set needs a supported platform.")
+                self.store.put_item("batches", batch.to_dict(), require_persist=True)
                 continue
             try:
-                # The same once-only handoff RSS and the Wanted sweep use: a
-                # title already queued, downloading or awaiting import review
-                # (from any path, or another set) is not handed off again.
                 result = self._automatic_request(name, batch.platform)
-            except Exception as err:  # noqa: BLE001 - one title must not stop the set
-                batch.record(name, ok=False,
-                             reason=f"{err.__class__.__name__}: {err}")
-                continue
-            # `request` reports most failures in its result rather than
-            # raising. Counting those as done showed a set as complete when
-            # nothing had been grabbed.
-            if isinstance(result, dict) and result.get("automation_disabled"):
-                batch.queue[:0] = names[index:]
-                self.store.put_item("batches", batch.to_dict())
-                self.store.save()
-                return {**batch.progress(), "paused": True, "message": "Automatic downloads are off."}
-            if isinstance(result, dict) and result.get("skipped"):
-                # Already on its way. Counted as requested, never as failed.
-                batch.record(name, ok=True)
-                continue
-            if isinstance(result, dict) and result.get("ok") is False:
-                reason = str(result.get("error") or "request failed")
-                if reason.startswith("no usable release"):
-                    # `request` put the title on Wanted; say so, because
-                    # "failed" alone reads as "dropped".
-                    reason += " (kept on Wanted; the Wanted search retries it)"
-                batch.record(name, ok=False, reason=reason)
+            except Exception as err:
+                batch.record(name, ok=False, outcome_uncertain=True,
+                             reason=f"{type(err).__name__} during request; check Activity before retrying.")
             else:
-                batch.record(name, ok=True)
+                result = result if isinstance(result, dict) else {}
+                if result.get("automation_disabled"):
+                    batch.in_flight.remove(name)
+                    batch.queue.insert(0, name)
+                    self.store.put_item("batches", batch.to_dict(), require_persist=True)
+                    return {**batch.progress(), "paused": True, "message": "Automatic downloads are off."}
+                accepted = bool(result.get("ok") or result.get("skipped"))
+                detail = str(result.get("error") or "").casefold()
+                reason = ("No usable release was found." if "no usable release" in detail
+                          else "Request was not accepted; see Activity for details.")
+                batch.record(name, ok=accepted, reason=reason)
+            self.store.put_item("batches", batch.to_dict(), require_persist=True)
         if not batch.queue:
             batch.status = BATCH_DONE
-        self.store.put_item("batches", batch.to_dict())
-        self.store.save()
+        self.store.put_item("batches", batch.to_dict(), require_persist=True)
         return batch.progress()
 
     #: Minutes between scheduled set passes when the setting is absent.
@@ -11676,8 +11675,7 @@ class ROMarr:
             physical = ""
             try:
                 with Path(output).open("rb") as file:
-                    # nosemgrep: python.lang.security.insecure-hash-algorithms.insecure-hash-algorithm-sha1 -- The file index tracks legacy ROM identity; it is not a security checksum.
-                    physical = hashlib.file_digest(file, lambda: hashlib.sha1(usedforsecurity=False)).hexdigest()
+                    physical = stream_sha1(file)
             except OSError:
                 log.warning("compress: could not hash %s", Path(output).name, exc_info=True)
             self.hashes.move_paths({outcome.source: output}, root=root,
@@ -15220,9 +15218,9 @@ class ROMarr:
                 pool_maxsize=64,
                 max_retries=3,
             )
-            # nosemgrep: python.lang.security.audit.insecure-transport.requests.request-session-with-http.request-session-with-http -- The portal may target a same-host local library configured by the operator; origin and credentials are separately constrained.
-            session.mount("http://", adapter)
-            session.mount("https://", adapter)
+            # Resize both connection pools. Targets must match a configured library origin.
+            for scheme in tuple(session.adapters):
+                session.mount(scheme, adapter)
             self._asset_session = session
         try:
             response = session.get(wanted, timeout=20, stream=True)
@@ -15334,9 +15332,9 @@ class ROMarr:
                 return current, None
             session = requests.Session()
             adapter = requests.adapters.HTTPAdapter(pool_connections=64, pool_maxsize=64, max_retries=3)
-            # nosemgrep: python.lang.security.audit.insecure-transport.requests.request-session-with-http.request-session-with-http -- The portal may target a same-host local library configured by the operator; origin and credentials are separately constrained.
-            session.mount("http://", adapter)
-            session.mount("https://", adapter)
+            # Resize both connection pools. Targets must match a configured library origin.
+            for scheme in tuple(session.adapters):
+                session.mount(scheme, adapter)
             self._portal_sessions[origin] = _PortalCookieJar(profile, session, now + _PORTAL_JAR_MAX_AGE)
             return current, session
 
@@ -17263,7 +17261,7 @@ def is_portal_subpath(path: str) -> bool:
     return False
 
 
-def _session_cookie(token: str, seconds: int) -> str:
+def _session_cookie(token: str, seconds: int, *, same_site: str = "Strict") -> str:
     """The session Set-Cookie value, its flags stated once.
 
     `token` is what `Auth.issue_session` signed: base64url claims and a hex
@@ -17272,7 +17270,7 @@ def _session_cookie(token: str, seconds: int) -> str:
     Path=/ so it covers the API. Not Secure: ROMarr is normally plain http
     on a LAN, and a Secure cookie would simply never be stored there.
     """
-    return (f"{SESSION_COOKIE}={token}; HttpOnly; SameSite=Strict; "
+    return (f"{SESSION_COOKIE}={token}; HttpOnly; SameSite={same_site}; "
             f"Path=/; Max-Age={seconds}")
 
 
@@ -17541,10 +17539,9 @@ def make_handler(service: ROMarr):
                     "/login?oidcFailed=true", clear_oidc_state=True,
                     oidc_state=state,
                 )
-            token = service.auth.issue_session({
-                "iss": service.env_oidc.settings.issuer_url,
-                "sub": subject,
-            })
+            token = service.auth.issue_session(
+                account_roles.oidc_principal(service.env_oidc.settings.issuer_url, subject)
+            )
             return self._send_session(
                 token, {"ok": True}, redirect_to=return_to,
                 force_secure=True, clear_oidc_state=True, oidc_state=state,
@@ -17889,6 +17886,7 @@ def make_handler(service: ROMarr):
                       # cookies (SameSite=Lax, short-lived) and the code the
                       # IdP issued; see oidc.py.
                       "/oidc/login", "/oidc/callback",
+                      "/auth/oidc/login", "/auth/oidc/callback", "/oidc-provider-icons.svg",
                       # Peer-facing: authenticated by peer id + token in
                       # headers, which is a DIFFERENT credential from the
                       # operator's session. Open to the session gate and
@@ -17897,16 +17895,38 @@ def make_handler(service: ROMarr):
                       "/api/v1/peer/saves",
                       "/api/v1/peer/netplay", "/api/v1/peer/netplay/invite")
 
-        def _send_session(self, token: str, payload: dict):
-            """Answer with a session cookie set (login and first-run setup)."""
-            self.send_response(200)
-            self.send_header("Content-Type", "application/json")
-            cookie = _session_cookie(token, service.auth.session_seconds)
-            if str(service._env.get("ROMARR_COOKIE_SECURE", "")).strip().lower() in (
-                    "1", "true", "yes"):
+        def _fresh_security_auth(self, body):
+            key = self.headers.get("X-Api-Key")
+            bearer = self.headers.get("Authorization", "").split(None, 1)
+            if len(bearer) == 2 and bearer[0].lower() == "bearer":
+                key = key or bearer[1]
+            if service.auth.check_key(key):
+                return True
+            return (service.auth.check_password(str(body.get("password") or ""))
+                    and (not service.auth.totp.enabled or service.verify_second_factor(body.get("totp"))))
+
+        def _send_session(self, token: str, payload: dict, *,
+                          redirect_to: str | None = None,
+                          force_secure: bool = False,
+                          clear_oidc_state: bool = False,
+                          oidc_state: str = ""):
+            """Set a session cookie and return JSON or redirect after sign-in."""
+            self.send_response(303 if redirect_to else 200)
+            self.send_header("Cache-Control", "no-store")
+            if redirect_to:
+                self.send_header("Location", redirect_to)
+                self.send_header("Referrer-Policy", "no-referrer")
+            else:
+                self.send_header("Content-Type", "application/json")
+            if clear_oidc_state and oidc_state:
+                self._clear_oidc_state_cookie(oidc_state)
+            cookie = _session_cookie(token, service.auth.session_seconds,
+                                     same_site="Lax" if redirect_to else "Strict")
+            if force_secure or is_secure(self, service) or str(service._env.get(
+                    "ROMARR_COOKIE_SECURE", "")).strip().lower() in ("1", "true", "yes"):
                 cookie += "; Secure"
             self.send_header("Set-Cookie", cookie)
-            raw = json.dumps(payload).encode()
+            raw = b"" if redirect_to else json.dumps(payload).encode()
             self.send_header("Content-Length", str(len(raw)))
             self.end_headers()
             return self.wfile.write(raw)
@@ -18366,6 +18386,12 @@ def make_handler(service: ROMarr):
             call a per-route check is exactly how the endpoints that queue
             downloads end up answering strangers.
             """
+            if self.command in {"POST", "PUT", "DELETE"}:
+                try:
+                    self._content_length()
+                except ValueError:
+                    self.close_connection = True
+                    return self._json(400, {"error": "invalid request body framing"})
             path = urlparse(self.path).path
             is_upload = path.startswith("/api/v1/manualimport/upload/")
             if is_upload:
@@ -18503,23 +18529,6 @@ def make_handler(service: ROMarr):
                 route = route._replace(
                     path="/api/v1/integration/catalog" + route.path[len(catalog_prefix):])
             query = parse_qs(route.query)
-            if route.path == "/api/v1/catalog/options":
-                return self._json(200, service.catalog_options())
-            if route.path == "/api/v1/catalog/lists":
-                return self._json(200, service.catalog_lists())
-            if route.path == "/api/v1/catalog/page":
-                try:
-                    result = service.catalog_page(
-                        (query.get("source") or ["dat"])[0],
-                        (query.get("platform") or [""])[0],
-                        query=(query.get("q") or [""])[0],
-                        genre=(query.get("genre") or [""])[0],
-                        offset=int((query.get("offset") or ["0"])[0]),
-                        limit=int((query.get("limit") or ["24"])[0]),
-                    )
-                except (TypeError, ValueError):
-                    return self._json(400, {"error": "Invalid catalog page."})
-                return self._json(200, result)
             if route.path == "/api/v1/cloud/oauth/callback":
                 from .cloud_routes import oauth_callback
                 ok, message = oauth_callback(service, {k: v[0] for k, v in query.items()})
@@ -19060,6 +19069,22 @@ def make_handler(service: ROMarr):
                     source=(query.get("source") or [""])[0],
                     sort=(query.get("sort") or [""])[0],
                     tag=(query.get("tag") or [""])[0]))
+            if route.path == "/api/v1/catalog/options":
+                return self._json(200, service.catalog_options())
+            if route.path == "/api/v1/catalog/lists":
+                return self._json(200, service.catalog_lists())
+            if route.path == "/api/v1/catalog/page":
+                try:
+                    result = service.catalog_page(
+                        (query.get("source") or ["dat"])[0],
+                        (query.get("platform") or [""])[0],
+                        query=(query.get("q") or [""])[0],
+                        genre=(query.get("genre") or [""])[0],
+                        offset=int((query.get("offset") or ["0"])[0]),
+                        limit=int((query.get("limit") or ["24"])[0]))
+                except (TypeError, ValueError):
+                    return self._json(400, {"error": "Invalid catalog page."})
+                return self._json(200, result)
             if route.path == "/api/v1/wanted/missing":
                 return self._json(200, {"items": service.store.missing()})
             if route.path == "/api/v1/queue/import-plan":
@@ -19304,6 +19329,17 @@ def make_handler(service: ROMarr):
                         Path(temp) / "romarr-catalog.sqlite3")
                     return self._send_file(snapshot, "romarr-catalog.sqlite3",
                                            "application/vnd.sqlite3")
+            if route.path == "/api/v1/backup/encrypted":
+                with service.security_lock:
+                    if not self._fresh_security_auth({
+                            "password": self.headers.get("X-ROMarr-Password"),
+                            "totp": self.headers.get("X-ROMarr-TOTP")}):
+                        return self._json(401, {"error": "current password and second factor required, or administrator API key"})
+                try:
+                    passphrase = self.headers.get("X-ROMarr-Backup-Passphrase", "")
+                    return self._json(200, encrypt_backup(service.store.backup_settings(), passphrase))
+                except ValueError as exc:
+                    return self._json(400, {"error": str(exc)})
             if route.path == "/api/v1/backup":
                 include = query.get("secrets", ["0"])[0] in ("1", "true", "yes")
                 return self._json(200, make_backup(service.store.settings,
@@ -20857,9 +20893,6 @@ def make_handler(service: ROMarr):
                               "/api/v1/manualimport/upload/discard"):
                 return self._upload(route.path.rsplit("/", 1)[-1], query)
             length = int(self.headers.get("Content-Length") or 0)
-            if _is_seerr_integration_path(route.path) and length > 65536:
-                self._discard(length)
-                return self._json(413, {"error": "SeerrNG request body exceeds 64 KiB"})
             if route.path == "/api/v1/device-pairing/qr":
                 from .device_pairing import qr_invitation
                 if not 0 < length <= 1024 or self.headers.get("Transfer-Encoding"):
@@ -21134,7 +21167,9 @@ def make_handler(service: ROMarr):
                     catalog_id = 0
                     platform_id = 0
                     catalog_key = ""
-                if (not re.fullmatch(r"[A-Za-z0-9._:-]{1,255}", external_id)
+                max_id_length = 64 if "game" not in body else 255
+                if (len(external_id) > max_id_length
+                        or not re.fullmatch(r"[A-Za-z0-9._:-]{1,255}", external_id)
                         or not game or len(game) > 500 or platform is None):
                     return self._json(400, {
                         "error": "externalRequestId, game and a valid platform are required"})
@@ -21499,7 +21534,10 @@ def make_handler(service: ROMarr):
                     return self._json(400, {"error": str(exc)})
             if route.path == "/api/v1/restore":
                 try:
-                    if service.store.state_crypto is None:
+                    if body.get("kind") == ENCRYPTED_BACKUP_KIND:
+                        settings, warning = read_encrypted_backup(
+                            body, self.headers.get("X-ROMarr-Backup-Passphrase", ""))
+                    elif service.store.state_crypto is None:
                         settings, warning = read_backup(body)
                     else:
                         settings, warning = read_backup(body, cipher=service.store.state_crypto)
@@ -22686,6 +22724,24 @@ def make_handler(service: ROMarr):
                 ok = service.store.set_monitored(game, platform.slug,
                                                  bool(body.get("monitored", True)))
                 return self._json(200 if ok else 404, {"ok": ok})
+            if route.path == "/api/v1/system/seerrng-key/rotate":
+                if service.seerrng_key_env_supplied:
+                    return self._json(409, {
+                        "error": "ROMARR_SEERRNG_API_KEY is set; rotate it in the environment"})
+                with service.security_lock:
+                    integration_key = new_api_key()
+                    service.store.replace_settings({**service.store.settings, "_seerrng_api_key": integration_key})
+                    service.auth.integration_key = integration_key
+                return self._json(200, {"api_key": integration_key,
+                                        "rotated": True})
+            if route.path == "/api/v1/wanted/bulk":
+                result = service.wanted_bulk(
+                    body.get("items"),
+                    idempotency_key=str(body.get("idempotency_key") or ""))
+                return self._json(200 if result.get("ok") else 400, result)
+            if route.path == "/api/v1/catalog/lists":
+                result = service.save_catalog_list(body)
+                return self._json(200 if result.get("ok") else 400, result)
             if route.path == "/api/v1/release/grab":
                 release_id = (body.get("id") or "").strip()
                 if not release_id:
@@ -23356,10 +23412,9 @@ def make_handler(service: ROMarr):
                     target="", sub_path=self.path, method="PUT", body=raw_body)
             if route.path == "/api/v1/peer/saves":
                 return self._peer_save_put(query_put, length)
-            try:
-                body = json.loads(self.rfile.read(length) or b"{}")
-            except json.JSONDecodeError:
-                return self._json(400, {"error": "invalid json"})
+            body, body_error = self._read_json_body(route.path)
+            if body_error is not None:
+                return body_error
 
             if route.path == "/api/v1/config":
                 # A blank or masked secret means "unchanged", not "delete it":

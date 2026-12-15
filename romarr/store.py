@@ -592,6 +592,7 @@ class Store:
     MIN_QUEUE = 50
     MAX_QUEUE_LIMIT = 50_000
     MAX_SEERR_REQUESTS = 1_000
+    MAX_OPERATION_RESULTS = 20_000
 
     @classmethod
     def parse_max_queue(cls, value: Any) -> int:
@@ -719,6 +720,7 @@ class Store:
         self.wanted: list[WantedItem] = []
         self.queue: list[QueueItem] = []
         self.seerr_requests: list[SeerrRequest] = []
+        self.operation_results: dict[str, dict] = {}
         self._switch_compression: dict[str, SwitchCompressionJob] = {}
         self.load()
 
@@ -875,6 +877,63 @@ class Store:
                     log.warning("Copied validated state into the database; the original file is retained.")
             self.settings, self.events, self.wanted, self.queue = settings, events, wanted, queue
             self._switch_compression = switch
+            requests_by_id = {
+                row.external_request_id: row
+                for row in _rows(raw.get("seerr_requests"), SeerrRequest)
+            }
+            legacy_requests = settings.pop("integration_requests", None)
+            if isinstance(legacy_requests, list):
+                # Upstream ROMarr 1.0 stored these rows inside settings under
+                # `integration_requests`; ROMarrNG stores them at the top
+                # level. Import them before dropping the legacy setting so an
+                # existing install keeps its request and resume state.
+                for item in legacy_requests:
+                    if not isinstance(item, dict):
+                        continue
+                    external_id = str(
+                        item.get("id") or item.get("external_request_id") or ""
+                    ).strip()
+                    platform = str(item.get("platform") or "").strip()
+                    game = str(item.get("game") or item.get("name") or "").strip()
+                    if not external_id or not platform or not game:
+                        continue
+                    updated_at = str(item.get("updated_at")
+                                     or item.get("created_at") or now_iso())
+                    status = str(item.get("status") or "accepted")
+                    if status in ("accepted", "requested"):
+                        status = "searching"
+                    try:
+                        catalog_id = int(item.get("catalog_id") or 0)
+                        platform_id = int(item.get("platform_id") or 0)
+                    except (TypeError, ValueError):
+                        catalog_id = platform_id = 0
+                    assets = item.get("assets")
+                    migrated = SeerrRequest(
+                        external_request_id=external_id,
+                        game=game,
+                        platform=platform,
+                        catalog_provider=str(item.get("catalog_provider") or ""),
+                        catalog_id=catalog_id,
+                        catalog_key=str(item.get("catalog_key") or ""),
+                        platform_id=platform_id,
+                        status=status,
+                        error=str(item.get("error") or ""),
+                        updated_at=updated_at,
+                        created_at=str(item.get("created_at") or updated_at),
+                        assets=([str(path) for path in assets
+                                 if isinstance(path, str)]
+                                if isinstance(assets, list) else []),
+                    )
+                    current = requests_by_id.get(external_id)
+                    if current is None or migrated.updated_at > current.updated_at:
+                        requests_by_id[external_id] = migrated
+            self.seerr_requests = list(requests_by_id.values())
+            raw_results = raw.get("operation_results")
+            if isinstance(raw_results, dict):
+                self.operation_results = {
+                    key: value for key, value in raw_results.items()
+                    if isinstance(key, str) and isinstance(value, dict)
+                }
 
     def save(self, *, raise_on_error: bool = False) -> None:
         """Write a snapshot atomically while holding the Store lock."""
@@ -885,6 +944,8 @@ class Store:
                 "wanted": [asdict(w) for w in self.wanted],
                 "queue": [asdict(q) for q in self.queue],
                 "switch_compression": [asdict(j) for j in self._switch_compression.values()],
+                "seerr_requests": [asdict(row) for row in self.seerr_requests],
+                "operation_results": self.operation_results,
             }
             try:
                 document = (json.dumps(self.state_crypto.seal(json.dumps(payload, indent=1)))
@@ -894,6 +955,19 @@ class Store:
                 log.warning("Could not write ROMarr state (%s)", type(err).__name__)
                 if raise_on_error:
                     raise
+
+    def replace_settings(self, settings: dict) -> dict:
+        """Validate and atomically replace the full configuration."""
+        validate_settings(settings, DEFAULT_SETTINGS)
+        with self._lock:
+            previous = self.settings
+            self.settings = copy.deepcopy(settings)
+            try:
+                self.save(raise_on_error=True)
+            except (OSError, StateCryptoError):
+                self.settings = previous
+                raise
+            return copy.deepcopy(self.settings)
 
     def game_manual(self, key: str) -> dict:
         """Read the single manual reference bound to a library game."""
@@ -995,11 +1069,10 @@ class Store:
                 for row in self.queue:
                     if source in row.imported_paths:
                         row.imported_paths = [output if p == source else p for p in row.imported_paths]
-                for request in self.settings.get("integration_requests", []):
-                    assets = request.get("assets") or []
-                    if source in assets:
-                        request["assets"] = [output if p == source else p for p in assets]
-                        request["updated_at"] = now_iso()
+                for request in self.seerr_requests:
+                    if source in request.assets:
+                        request.assets = [output if p == source else p for p in request.assets]
+                        request.updated_at = now_iso()
             self._switch_compression.pop(source, None)
             self.record(event)
             return True
@@ -1324,8 +1397,14 @@ class Store:
         self.save()
         return row, True
 
+    def claim_seerr_request(self, row: SeerrRequest) -> bool:
+        """Reserve an integration request once."""
+        _, inserted = self.put_seerr_request_if_absent(row)
+        return inserted
+
     def update_seerr_request(self, external_request_id: str, *, status: str,
                               error: str = "",
+                              assets: list[str] | None = None,
                               only_if_not_cancelled: bool = False) -> SeerrRequest | None:
         with self._lock:
             row = next(
@@ -1339,6 +1418,8 @@ class Store:
                 return row
             row.status = status
             row.error = error
+            if assets is not None:
+                row.assets = list(assets)
             row.updated_at = now_iso()
         self.save()
         return row
@@ -2003,290 +2084,6 @@ class Store:
         if not durable:
             self.save()
         return out
-
-    # -- Integration request identity ------------------------------------
-    #
-    # The integration surface (``/api/v1/integration/requests/*``) is the
-    # contract external request systems speak. Each
-    # request has a durable row in ``romarr.json`` keyed by the peer's
-    # ``externalRequestId`` so a restart does not lose the binding, and the
-    # store methods below are the single place that mutates it. The HTTP
-    # layer reads and reports; it never writes status.
-
-    MAX_INTEGRATION_REQUESTS = 500
-    _INTEGRATION_TERMINAL = {"available", "failed", "cancelled"}
-
-    def _row_for_integration(self, external_request_id: str) -> "SeerrRequest | None":
-        with self._lock:
-            for item in self.settings.get("integration_requests", []):
-                if item.get("id") == external_request_id:
-                    return item
-        return None
-
-    def get_seerr_request(self, external_request_id: str) -> "SeerrRequest | None":
-        """Return the current ``SeerrRequest`` for ``external_request_id``.
-
-        Rows are stored as dicts (they live inside a settings list so they
-        round-trip through JSON); reconstitute on read so the HTTP layer
-        sees a real dataclass with attribute access.
-        """
-        row = self._row_for_integration(external_request_id)
-        if row is None:
-            return None
-        return SeerrRequest(
-            external_request_id=row["id"],
-            game=row.get("game", ""),
-            name=row.get("name", row.get("game", "")),
-            platform=row.get("platform", ""),
-            catalog_provider=row.get("catalog_provider", ""),
-            catalog_id=int(row.get("catalog_id", 0) or 0),
-            platform_id=int(row.get("platform_id", 0) or 0),
-            status=row.get("status", "accepted"),
-            error=row.get("error", ""),
-            assets=list(row.get("assets") or []),
-            created_at=row.get("created_at", ""),
-            updated_at=row.get("updated_at", ""),
-        )
-
-    def claim_seerr_request(self, row: "SeerrRequest") -> bool:
-        """Insert ``row`` unless its id is already tracked; True iff inserted.
-
-        The check and the insert share one lock hold, so of two concurrent
-        POSTs carrying the same ``externalRequestId`` exactly one wins and
-        runs the pipeline.
-        """
-        with self._lock:
-            if self._row_for_integration(row.external_request_id) is not None:
-                return False
-            self.put_seerr_request(row)
-            return True
-
-    def put_seerr_request(self, row: "SeerrRequest") -> "SeerrRequest":
-        """Insert or replace a row by ``external_request_id``.
-
-        Bounded by ``MAX_INTEGRATION_REQUESTS``; when the ceiling is hit,
-        the oldest terminal row (available / failed / cancelled) is the one
-        that gives, in FIFO order, so a long-running peer's in-flight
-        requests survive the eviction pass. The row is persisted before the
-        lock is released.
-        """
-        from datetime import datetime, timezone
-        with self._lock:
-            items = self.settings.setdefault("integration_requests", [])
-            target = next(
-                (item["id"] for item in items if item.get("id") == row.external_request_id),
-                None,
-            )
-            stored = {
-                "id": row.external_request_id,
-                "game": row.game,
-                "name": row.name or row.game,
-                "platform": row.platform,
-                "catalog_provider": row.catalog_provider,
-                "catalog_id": int(row.catalog_id or 0),
-                "platform_id": int(row.platform_id or 0),
-                "status": row.status,
-                "error": row.error,
-                "assets": list(row.assets),
-                "created_at": row.created_at or now_iso(),
-                "updated_at": row.updated_at or now_iso(),
-            }
-            if target is None:
-                items.append(stored)
-                while (len(items) > self.MAX_INTEGRATION_REQUESTS
-                       and any(i["status"] in self._INTEGRATION_TERMINAL
-                               for i in items)):
-                    for item in items:
-                        if (item["status"] in self._INTEGRATION_TERMINAL
-                                and len(items) > self.MAX_INTEGRATION_REQUESTS):
-                            items.remove(item)
-                            break
-            else:
-                for i, item in enumerate(items):
-                    if item.get("id") == target:
-                        items[i] = stored
-                        break
-        self.save()
-        return row
-
-    def update_seerr_request(self, external_request_id: str, *, status: str,
-                              error: str = "",
-                              assets: list[str] | None = None,
-                              name: str = "",
-                              game: str = "",
-                              platform: str = "",
-                              only_if_not_cancelled: bool = False) -> "SeerrRequest | None":
-        """Update the row's status/error in place; persist before releasing lock.
-
-        ``only_if_not_cancelled`` lets a dispatch pipeline that is racing a
-        peer's cancel lose gracefully: the pipeline writes its progress, the
-        cancel wins, and a subsequent status write that *would* flip a
-        cancelled row back to ``searching`` is a no-op.
-        """
-        with self._lock:
-            items = self.settings.setdefault("integration_requests", [])
-            for item in items:
-                if item.get("id") != external_request_id:
-                    continue
-                if only_if_not_cancelled and item.get("status") == "cancelled":
-                    return self.get_seerr_request(external_request_id)
-                item["status"] = status
-                item["error"] = error
-                if assets is not None:
-                    item["assets"] = assets
-                if name:
-                    item["name"] = name
-                    item["game"] = item.get("game") or name
-                if game:
-                    item["game"] = game
-                if platform:
-                    item["platform"] = platform
-                item["updated_at"] = now_iso()
-                break
-        self.save()
-        return self.get_seerr_request(external_request_id)
-
-    def mark_seerr_dispatching(self, external_request_id: str) -> bool:
-        """Claim the handoff slot so the peer's cancel cannot race the add.
-
-        Returns ``True`` iff the pipeline is allowed to proceed. The row is
-        flipped to ``dispatching`` under the lock; a peer that cancels
-        *during* the pipeline's queue add will see the row in
-        ``dispatching`` state and receive an ``"active"`` result from
-        ``cancel_seerr_request`` rather than a success, so the peer knows
-        to retry once the release settles.
-        """
-        with self._lock:
-            items = self.settings.setdefault("integration_requests", [])
-            for item in items:
-                if item.get("id") != external_request_id:
-                    continue
-                if item.get("status") == "cancelled":
-                    return False
-                item["status"] = "dispatching"
-                item["error"] = ""
-                item["updated_at"] = now_iso()
-                break
-            else:
-                return False
-        self.save()
-        return True
-
-    def cancel_seerr_request(
-        self, external_request_id: str, confirm_no_existing_download: bool = False
-    ) -> str:
-        """Cancel before dispatch, or require queue confirmation after recovery.
-
-        Returns one of:
-
-        * ``"cancelled"``  -- row was cancelled (now or previously); no download.
-        * ``"missing"``    -- no row for this id; the peer should re-submit.
-        * ``"available"``  -- the row's import is already verified in the library;
-                             a cancel from the peer is too late, nothing to do.
-        * ``"active"``     -- the row's release is still being searched /
-                             imported; cancel is not offered while it is live.
-        * ``"confirmation"`` -- the row is paused at a handoff-restart error
-                             (the server died between queue add and client add)
-                             and the peer has not yet confirmed there is no
-                             pending download in the client. The HTTP layer
-                             must re-call with ``confirm_no_existing_download``
-                             once the operator has checked.
-        """
-        with self._lock:
-            items = self.settings.setdefault("integration_requests", [])
-            for item in items:
-                if item.get("id") != external_request_id:
-                    continue
-                status = item.get("status", "")
-                error = item.get("error", "")
-                if status == "cancelled":
-                    return "cancelled"
-                if status == "available":
-                    return "available"
-                if (error.startswith("The server restarted during download handoff.")
-                        and not confirm_no_existing_download):
-                    return "confirmation"
-                queue = [q for q in self.queue if q.external_request_id == external_request_id]
-                if any(q.state == "imported" for q in queue):
-                    return "available"
-                if status in ("dispatching", "downloading") or any(
-                        q.state in ("queued", "grabbed", "import-review") for q in queue):
-                    return "active"
-                item["status"] = "cancelled"
-                item["error"] = ""
-                item["updated_at"] = now_iso()
-                break
-            else:
-                return "missing"
-        self.save()
-        return "cancelled"
-
-    def recover_seerr_dispatches(self) -> None:
-        """Reconcile rows that were ``dispatching`` when the server died.
-
-        The dispatch pipeline writes the queue row and flips status; if the
-        process is killed in that window the row is stuck at ``dispatching``.
-        On startup, look up each such row's queue state and move it to the
-        truth that already happened:
-
-        * latest ``grabbed``     -> ``downloading`` (the client had it).
-        * latest ``imported``    -> ``available`` (the import verified).
-        * latest ``failed``      -> ``failed`` with the import detail.
-        * no row / no signal     -> ``failed`` with the handoff-restart
-                                     error so the peer can confirm and retry.
-
-        Called once at startup, before the request handler begins serving.
-        """
-        changed = False
-        with self._lock:
-            items = self.settings.get("integration_requests", [])
-            for item in items:
-                if item.get("status") != "dispatching":
-                    continue
-                rows = [q for q in self.queue
-                        if q.external_request_id == item.get("id")]
-                latest = rows[-1] if rows else None
-                if latest and latest.state == "grabbed":
-                    item["status"], item["error"] = "downloading", ""
-                elif latest and latest.state == "imported":
-                    item["status"], item["error"] = "available", ""
-                elif latest and latest.state in ("failed", "import-failed"):
-                    item["status"] = "failed"
-                    item["error"] = latest.detail or "ROMarr could not complete the request."
-                else:
-                    item["status"] = "failed"
-                    item["error"] = (
-                        "The server restarted during download handoff. "
-                        "Check the download client's queue and history before retrying.")
-                item["updated_at"] = now_iso()
-                changed = True
-        if changed:
-            self.save()
-
-    def latest_seerr_request(self) -> "SeerrRequest | None":
-        """Return the most recently updated integration row, or ``None``.
-
-        Used by the ``/api/v1/integration/requests/current`` endpoint so the
-        external platform can poll a single, most-fresh status in one call
-        without having to enumerate the full queue.
-        """
-        rows = self.settings.get("integration_requests", [])
-        if not isinstance(rows, list) or not rows:
-            return None
-        latest: dict = rows[0]
-        for row in rows[1:]:
-            if row.get("updated_at", "") > latest.get("updated_at", ""):
-                latest = row
-        return SeerrRequest(
-            external_request_id=str(latest.get("id", "")),
-            name=str(latest.get("name", "")),
-            platform=str(latest.get("platform", "")),
-            status=str(latest.get("status", "requested")),
-            assets=list(latest.get("assets") or []),
-            error=str(latest.get("error", "")),
-            created_at=str(latest.get("created_at", "")),
-            updated_at=str(latest.get("updated_at", "")),
-        )
 
 
 def to_jsonable(value: Any) -> Any:

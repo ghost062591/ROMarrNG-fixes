@@ -19457,7 +19457,7 @@ def login_page(*, claimed: bool, totp: bool = False,
 {FAVICON_LINK}<style>{CSS}{LOGIN_CSS}</style><script>{THEME_BOOT}</script></head><body>
 <form class="box" id="f" autocomplete="on">
   <h1>{BRAND_ICON_SVG}ROM<span>arr</span></h1>
-  <div class="sub">{title}</div>
+  <div class="sub" data-i18n-key="{title_key}">{title}</div>
   {sso_button}
   {fields}
   <button type="submit" id="go">{action}</button>

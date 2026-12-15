@@ -13,11 +13,15 @@ from __future__ import annotations
 
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack, contextmanager
+import contextvars
 import dataclasses
+import json
 import hashlib
 import logging
 import os
 import re
+import shutil
+import subprocess
 import sys
 import tempfile
 import threading
@@ -27,6 +31,44 @@ from .libraries import initial_library_kind, lite_install
 from .platforms import resolve, same_machine
 
 log = logging.getLogger(__name__)
+
+_PLUGIN_RUNTIME_CONTEXT = contextvars.ContextVar(
+    "romarr_hub_plugin_runtime", default=None)
+_PLUGIN_RUNTIME_LOCK = threading.Lock()
+_PLUGIN_RUNTIME_INSTALLED = False
+_PLUGIN_BOOTSTRAP = """\
+import os, resource, sys, sysconfig
+file_limit = 64 * 1024 * 1024
+file_soft, file_hard = resource.getrlimit(resource.RLIMIT_FSIZE)
+if file_hard != resource.RLIM_INFINITY:
+    file_limit = min(file_limit, file_hard)
+resource.setrlimit(resource.RLIMIT_FSIZE, (file_limit, file_limit))
+cwd = os.path.realpath(os.getcwd())
+sys.path[:] = [p for p in sys.path if p and os.path.realpath(p) != cwd]
+for key in ("purelib", "platlib"):
+    path = sysconfig.get_paths().get(key)
+    if path and path not in sys.path:
+        sys.path.append(path)
+# Do not run .pth or sitecustomize hooks from installed packages before the
+# filesystem policy. The trusted hook is supplied through ROMARR's private
+# PYTHONPATH and installs Landlock before the Hub runner or plugin is loaded.
+import sitecustomize
+# Load the trusted SDK runner and all of its imports before making the plugin
+# directory importable. A plugin can contain a package named rom_hub_sdk or a
+# dependency such as pydantic; neither may run before the SDK installs its own
+# network/exec filter.
+import rom_hub_sdk.runner as trusted_runner
+plugin_dir = os.environ.pop("ROMARR_HUB_PLUGIN_DIR", "")
+if not plugin_dir:
+    raise RuntimeError("ROMarr Hub plugin directory is missing")
+sys.path.insert(0, plugin_dir)
+trusted_runner.main()
+"""
+
+# ROM Hub keeps its state (catalog cache, installed plugins) under this home.
+# ROMarr gives it a stable directory it owns so state survives restarts.
+HOME = Path(os.environ.get("ROM_HUB_HOME", "/opt/romarr/.rom-hub"))
+os.environ.setdefault("ROM_HUB_HOME", str(HOME))
 
 _FLARESOLVERR_LOCK = threading.Lock()
 _FLARESOLVERR_URL = ""
@@ -506,6 +548,126 @@ def sandbox_state() -> tuple[bool, str]:
         return False, f"sandbox probe failed: {err.__class__.__name__}{suffix}"
 
 
+def _plugin_runtime_context(process) -> dict:
+    """Private paths the child may use during one PluginProcess lifetime."""
+    runtime_dir = Path(__file__).with_name("plugin_runtime").resolve(strict=True)
+    if not (runtime_dir / "sitecustomize.py").is_file():
+        raise RuntimeError("trusted ROMarr plugin bootstrap is missing")
+
+    plugin_dir = Path(process.plugin_dir).resolve(strict=True)
+    plugin_root = (HOME / "plugins").resolve(strict=True)
+    if not plugin_dir.is_dir() or plugin_dir == plugin_root \
+            or not plugin_dir.is_relative_to(plugin_root):
+        raise RuntimeError("installed plugin path escapes the ROM Hub plugin directory")
+
+    assets = []
+    for value in (getattr(process, "data_assets", {}) or {}).values():
+        asset = Path(value).resolve(strict=True)
+        if not asset.is_file():
+            raise RuntimeError("ROM Hub data asset is not a regular file")
+        assets.append(str(asset))
+
+    from .plugin_runtime.scratch import tmpfs_root
+    scratch = Path(tempfile.mkdtemp(
+        prefix="romarr-hub-plugin-", dir=str(tmpfs_root()))).resolve()
+    # tempfile.mkdtemp creates this private to the owning process user (0700).
+    child_env = {
+        "HOME": str(scratch),
+        "TMPDIR": str(scratch),
+        "TEMP": str(scratch),
+        "TMP": str(scratch),
+        "PYTHONPATH": str(runtime_dir),
+        "PYTHONNOUSERSITE": "1",
+        "PYTHONDONTWRITEBYTECODE": "1",
+        "ROMARR_HUB_LANDLOCK": "1",
+        "ROMARR_HUB_PLUGIN_DIR": str(plugin_dir),
+        "ROMARR_HUB_DATA_ASSETS": json.dumps(assets),
+        "ROMARR_HUB_SCRATCH": str(scratch),
+    }
+    return {"plugin_dir": plugin_dir, "scratch": scratch,
+            "child_env": child_env}
+
+
+def _remove_plugin_scratch(process) -> None:
+    scratch = getattr(process, "_romarr_plugin_scratch", None)
+    if scratch:
+        shutil.rmtree(scratch, ignore_errors=True)
+        process._romarr_plugin_scratch = None
+
+
+def _install_plugin_runtime_hardening(plugin_process, broker_host) -> None:
+    """Make every Hub plugin start through the trusted Landlock bootstrap.
+
+    ROM Hub's own runner installs seccomp before importing plugin code. Its
+    current command starts Python from the plugin directory, though, which
+    would allow a plugin-provided ``sitecustomize.py`` to run before that
+    filter. This wrapper removes the working directory from ``sys.path`` and
+    calls the trusted ``sitecustomize`` under ``-S`` before loading the SDK
+    runner. The runner's package and imports are resolved while only trusted
+    paths are available; plugin imports are enabled only afterward. ContextVars
+    keep per-plugin paths isolated across Hub's fan-out threads.
+    """
+    global _PLUGIN_RUNTIME_INSTALLED
+    if _PLUGIN_RUNTIME_INSTALLED:
+        return
+    with _PLUGIN_RUNTIME_LOCK:
+        if _PLUGIN_RUNTIME_INSTALLED:
+            return
+
+        original_environment = broker_host.plugin_environment
+        original_start = plugin_process.start
+        original_close = plugin_process.close
+        original_popen = subprocess.Popen
+
+        def plugin_environment(base=None):
+            env = original_environment(base)
+            runtime = _PLUGIN_RUNTIME_CONTEXT.get()
+            if runtime is not None:
+                env.update(runtime["child_env"])
+            return env
+
+        def guarded_popen(args, *args_tail, **kwargs):
+            runtime = _PLUGIN_RUNTIME_CONTEXT.get()
+            if runtime is None:
+                return original_popen(args, *args_tail, **kwargs)
+            expected = [sys.executable, "-m", "rom_hub_sdk.runner"]
+            cwd = kwargs.get("cwd")
+            try:
+                resolved_cwd = Path(cwd).resolve(strict=True)
+            except (OSError, TypeError):
+                resolved_cwd = None
+            if list(args) != expected or resolved_cwd != runtime["plugin_dir"]:
+                raise RuntimeError("unsupported ROM Hub plugin runner command")
+            return original_popen(
+                [sys.executable, "-S", "-c", _PLUGIN_BOOTSTRAP],
+                *args_tail, **kwargs,
+            )
+
+        def start_confined(process):
+            runtime = _plugin_runtime_context(process)
+            process._romarr_plugin_scratch = runtime["scratch"]
+            token = _PLUGIN_RUNTIME_CONTEXT.set(runtime)
+            try:
+                return original_start(process)
+            except BaseException:
+                _remove_plugin_scratch(process)
+                raise
+            finally:
+                _PLUGIN_RUNTIME_CONTEXT.reset(token)
+
+        def close_confined(process):
+            try:
+                return original_close(process)
+            finally:
+                _remove_plugin_scratch(process)
+
+        broker_host.plugin_environment = plugin_environment
+        plugin_process.start = start_confined
+        plugin_process.close = close_confined
+        subprocess.Popen = guarded_popen
+        _PLUGIN_RUNTIME_INSTALLED = True
+
+
 def _host_env() -> dict:
     """Build the sanitized environment for trusted host helpers."""
     env = {name: os.environ[name] for name in _ENV_PASSTHROUGH
@@ -573,8 +735,7 @@ def _plugin_secrets(plugin) -> dict:
     try:
         return prepare_secrets(plugin, HOME)
     except Exception as exc:  # noqa: BLE001 - logged; the plugin runs keyless
-        log.warning("could not read saved secrets for %s: %s",
-                    getattr(plugin, "slug", "?"), type(exc).__name__)
+        log.warning("Could not read plugin configuration (%s)", type(exc).__name__)
         return {}
 
 
@@ -2044,7 +2205,7 @@ def fetch(row: dict, dest_dir) -> dict:
         from rom_hub.broker.host import PluginProcess
         from rom_hub.importer import HttpDownloader
         from rom_hub.types import SearchResult
-        from rom_hub.cli import prepare_assets, prepare_secrets
+        from rom_hub.cli import prepare_assets
     except Exception as exc:
         return {"ok": False, "error": f"ROM Hub is not installed: {exc}",
                 "files": []}
@@ -2076,7 +2237,7 @@ def fetch(row: dict, dest_dir) -> dict:
                            config=getattr(plugin, "config", {}) or {},
                            fetcher=fetcher,
                            data_assets=prepare_assets(plugin, HOME),
-                           secrets=prepare_secrets(plugin, HOME),
+                           secrets=_plugin_secrets(plugin),
                            allow_unsandboxed=_unsandboxed()) as proc:
             plan = proc.plan(result)
             with HttpDownloader(

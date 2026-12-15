@@ -1049,7 +1049,7 @@ def judge(release: Release, wanted: str,
     if platform is not None and hint and not same_machine(hint, platform.slug):
         return Judgement(-300, verdict=f"the source files it under another platform ({hint})")
 
-    if platform is not None and platform.requires_platform_label:
+    if platform is not None and platform.requires_platform_label and not packaged:
         declared_platform = release.platform_slug == platform.slug
         labels = (platform.slug, platform.name, *platform.aliases)
         if not declared_platform and not any(
@@ -1365,6 +1365,7 @@ def judge(release: Release, wanted: str,
     has_platform_evidence = (
         platform is None
         or release.protocol == "hub"
+        or release.platform_slug == platform.slug
         or path_confirms_platform
         or has_ext
         or names_plat

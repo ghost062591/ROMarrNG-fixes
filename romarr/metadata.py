@@ -64,6 +64,7 @@ class GameInfo:
     #: to believe the wrong cover.
     matched_by: str = ""
     source_url: str = ""
+    provider_id: str = ""
 
     @property
     def found(self) -> bool:
@@ -357,10 +358,6 @@ def igdb_query(cfg: dict, endpoint: str, body: str, *, strict: bool = False) -> 
     The body is IGDB's own query language, not JSON. Posting JSON here earns
     a 400 that reads like a field error and sends people looking in entirely
     the wrong place.
-
-    With `strict`, a failure raises RuntimeError instead of reading as an empty
-    answer, for callers (the Add New lookup) that must say "IGDB did not
-    answer" rather than "no games found".
     """
     client_id = str(cfg.get("client_id") or "")
     secret = str(cfg.get("token") or "")
@@ -386,27 +383,33 @@ def igdb_query(cfg: dict, endpoint: str, body: str, *, strict: bool = False) -> 
     for attempt in (1, 2):
         _igdb_wait()
         try:
-            with urllib.request.urlopen(request, timeout=TIMEOUT) as response:
-                rows = json.loads(response.read().decode("utf-8"))
-            return rows if isinstance(rows, list) else []
-        except urllib.error.HTTPError as exc:
-            # Sixty days outlives most processes but not all of them, and
-            # Twitch can revoke early. One forced refresh, then it is a real
-            # failure rather than a loop.
-            if exc.code == 401 and attempt == 1:
-                try:
-                    bearer = _igdb_bearer(client_id, secret, refresh=True)
-                except Exception:
-                    if strict:
-                        raise RuntimeError("IGDB authentication failed") from None
-                    return []
+            response = requests.post(
+                f"{IGDB_API}/{endpoint}",
+                data=body.encode("utf-8"),
+                headers={"Client-ID": client_id,
+                         "Authorization": f"Bearer {bearer}",
+                         "Accept": "application/json"},
+                timeout=TIMEOUT,
+                allow_redirects=False,
+            )
+            if response.status_code == 401 and attempt == 1:
+                bearer = _igdb_bearer(client_id, secret, refresh=True)
                 continue
-            log.warning("IGDB %s rejected: HTTP %s", endpoint, exc.code)
+            if response.status_code >= 400:
+                log.warning("IGDB %s rejected: HTTP %s",
+                            endpoint, response.status_code)
+                if strict:
+                    raise RuntimeError(
+                        f"IGDB request failed with HTTP {response.status_code}")
+                return []
+            rows = response.json()
+            if isinstance(rows, list):
+                return rows
             if strict:
-                raise RuntimeError(f"IGDB request failed with HTTP {exc.code}") from None
+                raise RuntimeError("IGDB returned an invalid catalog response")
             return []
-        except Exception as exc:
-            log.warning("IGDB %s failed: %s", endpoint, exc)
+        except (requests.RequestException, ValueError) as exc:
+            log.warning("IGDB %s failed: %s", endpoint, type(exc).__name__)
             if strict:
                 raise RuntimeError("IGDB request failed") from None
             return []
@@ -562,6 +565,15 @@ def igdb_catalog_platforms(cfg: dict) -> list[dict]:
 
 # NB: no `sort` here. IGDB rejects `search` combined with `sort` (HTTP 406), and
 # its own relevance order is the right one for a title search anyway.
+def igdb_catalog_genres(cfg: dict) -> list[str]:
+    """The provider's real genre vocabulary for catalog filters."""
+    rows = igdb_query(cfg, "genres", "fields name; sort name asc; limit 500;",
+                      strict=True)
+    return sorted({str(row.get("name") or "").strip()
+                   for row in rows if str(row.get("name") or "").strip()},
+                  key=str.casefold)
+
+
 def igdb_catalog_search(cfg: dict, query: str, limit: int, offset: int,
                         platform_ids: list[int] | None = None,
                         genre: str = "", release_year: int | None = None
@@ -599,7 +611,53 @@ def igdb_catalog_search(cfg: dict, query: str, limit: int, offset: int,
     return selected, next_offset
 
 
-def _igdb(cfg: dict, term: str) -> GameInfo:
+def igdb_catalog_popular_page(cfg: dict, offset: int,
+                              platform_ids: list[int] | None = None,
+                              limit: int = 20, genre: str = "",
+                              release_year: int | None = None
+                              ) -> tuple[list[dict], int | None]:
+    """One bounded raw popularity page plus its consumed IGDB row count."""
+    primitives = igdb_query(
+        cfg, "popularity_primitives",
+        f"fields game_id,value; where popularity_type = "
+        f"{IGDB_POPULARITY_PLAYED}; sort value desc; limit 500; "
+        f"offset {max(0, min(int(offset), 10000))};", strict=True,
+    )
+    ranked = [int(row["game_id"]) for row in primitives if row.get("game_id")]
+    if not ranked:
+        return [], None
+    rows = igdb_query(
+        cfg, "games",
+        f"{IGDB_CATALOG_FIELDS} where id = ({','.join(str(i) for i in ranked)}) "
+        f"& {IGDB_CATALOG_GAMES}; limit {len(ranked)};", strict=True,
+    )
+    found = {int(row["id"]): row for row in rows if row.get("id")}
+    allowed = set(platform_ids or [])
+    output = []
+    consumed = 0
+    target = _igdb_limit(limit)
+    for game_id in ranked:
+        consumed += 1
+        row = found.get(game_id)
+        if not row:
+            continue
+        game = igdb_catalog_row(row)
+        if allowed and not any(option["id"] in allowed for option in game["platformOptions"]):
+            continue
+        if genre and not any(value.casefold() == genre.casefold() for value in game["genres"]):
+            continue
+        if release_year and game["releaseDate"][:4] != str(release_year):
+            continue
+        output.append(game)
+        if len(output) >= target:
+            break
+    next_offset = None
+    if consumed < len(primitives) or len(primitives) >= 500:
+        next_offset = min(10000, max(0, int(offset)) + consumed)
+    return output, next_offset
+
+
+def _igdb(cfg: dict, term: str, platform_slug: str = "") -> GameInfo:
     """Name one game, for `identify`."""
     rows = igdb_query(cfg, "games",
                       f'search "{term}"; fields name,summary,'

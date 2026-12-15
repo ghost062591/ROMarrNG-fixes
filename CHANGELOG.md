@@ -1,8 +1,12 @@
 # Changelog
 
-## Unreleased
+## [0.15.1] - 2026-12-15
 
 - **Android:** Builds the native Python dependencies for ARM64 and x86-64, including `cryptography` 50.0.2 linked against Chaquopy’s OpenSSL.
+- **Sign-in:** Restores password sign-in and the configured OpenID Connect flow. Rejects requests with ambiguous body framing before reading them.
+- **SeerrNG:** Preserves request identity, status, and asset records across restarts. Restores integration key rotation and catalog-based Wanted actions.
+- **Libraries:** Restores resumable folder scans and custom platform mappings. Restores IGDB metadata queries and encrypted settings backups.
+- **Packaging:** Repairs the GitHub Actions dependency locks, Docker runtime validation, and Windows packaging dependencies.
 
 ## [0.15.0] - 2026-12-14
 

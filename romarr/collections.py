@@ -977,6 +977,7 @@ class Batch:
         return {"id": self.id, "platform": self.platform, "dat": self.dat,
                 "status": self.status, "queue": list(self.queue),
                 "done": list(self.done), "failed": dict(self.failed),
+                "in_flight": list(self.in_flight), "uncertain": dict(self.uncertain),
                 "per_pass": self.per_pass, "waiting": self.waiting}
 
     @classmethod
@@ -989,6 +990,8 @@ class Batch:
             queue=list(raw.get("queue") or []),
             done=list(raw.get("done") or []),
             failed=dict(raw.get("failed") or {}),
+            in_flight=list(raw.get("in_flight") or []),
+            uncertain=dict(raw.get("uncertain") or {}),
             per_pass=int(raw.get("per_pass") or 5),
             waiting=str(raw.get("waiting") or ""),
         )

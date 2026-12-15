@@ -153,7 +153,7 @@ def test_server_binds_first_and_withdraws_before_server_close(monkeypatch):
 
     monkeypatch.setattr(app, "ROMarr", lambda *_args, **_kwargs: service)
     monkeypatch.setattr(app, "make_handler", lambda _service: "handler")
-    monkeypatch.setattr(app, "ThreadingHTTPServer", FakeHTTP)
+    monkeypatch.setattr(app, "BoundedThreadingHTTPServer", FakeHTTP)
     monkeypatch.setattr(lan_discovery, "advertise", advertise)
     monkeypatch.setattr("signal.signal", lambda *_: None)
     env = {**ENV, "ROMARR_HOST": "0.0.0.0"}
