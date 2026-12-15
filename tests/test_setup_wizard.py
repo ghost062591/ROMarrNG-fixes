@@ -2,12 +2,11 @@ from pathlib import Path
 """The guide is optional, private, and safe to skip."""
 import json
 import threading
-import urllib.error
-import urllib.request
 from http.server import ThreadingHTTPServer
 from types import SimpleNamespace
 
 import pytest
+import requests
 
 from romarr import app
 from romarr.app import ROMarr, make_handler
@@ -84,13 +83,10 @@ def request(base, path, method="GET", body=None, key=None):
     headers = {"Content-Type": "application/json"}
     if key:
         headers["X-Api-Key"] = key
-    req = urllib.request.Request(base + path, method=method, headers=headers,
-                                 data=None if body is None else json.dumps(body).encode())
-    try:
-        with urllib.request.urlopen(req, timeout=5) as response:
-            return response.status, json.loads(response.read())
-    except urllib.error.HTTPError as error:
-        return error.code, json.loads(error.read())
+    with requests.request(method, base + path, json=body, headers=headers,
+                          allow_redirects=False, timeout=5) as response:
+        return response.status_code, response.json()
+
 
 
 @pytest.mark.parametrize("path,method,body", [
@@ -129,7 +125,7 @@ def test_explicit_loopback_preserves_container_default(monkeypatch, env, host):
         discord_bot=SimpleNamespace(start=lambda: lifecycle.append("start bot"),
                                     stop=lambda: lifecycle.append("stop bot")))
     monkeypatch.setattr(app, "ROMarr", lambda env, **kw: svc)
-    monkeypatch.setattr(app, "ThreadingHTTPServer",
+    monkeypatch.setattr(app, "BoundedThreadingHTTPServer",
                         lambda address, handler: calls.append(address)
                         or SimpleNamespace(serve_forever=lambda: lifecycle.append("serve HTTP"),
                                            server_close=lambda: lifecycle.append("close HTTP")))
@@ -281,7 +277,8 @@ def test_setup_quick_start_reads_current_and_legacy_status_and_ignores_stale_res
     end = ui.JS.index("\nRENDER.collections=", start)
     harness = r"""
 const assert=require('assert');
-const RENDER={},nodes={},responses={};
+const RENDER={},nodes={},responses={},prefs={};
+const interfaceMarkup=id=>id, interfaceTemplateMarkup=(id,params)=>String(params.count);
 const $=selector=>nodes[selector]||(nodes[selector]={innerHTML:''});
 const j=async url=>responses[url]||{};
 const esc=x=>String(x??''); const fmt=x=>String(x);
@@ -363,25 +360,15 @@ def test_guided_forge_preset_and_starter_pack_endpoints(tmp_path, monkeypatch):
     t = threading.Thread(target=srv.serve_forever, daemon=True)
     t.start()
     try:
-        req = urllib.request.Request(
-            f"http://127.0.0.1:{port}/api/v1/hub/catalog/preset",
-            data=json.dumps({"presets": ["romarr", "unofficial", "moveweight", "blizzhackers"]}).encode(),
-            headers={"Content-Type": "application/json", "X-Api-Key": "testkey"},
-            method="POST",
-        )
-        with urllib.request.urlopen(req, timeout=10) as resp:
-            body = json.loads(resp.read())
-        assert body["ok"] is True
+        base = f"http://127.0.0.1:{port}"
+        status, body = request(base, "/api/v1/hub/catalog/preset", "POST",
+                               {"presets": ["romarr", "unofficial", "moveweight", "blizzhackers"]},
+                               "testkey")
+        assert status == 200 and body["ok"] is True
         assert [s["name"] for s in body["sources"]] == ["romarr", "unofficial", "moveweight", "blizzhackers"]
 
-        req2 = urllib.request.Request(
-            f"http://127.0.0.1:{port}/api/v1/hub/starter-pack",
-            data=b"{}",
-            headers={"Content-Type": "application/json", "X-Api-Key": "testkey"},
-            method="POST",
-        )
-        with urllib.request.urlopen(req2, timeout=10) as resp2:
-            body2 = json.loads(resp2.read())
+        status, body2 = request(base, "/api/v1/hub/starter-pack", "POST", {}, "testkey")
+        assert status == 200
         assert body2["ok"] is True
         assert body2["results"]["archive-org"] == "installed"
     finally:
@@ -397,7 +384,7 @@ def test_setup_wizard_explains_dmca_resilient_forges_and_guided_buttons():
     assert "setup-community-forges" in html
     assert "self-hosted Git forges" in html
     assert "Unofficial-search-plugins" in html
-    assert "romarr.app/#plugin-contact" in html
+    assert "github.com/snapetech-org/ROMarrNG/issues" in html
     assert "docs.romm.app/latest/Getting-Started/Quick-Start-Guide/" in html
     assert "github.com/rommapp/romm" in html
 
@@ -490,23 +477,20 @@ def test_unofficial_hub_opt_in_adds_only_preset_through_http(tmp_path, monkeypat
 
     srv = ThreadingHTTPServer(("127.0.0.1", 0), make_handler(svc))
     threading.Thread(target=srv.serve_forever, daemon=True).start()
-    req = urllib.request.Request(
-        f"http://127.0.0.1:{srv.server_address[1]}/api/v1/hub/catalog/preset",
-        data=b'{"presets":["unofficial"]}',
-        headers={"Content-Type": "application/json", "X-Api-Key": "testkey"},
-        method="POST",
-    )
+    base = f"http://127.0.0.1:{srv.server_address[1]}"
+    path = "/api/v1/hub/catalog/preset"
+    body = {"presets": ["unofficial"]}
     try:
         for status in ("added", "present"):
-            with urllib.request.urlopen(req, timeout=10) as resp:
-                assert json.load(resp)["sources"] == [{
-                    "name": "unofficial", "url": PRIVATE_FORGE_CATALOGS["unofficial"], "status": status}]
+            code, payload = request(base, path, "POST", body, "testkey")
+            assert code == 200
+            assert payload["sources"] == [{
+                "name": "unofficial", "url": PRIVATE_FORGE_CATALOGS["unofficial"], "status": status}]
         assert added == [("unofficial", PRIVATE_FORGE_CATALOGS["unofficial"])]
         sources[0].location = "https://example.invalid/catalog.json"
-        with pytest.raises(urllib.error.HTTPError) as exc:
-            urllib.request.urlopen(req, timeout=10)
-        assert exc.value.code == 400
-        assert "different URL" in json.load(exc.value)["error"]
+        code, payload = request(base, path, "POST", body, "testkey")
+        assert code == 400
+        assert "different URL" in payload["error"]
         assert sources[0].location == "https://example.invalid/catalog.json"
         assert len(added) == 1
     finally:

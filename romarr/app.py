@@ -7181,6 +7181,22 @@ class ROMarr:
         out.pop("_oidc_client_secret", None)
         return out
 
+    def verify_second_factor(self, code) -> bool:
+        with self.security_lock, self.store._lock:
+            totp = self.auth.totp
+            before = (list(totp.backup), totp._used)
+            if not totp.verify(code):
+                return False
+            candidate = dict(self.store.settings)
+            candidate.update(_totp_backup=list(totp.backup), _totp_used=totp._used)
+            try:
+                self.store.replace_settings(candidate)
+            except Exception as exc:
+                if not getattr(exc, "committed", False):
+                    totp.backup, totp._used = before
+                raise
+            return True
+
     def reload_policy(self) -> None:
         """Rebuild the operator's selection policy and notification fan-out.
 
@@ -19996,7 +20012,8 @@ def make_handler(service: ROMarr):
             if route.path == "/api/v1/setup/status":
                 return self._json(200, service.setup_status())
             if route.path == "/api/v1/config":
-                return self._json(200, service.safe_settings())
+                return self._send(200, json.dumps(service.safe_settings()).encode(),
+                                  "application/json", (("Cache-Control", "no-store"),))
             if route.path == "/api/v1/system/status":
                 return self._json(200, service.status())
             if route.path == "/api/v1/widget":
@@ -22484,7 +22501,7 @@ def make_handler(service: ROMarr):
                 # is already a high-entropy secret and a script cannot be
                 # prompted. What 2FA protects is the interactive login.
                 if service.auth.totp.enabled and not valid_key:
-                    if not service.auth.totp.verify(body.get("totp")):
+                    if not service.verify_second_factor(body.get("totp")):
                         return self._json(401, {"error": "unauthorised",
                                                 "detail": "two-factor code "
                                                           "required or wrong"})

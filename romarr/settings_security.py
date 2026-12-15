@@ -28,7 +28,7 @@ COLLECTIONS = frozenset({"download_clients", "indexers", "libraries",
 def secret_field(key: str) -> bool:
     key = key.lower()
     return (key in IDENTITY_KEYS or key in SECRET_FIELDS
-            or key.endswith(("_password", "_secret", "_token", "_api_key")))
+            or key.endswith(("_password", "_secret", "_token", "_api_key", "_passkey")))
 
 
 def credential_url(value) -> bool:

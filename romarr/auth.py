@@ -149,11 +149,11 @@ class Auth:
 
         `subject` names who the session belongs to when something other than
         "whoever holds the key/password" established it -- an OIDC login
-        records the IdP's account here. Absent keeps the old two-part shape
-        byte-for-byte, so sessions issued by earlier builds still validate.
+        records the IdP's account here. The security version revokes existing
+        sessions when the local authentication policy changes.
         """
         expires = int(time.time()) + self.session_seconds
-        claims = {"exp": expires}
+        claims = {"exp": expires, "security": self.security_version()}
         if subject:
             claims["sub"] = subject
         if subject and role and policy:
@@ -171,7 +171,10 @@ class Auth:
         try:
             padding = "=" * (-len(body) % 4)
             claims = json.loads(base64.urlsafe_b64decode(body + padding))
-            if isinstance(claims, dict) and int(claims["exp"]) > time.time():
+            security = claims.get("security") if isinstance(claims, dict) else None
+            if (isinstance(security, str) and security.isascii()
+                    and int(claims["exp"]) > time.time()
+                    and hmac.compare_digest(security, self.security_version())):
                 return claims
         except (KeyError, ValueError, TypeError, OverflowError):
             return None

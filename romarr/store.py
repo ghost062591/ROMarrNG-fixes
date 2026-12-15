@@ -828,12 +828,8 @@ class Store:
             return
         try:
             raw = json.loads(text)
-        except json.JSONDecodeError as err:
-            if self.state_crypto is not None or text.lstrip().startswith('["romarr-state-'):
-                raise StateUnreadable("Stored ROMarr state is damaged; restore an intact backup.") from None
-            # Preserve the existing recovery behaviour for legacy plaintext installations.
-            log.warning("could not read %s (%s); starting from defaults", self.path, err)
-            return
+        except json.JSONDecodeError:
+            raise StateUnreadable("Stored ROMarr state is damaged; restore an intact backup.") from None
         migrate = False
         if isinstance(raw, list):
             if self.state_crypto is None:
@@ -854,8 +850,9 @@ class Store:
                     "Plaintext state was not changed. After securing a rollback copy, set "
                     "ROMARR_MIGRATE_PLAINTEXT_STATE=1 for one startup to encrypt it.")
             migrate = True
-        if not isinstance(raw, dict) or (self.state_crypto is not None
-                                        and not isinstance(raw.get("settings"), dict)):
+        if (not isinstance(raw, dict)
+                or not isinstance(raw.get("settings", {}), dict)
+                or (self.state_crypto is not None and "settings" not in raw)):
             raise StateUnreadable("Stored ROMarr state does not have a valid settings document.")
         with self._lock:
             settings = {**copy.deepcopy(DEFAULT_SETTINGS), **(raw.get("settings") or {})}
