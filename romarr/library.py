@@ -2062,6 +2062,11 @@ def _import_rom_from_source(source, candidates, chosen_sets, download, platform,
         if isinstance(source, _PathSource):
             source.transfers = {}
         target_dir = destination.parent
+        if (not is_real_directory_chain(library_root, target_dir)
+                or destination.is_symlink()
+                or (chosen.is_multi_file and not is_real_directory_chain(library_root, destination))):
+            results.append(ImportResult(False, destination, "unsafe import destination"))
+            continue
         if not chosen.is_multi_file:
             if destination in attached and not is_real_directory_chain(attached[destination], target_dir):
                 results.append(ImportResult(False, destination,
