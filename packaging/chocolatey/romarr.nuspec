@@ -8,7 +8,8 @@
     <projectUrl>https://github.com/snapetech-org/ROMarrNG</projectUrl>
     <packageSourceUrl>https://github.com/snapetech-org/ROMarrNG/tree/main/packaging/chocolatey</packageSourceUrl>
     <licenseUrl>https://github.com/snapetech-org/ROMarrNG/blob/main/LICENSE</licenseUrl>
-    <projectSourceUrl>https://github.com/snapetech-org/ROMarrNG</projectSourceUrl>
+    <iconUrl>https://cdn.jsdelivr.net/gh/snapetech-org/ROMarrNG@b5d96b32e72a595935991f44b566cc6fb8efd2f2/packaging/unraid/icon.png</iconUrl>
+    <projectSourceUrl>https://github.com/snapetech-org/ROMarrNG/tree/main</projectSourceUrl>
     <bugTrackerUrl>https://github.com/snapetech-org/ROMarrNG/issues</bugTrackerUrl>
     <requireLicenseAcceptance>false</requireLicenseAcceptance>
     <tags>romarrng games roms portable</tags>
