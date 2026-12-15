@@ -82,14 +82,14 @@ class _MockNntpServer(socketserver.ThreadingMixIn, socketserver.TCPServer):
         articles: dict[str, list[bytes]],
         *,
         username="u",
-        password="p",
+        password=None,
         block_msg_id: str = "",
         started_event: threading.Event | None = None,
         block_event: threading.Event | None = None,
     ):
         self.articles = articles
         self.expected_user = username
-        self.expected_pass = password
+        self.expected_pass = "p" if password is None else password
         self.block_msg_id = block_msg_id
         self.started_event = started_event
         self.block_event = block_event
@@ -352,9 +352,7 @@ def test_builtin_nzb_url_origin_redirect_and_size_caps(tmp_path, monkeypatch):
     })
     assert built is not None and callable(built.allowed_origins_provider)
     origins = svc._nzb_allowed_origins()
-    assert "http://prowlarr.local:9696" in origins
-    assert "https://nzb.allowed:8443/api" in origins
-    assert "https://disabled.invalid/api" not in origins
+    assert set(origins) == {"http://prowlarr.local:9696", "https://nzb.allowed:8443/api"}
     # Smoke-check valid fetch via fake session on the wired client without spinning live NNTP.
     built._session = _FakeSession()
     monkeypatch.setattr(built._pool, "submit", lambda *a, **kw: type("F", (), {"done": lambda self: True})())

@@ -33,7 +33,7 @@ jobs:
       - name: Install test dependencies and the optional mDNS provider
         if: steps.mdns.outputs.present == 'true'
         run: |
-          python -m pip install --only-binary :all: --require-hashes -r locks/ci.txt
+          python -m pip install --only-binary :all: --no-binary rom-hub --require-hashes -r locks/ci.txt
           python -m pip install --only-binary :all: --require-hashes -r locks/mdns.txt
           python -I - <<'PYCODE'
           from importlib.metadata import version

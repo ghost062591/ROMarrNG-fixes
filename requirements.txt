@@ -1,24 +1,4 @@
-# Dependabot keeps this floor current. It must stay above 2.33.0: earlier releases
-# carry published advisories (.netrc credential leak CVE-2024-47081, Session
-# verify=False CVE-2024-35195, extract_zipped_paths CVE-2026-25645), and a source
-# scan resolves a bare range to its lowest version.
-requests>=2.34.2
-urllib3>=2.8.0
-
-# Lets ROM Hub confine plugin subprocesses with a seccomp filter. Without it
-# the Hub refuses to run plugins at all unless ROMarr opts out of confinement
-# entirely, which is what it used to do -- so this is the difference between
-# plugins having a network boundary and having none.
-#
-# Linux-only, and optional by design: an install without it still runs, logs a
-# warning only after an explicit unconfined-plugin opt-in; otherwise plugins
-# refuse to run and report why. The rest of ROMarr remains available.
-pyseccomp>=0.1.2; sys_platform == "linux"
-
-# NOT LISTED, deliberately: playwright.
-#
-#    pip-compile --allow-unsafe --generate-hashes --output-file=requirements.lock requirements.in
-#
+# Hash-pinned ROMarrNG Python dependencies.
 annotated-types==0.8.0 \
     --hash=sha256:13b2beaad985e05e2d6407ee4c4f35590b11f8d693a258a561055cac8f64cab7 \
     --hash=sha256:f072f4d804ea359e4eaf198b1af7a8b0943881a87f31bb764f8bf219bb9419e0
@@ -721,9 +701,6 @@ requests==2.34.2 \
     # via
     #   -r requirements.in
     #   python-socketio
-rom-hub @ https://github.com/BlizzHacker/rom-hub/archive/985ddf50373dc42fcab578ee2792537f02333814.tar.gz#sha256=3e783a5d43b946113b1e87a5494622cf44dd5c463df1f420b1635ef41b27a8fd \
-    --hash=sha256:3e783a5d43b946113b1e87a5494622cf44dd5c463df1f420b1635ef41b27a8fd
-    # via -r requirements.in
 simple-websocket==1.1.0 \
     --hash=sha256:4af6069630a38ed6c561010f0e11a5bc0d4ca569b36306eb257cd9a192497c8c \
     --hash=sha256:7939234e7aa067c534abdab3a9ed933ec9ce4691b0713c78acb195560aa52ae4

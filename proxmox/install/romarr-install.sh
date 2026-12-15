@@ -39,9 +39,7 @@ fi
 msg_info "Setting up ROMarrNG"
 cd /opt/romarr
 $STD python3 -m venv .venv
-$STD /opt/romarr/.venv/bin/pip install --upgrade pip
-# ROM Hub has no releases; install the commit this build's Dockerfile pins.
-$STD /opt/romarr/.venv/bin/pip install -r requirements.txt "$(grep -om1 'rom-hub @ [^"]*' Dockerfile)"
+$STD /opt/romarr/.venv/bin/pip install --require-hashes -r requirements.lock
 
 # ROMarrNG talks to three services and stores nothing else. Every value here is
 # blank on purpose: it starts and serves its UI with none of them reachable,
