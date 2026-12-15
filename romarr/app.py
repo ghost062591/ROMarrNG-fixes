@@ -21667,6 +21667,8 @@ def make_handler(service: ROMarr):
                         settings, warning = read_backup(body)
                     else:
                         settings, warning = read_backup(body, cipher=service.store.state_crypto)
+                    settings = {key: value for key, value in settings.items()
+                                if key not in IDENTITY_KEYS}
                 except ValueError as exc:
                     return self._json(400, {"error": str(exc)})
                 with service._metadata_lock:

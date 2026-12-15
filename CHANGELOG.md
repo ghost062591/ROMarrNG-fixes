@@ -4,7 +4,7 @@
 
 - **Android:** Builds the native Python dependencies for ARM64 and x86-64, including `cryptography` 50.0.2 linked against Chaquopy’s OpenSSL.
 - **Sign-in:** Restores password sign-in and the configured OpenID Connect flow. Recovery codes remain single-use across restarts. Existing sessions require a fresh sign-in after upgrading.
-- **Security:** Rejects ambiguous HTTP request bodies and stops startup if the saved settings are corrupt. Masks tracker passkeys in configuration responses and rejects imports through symlinked platform folders.
+- **Security:** Rejects ambiguous HTTP request bodies and stops startup if the saved settings are corrupt. Masks tracker passkeys, preserves local sign-in credentials during backup restore, and rejects imports through symlinked platform folders.
 - **SeerrNG:** Preserves request identity, status, and asset records across restarts. Restores integration key rotation and catalog-based Wanted actions.
 - **Libraries:** Restores resumable folder scans, custom platform mappings, scoped frontend exports, IGDB metadata queries, and encrypted settings backups.
 - **Downloads:** Restores platform-specific client selection and matches TorBox completions to existing queue entries.

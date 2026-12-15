@@ -12,6 +12,7 @@ Unit tests prove a module is correct. They cannot prove anybody calls it.
 from __future__ import annotations
 
 import ast
+import functools
 import pathlib
 
 import pytest
@@ -52,6 +53,7 @@ def imported_names(path: pathlib.Path) -> set[str]:
     return found
 
 
+@functools.cache
 def reachable() -> set[str]:
     """Everything app.py imports, plus what those modules import."""
     seen = imported_names(ROOT / "app.py")
