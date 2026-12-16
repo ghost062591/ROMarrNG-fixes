@@ -159,6 +159,22 @@ def test_the_live_image_proves_a_download_bind_mount_is_unchanged():
     assert "server process did not inherit UMASK=002" in workflow
 
 
+def test_browser_smoke_boots_the_local_build_before_publishing():
+    import yaml
+
+    workflow = yaml.safe_load((ROOT / ".github/workflows/docker.yml").read_text(encoding="utf-8"))
+    steps = workflow["jobs"]["image-browser"]["steps"]
+    build = next(i for i, step in enumerate(steps) if step.get("with", {}).get("load"))
+    boot = next(i for i, step in enumerate(steps) if step.get("name") == "Boot it")
+    push = next(i for i, step in enumerate(steps) if step.get("id") == "push")
+    assert build < boot < push
+    script = steps[boot]["run"]
+    image = script.index(steps[build]["with"]["tags"])
+    assert script.index("docker run -d --name smoke") < image
+    assert image < script.index("docker exec smoke python -m romarr.healthcheck")
+    assert "docker push" not in script
+
+
 def test_pull_request_image_validation_has_no_publish_permissions():
     import yaml
 
