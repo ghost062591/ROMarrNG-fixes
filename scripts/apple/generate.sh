@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Generates desktop/apple/ROMarr.xcodeproj from project.yml with a pinned, checksum-verified XcodeGen.
+# Generates desktop/apple/ROMarrNG.xcodeproj from project.yml with a pinned, checksum-verified XcodeGen.
 # Runs on macOS (a GitHub macos-26 runner or a Mac). Writes the tool under $RUNNER_TEMP or a temp dir.
 set -euo pipefail
 

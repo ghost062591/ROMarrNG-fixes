@@ -30,10 +30,10 @@ built with anything older since 28 April 2026.
 On a Mac with Xcode 26:
 
 ```bash
-scripts/apple/generate.sh          # pinned XcodeGen writes desktop/apple/ROMarr.xcodeproj
+scripts/apple/generate.sh          # pinned XcodeGen writes desktop/apple/ROMarrNG.xcodeproj
 scripts/apple/build.sh test        # unit tests
 scripts/apple/build.sh unsigned    # Release builds for iPhone/iPad and Mac, no Apple account
-open desktop/apple/ROMarr.xcodeproj
+open desktop/apple/ROMarrNG.xcodeproj
 ```
 
 The Xcode project is generated from `project.yml`; edit that, not the project.

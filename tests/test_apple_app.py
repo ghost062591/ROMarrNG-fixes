@@ -142,3 +142,16 @@ def test_every_icon_slot_points_at_a_file_of_the_right_size():
         width, height, colour = _png_header(folder / image["filename"])
         assert (width, height) == (int(points * scale),) * 2, image
         assert colour == 2, image["filename"]
+
+
+def test_apple_builds_use_the_generated_project_and_product_names():
+    import yaml
+
+    spec = yaml.safe_load((APPLE / "project.yml").read_text(encoding="utf-8"))
+    for script in ("build.sh", "upload.sh"):
+        body = (SCRIPTS / script).read_text(encoding="utf-8")
+        assert set(re.findall(r"-project (\S+)", body)) == {spec["name"] + ".xcodeproj"}
+    build = (SCRIPTS / "build.sh").read_text(encoding="utf-8")
+    for platform in ("iOS", "macOS"):
+        product = spec["targets"][f"ROMarr-{platform}"]["settings"]["base"]["PRODUCT_NAME"]
+        assert f"/{product}.app" in build
