@@ -1,5 +1,13 @@
 # Changelog
 
+## [0.16.0] - 2026-12-16
+
+- Try patches with a copy of your save in a fresh directory. Verify the patch order and resulting game against a saved recipe. Point your emulator at the trial save and state folders before launching.
+- Check playlists, CUE tracks, firmware and emulator paths on a mounted device. Preview which DAT variants to keep for saves, translations, achievements and netplay.
+- Compare local game hashes and settings with a shared game-night invite. The check does not launch the game.
+- Run `python -m romarr.playset --help` from the source directory. See the [command examples](https://github.com/snapetech-org/ROMarrNG/blob/v0.16.0/release-notes/2026-12-16-playset.md).
+- Chocolatey packaging now verifies the Windows assets for the selected release.
+
 ## [0.15.1] - 2026-12-15
 
 - **Android:** Builds the native Python dependencies for ARM64 and x86-64, including `cryptography` 50.0.2 linked against Chaquopy’s OpenSSL.
