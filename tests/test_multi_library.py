@@ -291,7 +291,9 @@ def test_retrobat_uses_system_folders_and_keeps_switch_generations_separate(tmp_
 
     root = tmp_path / "RetroBat" / "roms"
     root.mkdir(parents=True)
-    service = svc(tmp_path)
+    # Drive the catalog explicitly so a concurrent scan cannot return a
+    # snapshot taken between two of the imports.
+    service = ROMarr({"ROMARR_DATA": str(tmp_path / "s.json")}, start_background=False)
     service.store.settings["library_layout"] = "nested"
     service.store.settings["platform_folders"] = {"ngc": "romm-gamecube"}
     cfg = service.store.put_item("libraries", {
@@ -318,7 +320,7 @@ def test_retrobat_uses_system_folders_and_keeps_switch_generations_separate(tmp_
         assert result["ok"], result
         assert (root / folder / filename).read_bytes() == payload
     retrobat.rescan()
-    retrobat.scan_slice()
+    retrobat.scan_slice(seconds=10)
     assert retrobat.count() == len(cases)
 
 

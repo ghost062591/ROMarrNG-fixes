@@ -380,7 +380,19 @@ jobs:
           HOMEBREW_NO_ANALYTICS: "1"
         run: |
           brew tap-new --no-git local/romarr
-          cp packaging/homebrew/Formula/romarr.rb "$(brew --repository local/romarr)/Formula/romarr.rb"
+          formula="$(brew --repository local/romarr)/Formula/romarr.rb"
+          cp packaging/homebrew/Formula/romarr.rb "$formula"
+          # The first packaging PR replaces the placeholder with the published
+          # tarball digest. Until then, exercise this checkout in the local tap.
+          if grep -Eq '^  sha256 "0{64}"$' "$formula"; then
+            archive="$RUNNER_TEMP/ROMarrNG-$(git rev-parse HEAD).tar.gz"
+            git archive --format=tar.gz --prefix=ROMarrNG/ -o "$archive" HEAD
+            digest=$(shasum -a 256 "$archive" | awk '{print $1}')
+            sed -i '' -E \
+              -e "s|^  url .*|  url \"file://$archive\"|" \
+              -e "s|^  sha256 .*|  sha256 \"$digest\"|" \
+              "$formula"
+          fi
           brew install --build-from-source local/romarr/romarr
 
       - name: Run the formula's own test

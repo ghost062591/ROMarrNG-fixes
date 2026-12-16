@@ -9,7 +9,7 @@ pkgs.stdenvNoCC.mkDerivation rec {
   version = "0.15.0";
   src = pkgs.fetchurl {
     url = "https://github.com/snapetech-org/ROMarrNG/archive/refs/tags/v${version}.tar.gz";
-    hash = "sha256-deOUl4SPdTRNtu00SJY/Cn5/TnmLJjgiaK24hn7hRU8=";
+    hash = "sha256-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=";
   };
 
   nativeBuildInputs = [ pkgs.makeWrapper ];

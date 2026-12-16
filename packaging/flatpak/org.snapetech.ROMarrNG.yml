@@ -40,7 +40,7 @@ modules:
     sources:
       - type: archive
         url: https://github.com/snapetech-org/ROMarrNG/archive/refs/tags/v0.15.0.tar.gz
-        sha256: 75e39497848f75344db6ed3448963f0a7e7f4e798b26382268adb8867ee1454f
+        sha256: 0000000000000000000000000000000000000000000000000000000000000000
         x-checker-data:
           type: json
           url: https://api.github.com/repos/snapetech-org/ROMarrNG/releases/latest
