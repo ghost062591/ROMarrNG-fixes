@@ -39,6 +39,7 @@ def _service(tmp_path):
              for i, n in enumerate(["Alpha (USA)", "Beta Quest (USA)"])}
     service.dats.dats.append(Dat(name="Nintendo - Super Nintendo Entertainment System",
                                  version="1", games=games))
+    service._publish_library([], "", partial=False)
     return service
 
 
@@ -147,6 +148,7 @@ const $=id=>nodes[id]||(nodes[id]={id,value:'',innerHTML:'',events:{},style:{},
   querySelectorAll:()=>[],addEventListener(name,fn){this.events[name]=fn;}});
 const document={getElementById:()=>null}; const t=s=>s;
 const enhancePlatformSelect=()=>{}, fmtBytes=String, confirm=()=>true, toast=()=>{};
+const collectionReasonMarkup=reason=>esc(reason);
 const esc=s=>String(s).replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;');
 const STATUS=""" + __import__("json").dumps(status) + """;
 const j=(url,options)=>{

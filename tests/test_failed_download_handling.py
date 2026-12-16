@@ -260,7 +260,7 @@ def test_replacement_keeps_the_external_request_id(tmp_path):
     service.prowlarr = FakeProwlarr([dead, replacement])
     service.clients = [FakeClient()]
     service.store.put_seerr_request(SeerrRequest(
-        "peer-retry", "snes", game="Super Metroid", status="downloading"))
+        "peer-retry", game="Super Metroid", platform="snes", status="downloading"))
     service.store.enqueue(QueueItem(
         "Super Metroid", "snes", dead.title, dead.seeders, "failed",
         detail="SABnzbd reported failure",

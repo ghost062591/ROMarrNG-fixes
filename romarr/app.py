@@ -7453,10 +7453,16 @@ class ROMarr:
             # reached Wanted is one nothing will ever look for again.
             self.store.want(row.game, row.platform)
             try:
-                if self._automatic_request(
-                        row.game, row.platform,
-                        external_request_id=row.external_request_id).get("ok"):
+                result = self._automatic_request(
+                    row.game, row.platform, external_request_id=row.external_request_id)
+                if result.get("ok"):
                     regrabbed += 1
+                if row.external_request_id and not result.get("skipped") and not result.get("cancelled"):
+                    self.store.update_seerr_request(
+                        row.external_request_id,
+                        status="downloading" if result.get("ok") else "failed",
+                        error="" if result.get("ok") else "Replacement download could not be started.",
+                        only_if_not_cancelled=True)
             except Exception as err:      # one bad row must not stop the rest
                 log.warning("replacement grab for %r failed: %s", row.game, err)
         self.store.save()
@@ -9163,7 +9169,7 @@ class ROMarr:
             self.store.put_item("batches", batch.to_dict(), require_persist=True)
             if not resolve(batch.platform or ""):
                 batch.record(name, ok=False,
-                             reason="The set needs a supported platform.")
+                             reason="There is no platform selected that supports this set.")
                 self.store.put_item("batches", batch.to_dict(), require_persist=True)
                 continue
             try:
@@ -9182,6 +9188,10 @@ class ROMarr:
                 detail = str(result.get("error") or "").casefold()
                 reason = ("No usable release was found." if "no usable release" in detail
                           else "Request was not accepted; see Activity for details.")
+                counted = re.fullmatch(r"no usable release among [0-9]+ result\(s\)", detail)
+                if counted or detail.startswith("no usable release was found. checked results:"):
+                    reason = ((detail if counted else "No usable release was found.")
+                              + " (kept on Wanted; the Wanted search retries it)")
                 batch.record(name, ok=accepted, reason=reason)
             self.store.put_item("batches", batch.to_dict(), require_persist=True)
         if not batch.queue:

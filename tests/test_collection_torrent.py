@@ -117,6 +117,7 @@ def _service(tmp_path, monkeypatch):
     index.add(parse_dat(DAT))
     svc.dats = index
     (tmp_path / "library" / "snes").mkdir(parents=True)
+    svc._publish_library([], "", partial=False)
     return svc
 
 
@@ -174,6 +175,7 @@ def test_active_job_state_can_resume_after_service_restart(tmp_path, monkeypatch
     index.add(parse_dat(DAT))
     svc.dats = index
     (library / "snes").mkdir(parents=True)
+    svc._publish_library([], "", partial=False)
     source = tmp_path / "source-restart"
     source.mkdir()
     (source / "Game (USA).zip").write_bytes(b"source")

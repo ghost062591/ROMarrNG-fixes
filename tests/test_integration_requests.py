@@ -12,8 +12,8 @@ from __future__ import annotations
 
 import json
 import threading
-import urllib.error
-import urllib.request
+import time
+from http.client import HTTPConnection
 from http.server import ThreadingHTTPServer
 
 import pytest
@@ -63,15 +63,14 @@ def server(tmp_path):
     threading.Thread(target=httpd.serve_forever, daemon=True).start()
 
     def call(method, path, body=None):
-        req = urllib.request.Request(
-            f"http://127.0.0.1:{httpd.server_port}{path}", method=method,
-            data=json.dumps(body).encode() if body is not None else None,
-            headers={"X-Api-Key": "k", "Content-Type": "application/json"})
+        conn = HTTPConnection("127.0.0.1", httpd.server_port, timeout=30)
         try:
-            with urllib.request.urlopen(req, timeout=30) as response:
-                return response.status, json.loads(response.read())
-        except urllib.error.HTTPError as err:
-            return err.code, json.loads(err.read())
+            conn.request(method, path, body=json.dumps(body).encode() if body is not None else None,
+                         headers={"X-Api-Key": "k", "Content-Type": "application/json"})
+            response = conn.getresponse()
+            return response.status, json.loads(response.read())
+        finally:
+            conn.close()
 
     yield service, call
     httpd.shutdown()
@@ -83,12 +82,24 @@ def test_info_answers_a_get(server):
     assert status == 200 and body["supports_resume"] is True
 
 
+def await_dispatch(call, request_id):
+    deadline = time.monotonic() + 5
+    while time.monotonic() < deadline:
+        status, row = call("GET", "/api/v1/integration/requests/" + request_id)
+        assert status == 200
+        if row["status"] not in {"accepted", "searching", "dispatching"}:
+            return row
+        time.sleep(0.02)
+    pytest.fail("integration request never left dispatch")
+
+
 def test_a_request_is_handed_off_and_can_be_polled(server):
     service, call = server
     status, body = call("POST", "/api/v1/integration/requests",
                         {"name": "Super Metroid", "platform": "snes",
                          "externalRequestId": "peer-1"})
-    assert (status, body["request_id"], body["status"]) == (202, "peer-1", "downloading")
+    assert (status, body["request_id"]) == (202, "peer-1")
+    assert await_dispatch(call, "peer-1")["status"] == "downloading"
     assert service.clients[0].added == [METROID.download_url]
     assert [q.external_request_id for q in service.queue] == ["peer-1"]
 
@@ -101,6 +112,7 @@ def test_a_retried_post_is_the_same_request(server):
     for _ in range(2):
         call("POST", "/api/v1/integration/requests",
              {"name": "Super Metroid", "platform": "snes", "externalRequestId": "peer-1"})
+    assert await_dispatch(call, "peer-1")["status"] == "downloading"
     assert len(service.clients[0].added) == 1
 
 
@@ -113,22 +125,24 @@ def test_an_id_is_issued_when_the_peer_sends_none(server):
 
 def test_failures_are_reported_not_left_searching(server):
     service, call = server
-    _, body = call("POST", "/api/v1/integration/requests",
+    status, body = call("POST", "/api/v1/integration/requests",
                    {"name": "Super Metroid", "platform": "no-such-console",
                     "externalRequestId": "peer-2"})
-    assert body["status"] == "failed" and "unknown platform" in body["error"]
+    assert status == 400 and "valid platform" in body["error"]
+    assert service.store.get_seerr_request("peer-2") is None
 
     # A client that refuses the release: the status call that used to raise.
     service.clients = [FakeClient(accept=False)]
     _, body = call("POST", "/api/v1/integration/requests",
                    {"name": "Super Metroid", "platform": "snes",
                     "externalRequestId": "peer-3"})
-    assert body["status"] == "failed" and "rejected" in body["error"]
+    body = await_dispatch(call, "peer-3")
+    assert body["status"] == "failed" and "could not be handed to the download client" in body["error"]
 
 
 def test_a_cancelled_request_is_not_handed_off(server):
     service, _ = server
-    service.store.put_seerr_request(SeerrRequest("peer-4", "snes", game="Super Metroid",
+    service.store.put_seerr_request(SeerrRequest("peer-4", game="Super Metroid", platform="snes",
                                                  status="cancelled"))
     result = service.grab(METROID, "Super Metroid", "snes", external_request_id="peer-4")
     assert result == {"ok": False, "error": "the request was cancelled"}
@@ -147,7 +161,7 @@ def test_a_claim_is_won_once_under_concurrency(tmp_path):
     def claim():
         barrier.wait()
         wins.append(store.claim_seerr_request(
-            SeerrRequest("same-id", "snes", game="Chrono Trigger", status="searching")))
+            SeerrRequest("same-id", game="Chrono Trigger", platform="snes", status="searching")))
 
     threads = [threading.Thread(target=claim) for _ in range(8)]
     for th in threads:
