@@ -423,6 +423,10 @@ class Import(ImportProvider):
                              config={"shop": shop}, enabled=True)
     monkeypatch.setattr(registry, "Registry", lambda _: SimpleNamespace(get=lambda _: plugin))
     monkeypatch.setattr(hub, "_plugin_secrets", lambda _: {})
+    # This fixture explicitly runs a trusted test plugin on non-Linux hosts.
+    import sys
+    if sys.platform != "linux":
+        monkeypatch.setattr("romarr.plugin_runtime.scratch.tmpfs_root", lambda: tmp_path)
     monkeypatch.setattr(hub, "_unsandboxed", lambda: True)
     calls = []
 

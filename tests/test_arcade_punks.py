@@ -542,6 +542,7 @@ def test_hub_search_only_filters_plugins(monkeypatch):
     from rom_hub import dispatcher, registry
     monkeypatch.setattr(registry, "Registry", Reg)
     monkeypatch.setattr(dispatcher, "search_all", fake_search_all)
+    monkeypatch.setattr(hub, "_unsandboxed", lambda: False)
     hub.search("x", only=("arcade-punks",))
     assert seen["slugs"] == ["arcade-punks"]
 

@@ -328,6 +328,7 @@ def test_stalled_tls_handshake_cannot_block_other_clients(tmp_path):
     httpd.shutdown(); httpd.server_close(); t.join(2)
 
 
+@pytest.mark.skipif(sys.platform != "linux", reason="requires Linux seccomp")
 def test_plugin_cannot_signal_parent_or_sibling(tmp_path):
     code = """
 import os, signal
@@ -485,6 +486,7 @@ def test_runtime_validation_precedes_state_commit(tmp_path,monkeypatch):
     assert s.store.path.read_bytes()==before
 
 
+@pytest.mark.skipif(os.name != "posix", reason="directory fsync is POSIX-only")
 def test_post_publish_sync_error_does_not_reenable_recovery_code(tmp_path,monkeypatch):
     import stat
     s=service_at(tmp_path/'state.json',ROMARR_API_KEY='fixture')
@@ -597,10 +599,9 @@ def test_verification_enforces_an_aggregate_budget_across_members(tmp_path, monk
                 archive.writestr(name, b"abcd")
         source = _ZipSource(path)
     elif kind == "archive-stream":
-        tool = tmp_path/"archive-tool"
-        tool.write_text("#!" + sys.executable + "\nimport sys\nsys.stdout.buffer.write(b'abcd')\n")
-        tool.chmod(0o755)
-        source = _BsdtarSource(tmp_path/"synthetic.7z", str(tool))
+        source = _BsdtarSource(tmp_path/"synthetic.7z", sys.executable)
+        monkeypatch.setattr(source, "_extract_command", lambda name: [
+            sys.executable, "-c", "import sys; sys.stdout.buffer.write(b'abcd')"])
     else:
         source = _PathSource(tmp_path)
     assert source.hashes("a.bin")["size"] == 4

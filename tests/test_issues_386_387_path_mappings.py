@@ -7,8 +7,9 @@ import threading
 import unittest
 from pathlib import Path
 from tempfile import TemporaryDirectory
-from urllib.error import HTTPError
-from urllib.request import Request, urlopen
+from contextlib import ExitStack
+
+import requests
 
 from romarr.app import QueueItem, ROMarr, make_handler
 from romarr.downloaders import CLIENT_TYPES, build_client
@@ -50,12 +51,8 @@ def _req(url: str, method: str = "GET", body: dict | None = None):
     headers = {"X-Api-Key": "test-key"}
     if body is not None:
         headers["Content-Type"] = "application/json"
-    req = Request(url, data=data, headers=headers, method=method)
-    try:
-        with urlopen(req, timeout=10) as resp:
-            return resp.status, json.loads(resp.read().decode("utf-8"))
-    except HTTPError as err:
-        return err.code, json.loads(err.read().decode("utf-8"))
+    with requests.request(method, url, data=data, headers=headers, timeout=10) as resp:
+        return resp.status_code, resp.json()
 
 
 class TestIssue387FolderPlatformOverrides(unittest.TestCase):
@@ -98,13 +95,14 @@ class TestIssue387FolderPlatformOverrides(unittest.TestCase):
             self.assertEqual(games["EarthBound"], "snes")
 
     def test_slug_of_preserves_unknown_platform_folder_for_game_detail(self):
-        with TemporaryDirectory() as tmp:
+        with TemporaryDirectory() as tmp, ExitStack() as stack:
             root = Path(tmp) / "roms"
             custom = root / "Totally Custom Folder"
             custom.mkdir(parents=True)
             (custom / "Homebrew.bin").write_bytes(b"\x01" * 32)
 
             service = _make_service(tmp, root)
+            stack.callback(service.close)
             service.store.put_item("libraries", {
                 "type": "folder",
                 "name": "Local",
@@ -126,12 +124,13 @@ class TestIssue387FolderPlatformOverrides(unittest.TestCase):
             self.assertEqual(detail["title"], "Homebrew")
 
     def test_updating_platform_folders_via_config_reloads_folder_library(self):
-        with TemporaryDirectory() as tmp:
+        with TemporaryDirectory() as tmp, ExitStack() as stack:
             root = Path(tmp) / "roms"
             (root / "Nintendo NES").mkdir(parents=True)
             (root / "Nintendo NES" / "Contra.nes").write_bytes(b"NES\x1a" + b"\x00" * 16)
 
             service = _make_service(tmp, root)
+            stack.callback(service.close)
             service.store.put_item("libraries", {
                 "type": "folder",
                 "name": "Local",
@@ -160,8 +159,9 @@ class TestIssue386DirectHttpSingleton(unittest.TestCase):
     """Creating a second Direct HTTP client must be rejected with 409 (#386)."""
 
     def test_duplicate_direct_http_client_returns_409(self):
-        with TemporaryDirectory() as tmp:
+        with TemporaryDirectory() as tmp, ExitStack() as stack:
             service = _make_service(tmp)
+            stack.callback(service.close)
             # Remove any auto-seeded Direct HTTP client so we test first-create + duplicate.
             for item in list(service.store.list_items("download_clients")):
                 if str(item.get("type") or "").lower() == "direct":
@@ -250,7 +250,7 @@ class TestMultiClientPathMappingsAndDiagnostics(unittest.TestCase):
         self.assertEqual(sab.romarr_path_mapping, {"remote": "/downloads", "local": "/mnt/sab"})
 
     def test_two_clients_reporting_same_remote_path_import_independently(self):
-        with TemporaryDirectory() as tmp:
+        with TemporaryDirectory() as tmp, ExitStack() as stack:
             root = Path(tmp)
             lib_root = root / "roms"
             qbt_dir = root / "mnt_qbt"
@@ -262,6 +262,7 @@ class TestMultiClientPathMappingsAndDiagnostics(unittest.TestCase):
             (sab_dir / "MegaMan.nes").write_bytes(b"NES\x1a" + b"\x02" * 64)
 
             service = _make_service(tmp, lib_root)
+            stack.callback(service.close)
             # Global mapping also maps /downloads elsewhere; per-client must win!
             service.store.update_settings({
                 "remote_path_mappings": [{"remote": "/downloads", "local": str(root / "wrong")}],
@@ -333,12 +334,13 @@ class TestMultiClientPathMappingsAndDiagnostics(unittest.TestCase):
             self.assertTrue(any(lib_root.rglob("MegaMan.nes")))
 
     def test_missing_download_path_reports_clear_non_blocklisting_diagnostic(self):
-        with TemporaryDirectory() as tmp:
+        with TemporaryDirectory() as tmp, ExitStack() as stack:
             root = Path(tmp)
             lib_root = root / "roms"
             lib_root.mkdir()
 
             service = _make_service(tmp, lib_root)
+            stack.callback(service.close)
             service.store.put_item("libraries", {
                 "type": "folder",
                 "name": "Local",

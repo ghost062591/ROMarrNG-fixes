@@ -37,14 +37,16 @@ _PLUGIN_RUNTIME_CONTEXT = contextvars.ContextVar(
 _PLUGIN_RUNTIME_LOCK = threading.Lock()
 _PLUGIN_RUNTIME_INSTALLED = False
 _PLUGIN_BOOTSTRAP = """\
-import os, resource, sys
+import os, sys
 sys.prefix = sys.exec_prefix = os.environ.pop("ROMARR_HUB_PYTHON_PREFIX")
 import sysconfig
-file_limit = 64 * 1024 * 1024
-file_soft, file_hard = resource.getrlimit(resource.RLIMIT_FSIZE)
-if file_hard != resource.RLIM_INFINITY:
-    file_limit = min(file_limit, file_hard)
-resource.setrlimit(resource.RLIMIT_FSIZE, (file_limit, file_limit))
+if sys.platform != "win32":
+    import resource
+    file_limit = 64 * 1024 * 1024
+    file_soft, file_hard = resource.getrlimit(resource.RLIMIT_FSIZE)
+    if file_hard != resource.RLIM_INFINITY:
+        file_limit = min(file_limit, file_hard)
+    resource.setrlimit(resource.RLIMIT_FSIZE, (file_limit, file_limit))
 cwd = os.path.realpath(os.getcwd())
 sys.path[:] = [p for p in sys.path if p and os.path.realpath(p) != cwd]
 for key in ("purelib", "platlib"):
