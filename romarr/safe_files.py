@@ -97,7 +97,11 @@ def staging(parent):
         yield fd
     finally:
         os.close(fd)
-        shutil.rmtree(fd_path(parent) / temporary)
+        # Darwin's /dev/fd entries cannot be traversed as directories.
+        if sys.version_info >= (3, 11):
+            shutil.rmtree(temporary, dir_fd=parent)
+        else:
+            shutil.rmtree(fd_path(parent) / temporary)
 
 
 def atomic_file(root, destination, write, *, overwrite=False):

@@ -10,7 +10,7 @@ depends=('bash' 'python' 'python-requests' 'libarchive')
 optdepends=('7zip: import 7z and split RAR archives')
 source=("$pkgname-$_upstream_version.tar.gz::https://github.com/snapetech-org/ROMarrNG/archive/refs/tags/v$_upstream_version.tar.gz"
         'romarrng')
-sha256sums=('0000000000000000000000000000000000000000000000000000000000000000' '7d83a4f7b47cb5064677284563742c73e63cba1097bc774df288b974b5eebd8e')
+sha256sums=('75e39497848f75344db6ed3448963f0a7e7f4e798b26382268adb8867ee1454f' '7d83a4f7b47cb5064677284563742c73e63cba1097bc774df288b974b5eebd8e')
 
 package() {
   cd "$srcdir/ROMarrNG-$_upstream_version"
