@@ -38,7 +38,7 @@ def test_bsdtar_pattern_escapes_glob_metachars(name, expected):
     assert bsdtar_pattern(name) == expected
 
 
-def test_sniff_uses_the_same_escaping(monkeypatch):
+def test_sniff_uses_the_same_escaping(monkeypatch, tmp_path):
     """sniff streams a member through bsdtar too -- it must escape as well."""
     seen = []
 
@@ -54,7 +54,9 @@ def test_sniff_uses_the_same_escaping(monkeypatch):
     monkeypatch.setattr(subprocess, "run",
                         lambda *a, **kw: type(
                             "R", (), {"returncode": 0, "stdout": SCENE})())
-    sniff._identify_via_bsdtar(Path("game.7z"))
+    archive = tmp_path / "game.7z"
+    archive.write_bytes(bytes.fromhex("377abcaf271c"))
+    sniff._identify_via_bsdtar(archive)
     assert seen and seen[0][-1] == bsdtar_pattern(SCENE)
 
 

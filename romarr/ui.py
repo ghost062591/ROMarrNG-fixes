@@ -11945,7 +11945,8 @@ RENDER.libraries=async()=>{
 RENDER.indexers=async()=>{
   const HYDRA_GUIDE='https://github.com/snapetech-org/ROMarrNG/blob/main/docs/HYDRA.md';
   const version=typeof pageVersion==='number'?pageVersion:null;
-  const d=await j('/api/v1/indexer');
+  const [d,types]=await Promise.all([j('/api/v1/indexer'),loadSchema('indexer')]);
+  const hasEnabledSource=(d.items||[]).some(i=>i.enable)||(d.proxied||[]).some(i=>i.enable);
   if(version!==null&&(version!==pageVersion||activePage!=='indexers'))return;
   $('#page').innerHTML=`<div class="card">
     <div class="row" style="margin-bottom:12px">

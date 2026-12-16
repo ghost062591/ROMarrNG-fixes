@@ -5492,6 +5492,7 @@ def test_moonlight_pin_refresh_stays_with_its_status_view():
     start = ui.JS.index("const wireMoonlight=")
     stop = ui.JS.index("\n};\n", start) + 4
     setup = """
+const interfaceMarkup=String;
 const controls={'#ml-send':{},'#ml-pin':{value:'1234'},'#ml-msg':{}};
 const $=selector=>controls[selector];
 let refreshes=0, current=true, delayed;

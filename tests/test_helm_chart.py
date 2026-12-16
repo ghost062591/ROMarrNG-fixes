@@ -30,7 +30,8 @@ def test_chart_metadata():
 
 def test_port_and_probe_match_the_image():
     dockerfile = (ROOT / "Dockerfile").read_text(encoding="utf-8")
-    assert "EXPOSE 6868" in dockerfile and "/api/health" in dockerfile
+    assert "EXPOSE 6868" in dockerfile and "python -m romarr.healthcheck" in dockerfile
+    assert "/api/health" in (ROOT / "romarr/healthcheck.py").read_text(encoding="utf-8")
     deployment = read("templates/deployment.yaml")
     assert "containerPort: 6868" in deployment
     assert deployment.count("path: /api/health") == 3

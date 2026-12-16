@@ -241,6 +241,7 @@ def _run_adopt_in_node(response: dict) -> str:
     start = ui.JS.index("const headerPill=")
     end = ui.JS.index("$('#miscan').onclick=", start)
     script = f"""
+const interfaceMarkup=key=>key==="ui.header-says.b5143b147b"?"Header says":key, manualDiagnosticTitle=value=>'title="'+esc(value)+'"';
 const esc = s => String(s ?? '');
 const j = async () => ({json.dumps(response)});
 const cells = {{
@@ -267,7 +268,8 @@ def test_the_page_shows_the_header_warning_after_an_import():
         "header_detail": "NUP title ID 040074A01BF12000 (Switch 2)"})
 
     assert "imported" in shown
-    assert "header says switch-2" in shown
+    import re
+    assert "Header says switch-2" in re.sub(r"<[^>]*>", "", shown)
     assert "NUP title ID 040074A01BF12000 (Switch 2)" in shown
 
 

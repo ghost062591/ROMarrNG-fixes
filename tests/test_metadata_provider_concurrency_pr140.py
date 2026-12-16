@@ -6,8 +6,7 @@ from __future__ import annotations
 
 import json
 import threading
-import urllib.error
-import urllib.request
+from http.client import HTTPConnection
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from http.server import ThreadingHTTPServer
@@ -27,19 +26,18 @@ def loopback_api(service):
     server = ThreadingHTTPServer(("127.0.0.1", 0), make_handler(service))
     worker = threading.Thread(target=server.serve_forever, daemon=True)
     worker.start()
-    url = f"http://127.0.0.1:{server.server_address[1]}"
 
     def request(path, method="GET", body=None):
         """Send one authenticated API request and return status plus JSON."""
         data = json.dumps(body).encode() if body is not None else None
-        req = urllib.request.Request(url + path, data=data, method=method,
-                                     headers={"X-Api-Key": "local-test-key",
-                                              "Content-Type": "application/json"})
+        conn = HTTPConnection("127.0.0.1", server.server_port, timeout=8)
         try:
-            with urllib.request.urlopen(req, timeout=8) as response:
-                return response.status, json.load(response)
-        except urllib.error.HTTPError as response:
-            return response.code, json.loads(response.read().decode())
+            conn.request(method, path, body=data, headers={"X-Api-Key": "local-test-key",
+                                                          "Content-Type": "application/json"})
+            response = conn.getresponse()
+            return response.status, json.load(response)
+        finally:
+            conn.close()
 
     try:
         yield request
@@ -495,12 +493,12 @@ def test_provider_save_failure_keeps_metadata_consistent(tmp_path, monkeypatch):
             'id': saved['id'], 'type': 'rawg', 'name': 'Unsaved edit',
             'enable': False, 'api_key': '********',
         })
-        assert status == 500 and reply['error'] == 'OSError: Synthetic settings-write failure'
+        assert status == 500 and reply['error'] == 'internal server error'
         assert replace_destinations == [service.store.path]
         status, reply = request('/api/v1/metadataprovider', 'POST', {
             'type': 'rawg', 'name': 'Unsaved new row', 'enable': False,
         })
-        assert status == 500 and reply['error'] == 'OSError: Synthetic settings-write failure'
+        assert status == 500 and reply['error'] == 'internal server error'
         assert replace_destinations == [service.store.path, service.store.path]
         status, listed = request('/api/v1/metadataprovider')
         assert status == 200
@@ -632,7 +630,8 @@ def test_failed_provider_delete_preserves_saved_chain_and_revision(tmp_path, mon
 
     with loopback_api(service) as request, monkeypatch.context() as patch:
         patch.setattr(store_module.tempfile, "mkstemp", fail_create)
-        service.store.save()
+        with pytest.raises(PermissionError):
+            service.store.save()
         status, _ = request("/api/v1/metadataprovider/" + saved["id"], "DELETE")
         assert status == 500
         assert service.store.path.read_bytes() == original

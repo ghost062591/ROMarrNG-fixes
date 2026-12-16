@@ -18,7 +18,9 @@ def test_authenticated_set_search_plan_and_download(tmp_path, monkeypatch, archi
     source = os.environ.get("ROMARR_ARCHIVE_ORG_PLUGIN_SOURCE")
     if not source:
         pytest.skip("Set ROMARR_ARCHIVE_ORG_PLUGIN_SOURCE to the companion plugin checkout")
-    plugin_dir = Path(source)
+    import shutil
+    plugin_dir = tmp_path / "plugins" / "archive-org"
+    shutil.copytree(source, plugin_dir, ignore=shutil.ignore_patterns(".git", ".venv", "__pycache__"))
     monkeypatch.setattr(hub, "HOME", tmp_path)
     monkeypatch.setattr(hub, "_unsandboxed", lambda: True)
     for prefix in ("ROM_HUB_ARCHIVE_ORG_", "ROMARR_ARCHIVE_ORG_"):

@@ -1868,6 +1868,7 @@ class Store:
                     self.save(raise_on_error=True)
                 except Exception:
                     items[:] = previous
+                    self.settings[key] = items
                     raise
         if not require_persist:
             self.save()

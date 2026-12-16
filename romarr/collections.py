@@ -854,12 +854,35 @@ def build_plan(dat: Dat, present: dict[str, str], policy: Policy) -> Plan:
                 if policy.region_mode == "strict" and outside:
                     plan.region_omitted += 1
                     continue
+                if policy.uses_translations and is_translation(game.name):
+                    translation_members.append(game)
+                    continue
+                normal_members.append(game)
                 plan.titles.append(Title(
                     name=game.name, parent=parent,
                     status=present.get(game.name, MISSING),
                     chosen_because="every dump kept (1G1R off)",
                     outside_preference=outside,
                 ))
+            if translation_members:
+                preferred = [g for g in normal_members if _region_rank(g.name, order) < len(order)]
+                if preferred and policy.translation_policy == "fill":
+                    continue
+                translation = _best_translation(translation_members, order, policy.translation_langs)
+                if translation is None:
+                    continue
+                reason = f"{_lang_label(translation.name)} translation added to the set"
+                if preferred and policy.translation_policy == "prefer":
+                    replaced = min(preferred, key=lambda g: (
+                        _region_rank(g.name, order), bool(g.cloneof), g.name))
+                    plan.titles = [t for t in plan.titles
+                                   if (t.parent, t.name) != (parent, replaced.name)]
+                    reason = f"{_lang_label(translation.name)} translation preferred over {replaced.name}"
+                plan.titles.append(Title(
+                    name=translation.name, parent=parent,
+                    status=present.get(translation.name, MISSING),
+                    chosen_because=reason, is_translation=True,
+                    outside_preference=_region_rank(translation.name, order) >= len(order)))
     if policy.one_game_one_rom:
         for row in plan.titles:
             _use_owned_sibling(row, groups[row.parent], present, policy, order,

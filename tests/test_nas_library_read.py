@@ -236,6 +236,9 @@ def test_complete_shelf_remains_visible_until_the_next_complete_scan(tmp_path):
     old = [Game(id="1", name="First", platform="snes"),
            Game(id="2", name="Second", platform="snes")]
     service._publish_if_current(generation, old, "", partial=False)
+    # The published snapshot includes normalized platform and library IDs.
+    assert [game.id for game in service._library_cache[0]] == ["1", "2"]
+    old = list(service._library_cache[0])
     service._publish_if_current(generation, old[:1], "", partial=True)
     assert service._library_cache[0] == old
     assert not service._library_partial

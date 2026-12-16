@@ -14,6 +14,7 @@ def run_js(code):
     node = shutil.which("node")
     if not node:
         pytest.skip("Node.js is needed for onboarding interaction checks")
+    code = "const interfaceMarkup=String,applyInterfaceLanguage=()=>{};let SEARCH_PREFILL=null;\n" + code
     result = subprocess.run([node, "-"], input=code, encoding="utf-8", text=True, capture_output=True, timeout=15)
     assert result.returncode == 0, result.stderr
 
@@ -103,7 +104,7 @@ const assert=require('assert'),RENDER={},nodes={};
 let pageVersion=1,activePage='indexers';
 const $=selector=>nodes[selector]||(nodes[selector]={innerHTML:''});
 const document={querySelectorAll:()=>[]};
-const j=async()=>({items:[],proxied:[]}),esc=x=>String(x??''),addItem=()=>{},editItem=()=>{};
+const loadSchema=async()=>({}),j=async()=>({items:[],proxied:[]}),esc=x=>String(x??''),addItem=()=>{},editItem=()=>{};
 """ + script + r"""
 (async()=>{
  await RENDER.indexers();

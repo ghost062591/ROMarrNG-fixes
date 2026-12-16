@@ -165,6 +165,7 @@ def test_collection_plan_service_honours_strict_and_languages(tmp_path):
     idx = DatIndex()
     idx.dats = [dat]
     svc.dats = idx
+    svc._publish_library([], "", partial=False)
 
     out = svc.collection_plan("T", "snes", regions=["usa"],
                               translation_policy="fill",

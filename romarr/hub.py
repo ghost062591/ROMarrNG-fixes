@@ -37,7 +37,9 @@ _PLUGIN_RUNTIME_CONTEXT = contextvars.ContextVar(
 _PLUGIN_RUNTIME_LOCK = threading.Lock()
 _PLUGIN_RUNTIME_INSTALLED = False
 _PLUGIN_BOOTSTRAP = """\
-import os, resource, sys, sysconfig
+import os, resource, sys
+sys.prefix = sys.exec_prefix = os.environ.pop("ROMARR_HUB_PYTHON_PREFIX")
+import sysconfig
 file_limit = 64 * 1024 * 1024
 file_soft, file_hard = resource.getrlimit(resource.RLIMIT_FSIZE)
 if file_hard != resource.RLIM_INFINITY:
@@ -571,12 +573,15 @@ def _plugin_runtime_context(process) -> dict:
     scratch = Path(tempfile.mkdtemp(
         prefix="romarr-hub-plugin-", dir=str(tmpfs_root()))).resolve()
     # tempfile.mkdtemp creates this private to the owning process user (0700).
+    # Python <3.14 with -S resolves sysconfig against the base interpreter.
+    # Include only the parent interpreter's installation paths, never cwd.
     child_env = {
         "HOME": str(scratch),
         "TMPDIR": str(scratch),
         "TEMP": str(scratch),
         "TMP": str(scratch),
         "PYTHONPATH": str(runtime_dir),
+        "ROMARR_HUB_PYTHON_PREFIX": sys.prefix,
         "PYTHONNOUSERSITE": "1",
         "PYTHONDONTWRITEBYTECODE": "1",
         "ROMARR_HUB_LANDLOCK": "1",
@@ -1535,61 +1540,6 @@ def _update_plugins(verified_offers=None) -> dict:
     return result
 
 
-# ------------------------------------------------------------- search/fetch --
-#
-# The two in-process bridges the acquisition pipeline needs: `search` asks
-# every enabled plugin that declares the capability, and `fetch` downloads one
-# chosen result into a staging directory through the plugin's own gated plan.
-# Both go through the Hub's own machinery -- PluginProcess, FetchPlan
-# allowlisting, HttpDownloader -- so the confinement and network policy a
-# plugin runs under are the Hub's, not a copy of them here.
-
-import base64
-import json as _json
-
-HUB_SCHEME = "hub://"
-
-
-def encode_result(row: dict) -> str:
-    """A search result as a grabbable URL.
-
-    The download pipeline speaks URLs: `Release.download_url` is what
-    `hand_off` gives a client. A hub result is not a URL -- it is a
-    (plugin, source_id) pair the plugin can turn back into a FetchPlan -- so
-    the whole row rides along, base64-encoded. Opaque by design: nothing
-    downstream parses it except `fetch`, and a credential-free encoding keeps
-    it safe to store in the ledger and the queue.
-    """
-    payload = base64.urlsafe_b64encode(
-        _json.dumps(row, sort_keys=True).encode("utf-8")).decode("ascii")
-    return HUB_SCHEME + payload
-
-
-def decode_result(url: str) -> dict:
-    """The search result inside a `hub://` URL. Raises ValueError if it is
-    not one or does not decode -- a corrupt ledger row must fail loudly, not
-    silently fetch nothing."""
-    if not str(url or "").startswith(HUB_SCHEME):
-        raise ValueError("not a hub:// URL")
-    try:
-        raw = base64.urlsafe_b64decode(
-            url[len(HUB_SCHEME):].encode("ascii"))
-        row = _json.loads(raw.decode("utf-8"))
-    except Exception as exc:
-        raise ValueError(f"undecodable hub URL: {exc}") from exc
-    if not isinstance(row, dict) or not row.get("source_id"):
-        raise ValueError("hub URL carries no source_id")
-    return row
-
-
-def _unsandboxed() -> bool:
-    """Apply explicit policy and trusted startup before the Hub launches workers."""
-    allow = _sandbox_policy()
-    from .plugin_safety import install_trusted_startup
-    install_trusted_startup()
-    return allow
-
-
 def archive_org_auth_status() -> dict:
     """Expose configuration status, never credentials, to ROMarr's UI."""
     try:
@@ -1979,79 +1929,6 @@ def manual_pdf_link(identifier: str, platform: str) -> str:
     return ""
 
 
-def fetch(row: dict, dest_dir) -> dict:
-    """Download one search result into `dest_dir` through its plugin.
-
-    The plugin is asked for a FetchPlan -- the Hub re-validates the shape and
-    allowlists every URL against the manifest's declared hosts -- and the
-    Hub's own downloader streams the files. This is the download half of the
-    Hub's `import`; the upload half deliberately does not run here, because
-    ROMarr's import pipeline (DAT verification, naming, history, blocklist)
-    owns what happens to a finished file.
-    """
-    from pathlib import Path
-    try:
-        from rom_hub import registry as _registry
-        from rom_hub.broker.fetcher import HttpxFetcher
-        from rom_hub.broker.host import PluginProcess
-        from rom_hub.importer import HttpDownloader
-        from rom_hub.types import SearchResult
-    except Exception as exc:
-        return {"ok": False, "error": f"ROM Hub is not installed: {exc}",
-                "files": []}
-    slug = str(row.get("plugin") or "")
-    try:
-        result = SearchResult(**row)
-    except Exception as exc:
-        return {"ok": False, "error": f"invalid hub result: {exc}", "files": []}
-    try:
-        plugin = _registry.Registry(HOME).get(slug)
-    except Exception as exc:
-        return {"ok": False,
-                "error": f"plugin {slug!r} is not installed: {exc}",
-                "files": []}
-    if not getattr(plugin, "enabled", True):
-        return {"ok": False,
-                "error": f"plugin {slug!r} is disabled", "files": []}
-    dest = Path(dest_dir)
-    dest.mkdir(parents=True, exist_ok=True)
-    try:
-        from .ia_session import archive_transport
-    except ImportError:
-        archive_transport = lambda *a, **k: None
-    try:
-        fetcher = _build_fetcher(HttpxFetcher, transport=archive_transport(slug, HOME))
-    except Exception as exc:
-        return {"ok": False,
-                "error": f"Archive.org authentication setup failed: {type(exc).__name__}: {exc}",
-                "files": []}
-    try:
-        dl_transport = _wrap_download_transport(archive_transport(slug, HOME))
-        with PluginProcess(plugin_dir=plugin.path, manifest=plugin.manifest,
-                           config=getattr(plugin, "config", {}) or {},
-                           fetcher=fetcher,
-                           secrets=_plugin_secrets(plugin),
-                           allow_unsandboxed=_unsandboxed()) as proc:
-            plan = proc.plan(result)
-            allowlist = getattr(proc, "network_policy",
-                                list(getattr(plugin.manifest, "network", []) or []))
-            with HttpDownloader(allowlist=allowlist, transport=dl_transport) as downloader:
-                files = []
-                for f in plan.files:
-                    dl_kwargs = {"headers": f.headers} if getattr(f, "headers", None) else {}
-                    saved = downloader.download(f.url,
-                                                dest / f.relative_path(),
-                                                f.size_bytes,
-                                                **dl_kwargs)
-                    files.append(str(saved))
-    except Exception as exc:
-        return {"ok": False,
-                "error": f"{type(exc).__name__}: {exc}", "files": []}
-    finally:
-        fetcher.close()
-    return {"ok": True, "error": "", "files": files}
-
-
 # ------------------------------------------------------------- search/fetch --
 #
 # The two in-process bridges the acquisition pipeline needs: `search` asks
@@ -2119,74 +1996,6 @@ def _unsandboxed() -> bool:
     return not ok
 
 
-def searchable_plugins() -> list[str]:
-    """Slugs of installed, enabled plugins that declare `search`."""
-    try:
-        _, registry = _import()
-        reg = registry.Registry(HOME)
-        return sorted(p.slug for p in reg.installed()
-                      if getattr(p, "enabled", True)
-                      and "search" in (getattr(p.manifest, "capabilities", ())
-                                       or ()))
-    except Exception:
-        return []
-
-
-def _legacy_search(query: str, platform: str | None = None, limit: int = 25,
-                   timeout: float = 30.0) -> tuple[list[dict], str]:
-    """Search every enabled ROM Hub plugin, merged.
-
-    Returns `(rows, error)`. Rows are plain dicts with the Hub's SearchResult
-    fields (source_id, title, platform, size_bytes, url, plugin). `error` is
-    a string when the Hub itself could not be used at all; a single plugin
-    failing is not an error -- the Hub's fan-out already isolates those, and
-    "two of three sources answered" is a normal search, not a fault.
-    """
-    try:
-        from rom_hub import registry as _registry
-        from rom_hub.broker import host as _broker_host
-        from rom_hub.broker.host import PluginProcess
-        from rom_hub.broker.fetcher import HttpxFetcher
-        from rom_hub.dispatcher import search_all
-        from rom_hub.cli import prepare_assets, prepare_secrets
-    except Exception as exc:
-        return [], f"ROM Hub is not installed: {exc}"
-    try:
-        _install_plugin_runtime_hardening(PluginProcess, _broker_host)
-    except Exception as exc:
-        return [], f"ROM Hub filesystem confinement could not start ({type(exc).__name__})"
-    try:
-        plugins = [p for p in _registry.Registry(HOME).installed()
-                   if getattr(p, "enabled", True)
-                   and "search" in (getattr(p.manifest, "capabilities", ())
-                                    or ())]
-    except Exception as exc:
-        return [], f"could not read the plugin registry: {exc}"
-    if not plugins:
-        return [], ""
-    fetcher = HttpxFetcher()
-    try:
-        outcome = search_all(plugins, fetcher=fetcher, query=query,
-                             platform=platform, limit=limit, timeout=timeout,
-                             assets_for=lambda plugin: prepare_assets(plugin, HOME),
-                             secrets_for=lambda plugin: prepare_secrets(plugin, HOME),
-                             allow_unsandboxed=_unsandboxed())
-    except Exception as exc:
-        return [], f"ROM Hub search failed ({type(exc).__name__})"
-    finally:
-        fetcher.close()
-    statuses = getattr(outcome, "statuses", [])
-    if statuses and all(not status.ok for status in statuses):
-        return [], "All enabled ROM Hub search plugins failed; check their configuration and connectivity."
-    rows = []
-    for r in outcome.results:
-        try:
-            rows.append(r.model_dump())
-        except Exception:  # pragma: no cover -- pydantic model, always dumps
-            rows.append(dict(r))
-    return rows, ""
-
-
 def fetch(row: dict, dest_dir) -> dict:
     """Download one search result into `dest_dir` through its plugin.
 
@@ -2231,7 +2040,11 @@ def fetch(row: dict, dest_dir) -> dict:
                 "error": f"plugin {slug!r} is disabled", "files": []}
     dest = Path(dest_dir)
     dest.mkdir(parents=True, exist_ok=True)
-    fetcher = HttpxFetcher()
+    from .ia_session import archive_transport
+    try:
+        fetcher = _build_fetcher(HttpxFetcher, transport=archive_transport(slug, HOME))
+    except Exception as exc:
+        return {"ok": False, "error": f"plugin transport failed ({type(exc).__name__})", "files": []}
     try:
         with PluginProcess(plugin_dir=plugin.path, manifest=plugin.manifest,
                            config=getattr(plugin, "config", {}) or {},
@@ -2240,9 +2053,9 @@ def fetch(row: dict, dest_dir) -> dict:
                            secrets=_plugin_secrets(plugin),
                            allow_unsandboxed=_unsandboxed()) as proc:
             plan = proc.plan(result)
-            with HttpDownloader(
-                    allowlist=list(getattr(plugin.manifest, "network", [])
-                                   or [])) as downloader:
+            allowlist = getattr(proc, "network_policy", list(getattr(plugin.manifest, "network", []) or []))
+            transport = _wrap_download_transport(archive_transport(slug, HOME))
+            with HttpDownloader(allowlist=allowlist, transport=transport) as downloader:
                 files = []
                 for f in plan.files:
                     destination = (dest / f.relative_path()).resolve()
@@ -2250,7 +2063,7 @@ def fetch(row: dict, dest_dir) -> dict:
                         raise ValueError("plugin output escapes the staging directory")
                     saved = downloader.download(f.url,
                                                 destination,
-                                                f.size_bytes)
+                                                f.size_bytes, **({"headers": f.headers} if getattr(f, "headers", None) else {}))
                     files.append(str(saved))
     except Exception as exc:
         return {"ok": False,

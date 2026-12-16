@@ -66,7 +66,7 @@ def test_the_documented_open_paths_are_the_actual_open_paths(doc, tmp_path):
     # claim like any other.
     spelled = {5: "five", 6: "six", 7: "seven", 8: "eight", 9: "nine",
                10: "ten", 11: "eleven", 12: "twelve", 13: "thirteen", 14: "fourteen",
-               15: "fifteen"}[len(actual)]
+               15: "fifteen", 18: "eighteen"}[len(actual)]
     assert f"Exactly {spelled} routes answer without a credential" in doc
 
 
@@ -95,8 +95,9 @@ def test_the_session_cookie_flags_match(doc):
     assert cookie, "the session cookie is no longer set where expected"
     flags = cookie.group(1)
     assert "HttpOnly" in flags and "SameSite={same_site}" in flags
-    assert 'same_site = "Lax" if redirect_to else "Strict"' in source
-    assert "secure_cookie = secure_cookie or force_secure" in source
+    assert 'same_site="Lax" if redirect_to else "Strict"' in source
+    assert "if force_secure or is_secure(self, service)" in source
+    assert 'cookie += "; Secure"' in source
     assert "HttpOnly" in doc and "SameSite=Strict" in doc
 
 

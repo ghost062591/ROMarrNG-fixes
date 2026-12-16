@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import io
 import json
+from email.message import Message
 import pytest
 
 from romarr.app import ROMarr, make_handler
@@ -24,7 +25,9 @@ class FakeClient:
         payload = json.dumps(body or {}).encode()
         self.rfile = io.BytesIO(payload)
         self.wfile = io.BytesIO()
-        self.headers = {"Content-Length": str(len(payload))}
+        self.headers = Message()
+        self.headers["Content-Length"] = str(len(payload))
+        self.headers["Content-Type"] = "application/json"
         self.status = None
         self.method = method
 
@@ -48,6 +51,8 @@ class FakeClient:
 def request(service, method, path, body=None):
     Handler = make_handler(service)
     client = FakeClient(service, path, body, method=method)
+    client._read_json_body = Handler._read_json_body.__get__(client)
+    client._content_length = Handler._content_length.__get__(client)
     fn = getattr(Handler, f"_{method.lower()}")
     fn(client)
     raw = client.wfile.getvalue()

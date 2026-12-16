@@ -4361,6 +4361,7 @@ class ROMarr:
                     info_url=str(row.get("url") or ""),
                 ))
                 continue
+            declared = resolve(str(row.get("platform") or ""))
             out.append(Release(
                 title=row["title"],
                 size=int(row.get("size_bytes") or 0),
@@ -4371,6 +4372,7 @@ class ROMarr:
                 # every row the Hub returned.
                 categories=(1000,),
                 download_url=hub.encode_result(row),
+                platform_hint=declared.slug if declared else "",
                 protocol="hub",
                 indexer=f"hub:{row.get('plugin') or 'plugin'}",
                 info_url=str(row.get("url") or ""),
@@ -10321,6 +10323,185 @@ class ROMarr:
             "complete": len(rows) + skipped == expected_total,
         }
         return rows
+
+    def _find_library_game(self, library_id: str, item_id: str):
+        games, _at, _error = self._library_cache
+        if games is None:
+            return None
+        for game in games:
+            if str(game.id) != str(item_id):
+                continue
+            if library_id and str(game.library_id or "default") != library_id:
+                continue
+            return game
+        return None
+
+    def refresh_library_metadata(self, library_id: str, item_id: str, *,
+                                 publish: bool = True) -> dict:
+        """Identify one selected game and persist its cover and metadata."""
+        from .store import now_iso
+
+        game = self._find_library_game(library_id, item_id)
+        if game is None:
+            return {"ok": False, "status": "not_found",
+                    "error": "That game is no longer in the loaded library. Refresh the shelf and try again."}
+        library_id = str(game.library_id or "default")
+        saved = self.store.library_metadata(library_id, str(game.id))
+        attempted_at = now_iso()
+        self.store.set_library_metadata(library_id, str(game.id), {
+            "metadata_status": "matching",
+            "metadata_attempted_at": attempted_at,
+        })
+        platform_slug = str(
+            (saved.get("platform_slug") if saved.get("platform_manual") else "")
+            or game.platform_slug or "")
+        platform = resolve(platform_slug or game.platform)
+        if platform is None:
+            self.store.set_library_metadata(library_id, str(game.id), {
+                "metadata_status": "needs_platform",
+                "metadata_attempted_at": attempted_at})
+            return {"ok": False, "status": "needs_platform",
+                    "error": "Choose the game's system first so metadata cannot match a namesake from another platform."}
+        configured = [row for row in self.store.list_items("metadata_providers")
+                      if row.get("enable", True)
+                      and (METADATA_PROVIDERS.get(str(row.get("type") or "").lower(), {})
+                           .get("ready", lambda _row: False)(row))]
+        if not configured:
+            self.store.set_library_metadata(library_id, str(game.id), {
+                "metadata_status": "provider_not_configured",
+                "metadata_attempted_at": attempted_at})
+            return {"ok": False, "status": "provider_not_configured",
+                    "error": "Add and enable a metadata provider under Settings → Metadata, then try again."}
+
+        info = self.metadata.identify(filename=game.name,
+                                      platform_slug=platform.slug)
+        if not info.found:
+            saved = self.store.set_library_metadata(library_id, str(game.id), {
+                "metadata_status": "not_found",
+                "metadata_source": "",
+                "matched_by": info.matched_by,
+                "metadata_attempted_at": attempted_at,
+            })
+            return {"ok": False, "status": "not_found",
+                    "error": "No confident match was found for this system. Check the filename or choose the system manually."}
+
+        saved = self.store.set_library_metadata(library_id, str(game.id), {
+            "metadata_title": info.title,
+            "summary": info.summary,
+            "cover_url": info.cover_url,
+            "released": info.released,
+            "rating": info.rating,
+            "genres": list(info.genres),
+            "metadata_source": info.source,
+            "matched_by": info.matched_by,
+            "metadata_status": "identified",
+            "metadata_attempted_at": attempted_at,
+        })
+        games, _at, error = self._library_cache
+        if publish and games is not None:
+            self._publish_library(games, error,
+                                  partial=getattr(self, "_library_partial", False))
+        return {"ok": True, "status": "identified",
+                "title": saved.get("metadata_title"),
+                "cover_url": saved.get("cover_url"),
+                "source": saved.get("metadata_source"),
+                "matched_by": saved.get("matched_by")}
+
+    def start_metadata_enrichment(self, force: bool = False) -> str:
+        """Start one bounded metadata pass without blocking the scheduler."""
+        if (not force
+                and not self.store.settings.get("metadata_auto_identify", False)):
+            return "automatic metadata identification is disabled"
+        if not self._metadata_worker_lock.acquire(blocking=False):
+            return "metadata identification is already running"
+
+        def run():
+            try:
+                self.enrich_library_metadata()
+            except Exception as exc:  # one provider failure cannot kill scheduling
+                log.warning("metadata enrichment failed: %s", exc.__class__.__name__)
+            finally:
+                self._metadata_worker_lock.release()
+
+        threading.Thread(target=run, name="romarr-metadata", daemon=True).start()
+        return "metadata identification started"
+
+    def enrich_library_metadata(self, limit: int = 20) -> dict:
+        """Enrich a bounded slice of the complete library, with retry backoff."""
+        configured = [row for row in self.store.list_items("metadata_providers")
+                      if row.get("enable", True)
+                      and (METADATA_PROVIDERS.get(str(row.get("type") or "").lower(), {})
+                           .get("ready", lambda _row: False)(row))]
+        if not configured:
+            return {"processed": 0, "message": "no metadata provider is configured"}
+        games, _at, error = self._library_cache
+        if (games is None or error
+                or getattr(self, "_library_partial", False)):
+            return {"processed": 0,
+                    "message": "waiting for a complete library scan"}
+
+        now = datetime.now(timezone.utc)
+        due = []
+        for game in games:
+            saved = self.store.library_metadata(
+                str(game.library_id or "default"), str(game.id))
+            if saved.get("platform_manual"):
+                platform = resolve(str(saved.get("platform_slug") or ""))
+            else:
+                platform = resolve(str(game.platform_slug or game.platform or ""))
+            if platform is None:
+                continue
+            if (saved.get("metadata_title") and saved.get("cover_url")
+                    and saved.get("metadata_status") == "identified"):
+                continue
+            if saved.get("metadata_status") == "needs_platform":
+                continue
+            attempted = str(saved.get("metadata_attempted_at") or "")
+            if attempted:
+                try:
+                    stamp = datetime.fromisoformat(attempted)
+                    if stamp.tzinfo is None:
+                        stamp = stamp.replace(tzinfo=timezone.utc)
+                    if (now - stamp).total_seconds() < 7 * 24 * 3600:
+                        continue
+                except ValueError:
+                    pass
+            due.append(game)
+            if len(due) >= max(1, min(int(limit), 50)):
+                break
+
+        identified = 0
+        for game in due:
+            result = self.refresh_library_metadata(
+                str(game.library_id or "default"), str(game.id), publish=False)
+            identified += bool(result.get("ok"))
+        if due:
+            games, _at, error = self._library_cache
+            if games is not None:
+                self._publish_library(games, error,
+                                      partial=getattr(self, "_library_partial", False))
+        return {"processed": len(due), "identified": identified,
+                "message": f"identified {identified} of {len(due)} games"}
+
+    def correct_library_platform(self, library_id: str, item_id: str,
+                                 platform_slug: str) -> dict:
+        game = self._find_library_game(library_id, item_id)
+        if game is None:
+            return {"ok": False, "error": "That game is no longer in the loaded library."}
+        selected = resolve(platform_slug) if platform_slug else None
+        if platform_slug and selected is None:
+            return {"ok": False, "error": f"Unknown platform: {platform_slug!r}"}
+        library_id = str(game.library_id or "default")
+        self.store.set_library_metadata(library_id, str(game.id), {
+            "platform_slug": selected.slug if selected else "",
+            "platform_manual": bool(selected),
+        })
+        games, _at, error = self._library_cache
+        if games is not None:
+            self._publish_library(games, error,
+                                  partial=getattr(self, "_library_partial", False))
+        return {"ok": True, "platform": selected.slug if selected else "",
+                "name": selected.name if selected else ""}
 
     def frontend_rows(self, platform: str = "", library_id: str = "") -> list[dict]:
         """Export the full cached library with filenames supplied by its backend."""
@@ -22380,6 +22561,26 @@ def make_handler(service: ROMarr):
                 except ValueError as exc:
                     return self._json(400, {"error": str(exc)})
                 return self._json(200, meta)
+            if route.path == "/api/v1/library/metadata/refresh":
+                item_id = str(body.get("item_id") or "")
+                if not item_id:
+                    return self._json(400, {"error": "item_id is required"})
+                result = service.refresh_library_metadata(
+                    str(body.get("library_id") or ""), item_id)
+                return self._json(200 if result.get("ok") else 400, result)
+            if route.path == "/api/v1/library/metadata/enrich":
+                return self._json(202, {
+                    "ok": True,
+                    "detail": service.start_metadata_enrichment(force=True),
+                })
+            if route.path == "/api/v1/library/metadata/correct":
+                item_id = str(body.get("item_id") or "")
+                if not item_id:
+                    return self._json(400, {"error": "item_id is required"})
+                result = service.correct_library_platform(
+                    str(body.get("library_id") or ""), item_id,
+                    str(body.get("platform_slug") or ""))
+                return self._json(200 if result.get("ok") else 400, result)
             if route.path == "/api/v1/importlist/reconnect":
                 result = service.reconnect_import_list(str(body.get("id") or ""), body.get("credential"))
                 return self._json(200 if result.get("ok") else 400, result)

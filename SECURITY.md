@@ -61,7 +61,7 @@ install; the only way off is explicit.
   before it serves a request, leaving no unclaimed window. This is what a
   container template should do.
 - Passwords are hashed with scrypt (N=2^14, r=8, p=1), never stored plaintext.
-- Browsers hold a signed `HttpOnly`, `SameSite=Strict`, `Path=/` cookie.
+- Browsers hold a signed `HttpOnly`, `Path=/` cookie. Password sign-in uses `SameSite=Strict`. Redirect sign-in uses `SameSite=Lax`.
   Signing uses an independent persisted key and revocation epoch. Sessions
   expire after eight hours (OIDC at most one hour), and password or identity
   policy changes invalidate them. Settings supports explicit session revocation.
@@ -96,7 +96,7 @@ Constant public assets (`/favicon.ico`, `/favicon.svg`, `/manifest.webmanifest`,
 `/service-worker.js`, `/app-icon-192.png`, `/app-icon-512.png`) contain no user
 data. The service worker does not intercept requests or cache responses.
 
-Exactly fifteen routes answer without a credential, apart from constant static assets (this count is
+Exactly eighteen routes answer without a credential, apart from constant static assets (this count is
 asserted against the code, not maintained by hand):
 
 | Route | Why |

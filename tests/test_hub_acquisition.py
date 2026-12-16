@@ -10,8 +10,7 @@ import json
 from http.server import ThreadingHTTPServer
 from pathlib import Path
 from threading import Thread
-from urllib.error import HTTPError
-from urllib.request import Request, urlopen
+import requests
 
 import pytest
 
@@ -70,17 +69,17 @@ def test_client_api_prevents_duplicate_hub_setup_and_allows_edits(tmp_path, monk
     url = f"http://127.0.0.1:{server.server_address[1]}/api/v1/downloadclient"
 
     def call(body=None):
-        request = Request(url, headers={"X-Api-Key": "testkey", "Content-Type": "application/json"},
-                          data=json.dumps(body).encode() if body is not None else None)
-        with urlopen(request, timeout=5) as response:
-            return json.load(response)
+        response = requests.request("POST" if body is not None else "GET", url,
+                                    headers={"X-Api-Key": "testkey"}, json=body, timeout=5)
+        response.raise_for_status()
+        return response.json()
 
     try:
         first = call({"type": "hub", "save_path": str(tmp_path / "first")})
-        with pytest.raises(HTTPError) as duplicate:
+        with pytest.raises(requests.HTTPError) as duplicate:
             call({"type": "HUB", "save_path": str(tmp_path / "second")})
-        assert duplicate.value.code == 409
-        duplicate.value.close()
+        assert duplicate.value.response.status_code == 409
+        duplicate.value.response.close()
         revised_path = str(tmp_path / "moved")
         updated = call({**first, "save_path": revised_path})
         assert updated["id"] == first["id"]
@@ -407,7 +406,10 @@ importer = "shop:Import"
 [permissions]
 network_from_env = true
 """)
-    (tmp_path / "shop.py").write_text("""
+    monkeypatch.setattr(hub, "HOME", tmp_path)
+    plugin_dir = tmp_path / "plugins" / manifest.slug
+    plugin_dir.mkdir(parents=True)
+    (plugin_dir / "shop.py").write_text("""
 from rom_hub_sdk import FetchFile, FetchPlan, ImportProvider
 
 class Import(ImportProvider):
@@ -417,7 +419,7 @@ class Import(ImportProvider):
         ])
 """, encoding="utf-8")
 
-    plugin = SimpleNamespace(path=tmp_path, manifest=manifest, slug=manifest.slug,
+    plugin = SimpleNamespace(path=plugin_dir, manifest=manifest, slug=manifest.slug,
                              config={"shop": shop}, enabled=True)
     monkeypatch.setattr(registry, "Registry", lambda _: SimpleNamespace(get=lambda _: plugin))
     monkeypatch.setattr(hub, "_plugin_secrets", lambda _: {})

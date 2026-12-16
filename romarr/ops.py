@@ -221,6 +221,8 @@ class RateLimiter:
     @staticmethod
     def category_for(path: str) -> str:
         path = str(path or "")
+        if path.startswith("/api/v1/integration/"):
+            return "integration"
         if path.startswith("/api/v1/manualimport/upload/"):
             return "upload"
         if "/login" in path:
