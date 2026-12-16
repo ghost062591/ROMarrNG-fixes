@@ -7,6 +7,7 @@
 - Compare local game hashes and settings with a shared game-night invite. The check does not launch the game.
 - Run `python -m romarr.playset --help` from the source directory. See the [command examples](https://github.com/snapetech-org/ROMarrNG/blob/v0.16.0/release-notes/2026-12-16-playset.md).
 - Chocolatey packaging now verifies the Windows assets for the selected release.
+- Both container images now use semver 7.8.6 in Igir to address excessive processing time when parsing version ranges (GHSA-rfgr-cjwv-66j6).
 
 ## [0.15.1] - 2026-12-15
 
