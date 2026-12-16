@@ -45,6 +45,7 @@ public class PluginsTest {
   pack.setConnectTimeout(10000); pack.setReadTimeout(600000);
   pack.setRequestProperty("Content-Type", "application/json");
   pack.setRequestProperty("Cookie", cookie);
+  pack.setRequestProperty("Origin", base);
   try (OutputStream out = pack.getOutputStream()) { out.write("{}".getBytes(StandardCharsets.UTF_8)); }
   int status = pack.getResponseCode();
   String body = readAll(status < 400 ? pack.getInputStream() : pack.getErrorStream());
