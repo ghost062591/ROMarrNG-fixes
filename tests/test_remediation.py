@@ -198,7 +198,7 @@ def test_interrupted_import_leaves_no_final_and_retry_succeeds(tmp_path):
     source = tmp_path/"game.sfc"; source.write_bytes(b"complete")
     library = tmp_path/"library"
     def partial_copy(self, name, destination):
-        destination.write(b"partial")
+        destination.write_bytes(b"partial")
         raise OSError("simulated copy failure")
     with patch.object(_PathSource, "copy", partial_copy):
         assert not import_rom(source, resolve("snes"), library)[0].ok
@@ -278,7 +278,7 @@ def test_scheduled_and_manual_jobs_are_serialized():
         release.wait(2)
         with lock: state["active"] -= 1
     job = s.add("probe","probe",lambda:1,work)
-    t = threading.Thread(target=s._run,args=(job,)); t.start(); assert entered.wait(1)
+    t = threading.Thread(target=s._run_scheduled,args=(job,)); t.start(); assert entered.wait(1)
     t2 = threading.Thread(target=s.run_now,args=("probe",)); t2.start()
     deadline = time.monotonic()+1
     while state["peak"] < 2 and time.monotonic() < deadline:

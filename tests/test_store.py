@@ -1,4 +1,3 @@
-import pytest
 import json
 import os
 import threading
@@ -6,7 +5,7 @@ from concurrent.futures import ThreadPoolExecutor
 
 import pytest
 
-from romarr.store import DEFAULT_SETTINGS, Event, Store, validate_dat_catalog_platforms
+from romarr.store import DEFAULT_SETTINGS, Event, SeerrRequest, Store, validate_dat_catalog_platforms
 
 
 def test_history_and_settings_survive_a_restart(tmp_path):
@@ -557,9 +556,11 @@ def test_a_state_file_that_cannot_be_read_stops_the_service(tmp_path,
 def test_invalid_utf8_state_fails_closed(tmp_path):
     from romarr.store import StateUnreadable
     path = tmp_path / "romarr.json"
-    path.write_text("{ this is not json", encoding="utf-8")
-    s = Store(path)
-    assert s.settings["min_seeders"] == DEFAULT_SETTINGS["min_seeders"]
+    path.write_bytes(b'{"settings":{"name":"\xff"}}')
+    original = path.read_bytes()
+    with pytest.raises(StateUnreadable):
+        Store(path)
+    assert path.read_bytes() == original
 
 
 # -- Part 2 DAT catalog provenance configuration ---------------------------

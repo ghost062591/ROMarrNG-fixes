@@ -32,6 +32,8 @@ import threading
 
 from .durable import write_json
 from .settings_security import validate_settings, preserve_masked
+from .state_crypto import StateCryptoError
+from .durable import DurabilityError
 from dataclasses import asdict, dataclass, field, fields as dataclass_fields, is_dataclass
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -699,17 +701,6 @@ class Store:
             from .state_db import from_env
             database = from_env(env)
         self.database = database
-        metadata_path = self.path.with_name(self.path.stem + "-metadata.sqlite3")
-        metadata_path.parent.mkdir(parents=True, exist_ok=True)
-        self._metadata_db = sqlite3.connect(
-            metadata_path, timeout=10, check_same_thread=False
-        )
-        self._metadata_db.execute("PRAGMA synchronous=FULL")
-        self._metadata_db.execute(
-            "CREATE TABLE IF NOT EXISTS library_metadata "
-            "(key TEXT PRIMARY KEY, payload TEXT NOT NULL)"
-        )
-        self._metadata_db.commit()
         # Deep, not shallow. DEFAULT_SETTINGS holds mutable lists
         # (download_clients, indexers, preferred_regions); a shallow copy hands
         # every Store the *same* list objects, so appending a client in one
@@ -723,6 +714,22 @@ class Store:
         self.operation_results: dict[str, dict] = {}
         self._switch_compression: dict[str, SwitchCompressionJob] = {}
         self.load()
+        self._saved_settings = copy.deepcopy(self.settings)
+        self.metadata_path = self.path.with_name(self.path.stem + "-metadata.sqlite3")
+        self.metadata_path.parent.mkdir(parents=True, exist_ok=True)
+        self._metadata_db = sqlite3.connect(
+            self.metadata_path, timeout=10, check_same_thread=False
+        )
+        self._metadata_db.execute("PRAGMA synchronous=FULL")
+        self._metadata_db.execute(
+            "CREATE TABLE IF NOT EXISTS library_metadata "
+            "(key TEXT PRIMARY KEY, payload TEXT NOT NULL)"
+        )
+        self._metadata_db.commit()
+        legacy = self.settings.get("library_metadata")
+        if isinstance(legacy, dict) and self.restore_library_metadata(legacy) == len(legacy):
+            self.settings.pop("library_metadata")
+            self.save()
 
     # -- persistence -------------------------------------------------------
 
@@ -786,12 +793,15 @@ class Store:
                     os.fsync(out.fileno())
             os.replace(tmp, self.path)
             tmp = None
-            if sync:
-                dir_fd = os.open(self.path.parent, os.O_RDONLY | os.O_DIRECTORY)
+            if sync and os.name == "posix":
                 try:
-                    os.fsync(dir_fd)
-                finally:
-                    os.close(dir_fd)
+                    dir_fd = os.open(self.path.parent, os.O_RDONLY | os.O_DIRECTORY)
+                    try:
+                        os.fsync(dir_fd)
+                    finally:
+                        os.close(dir_fd)
+                except OSError as exc:
+                    raise DurabilityError("state published but directory sync failed") from exc
         finally:
             if tmp is not None:
                 try:
@@ -932,7 +942,7 @@ class Store:
                     if isinstance(key, str) and isinstance(value, dict)
                 }
 
-    def save(self, *, raise_on_error: bool = False) -> None:
+    def save(self, *, raise_on_error: bool = True) -> None:
         """Write a snapshot atomically while holding the Store lock."""
         with self._lock:
             payload = {
@@ -947,8 +957,13 @@ class Store:
             try:
                 document = (json.dumps(self.state_crypto.seal(json.dumps(payload, indent=1)))
                             if self.state_crypto is not None else payload)
-                self._write_state(document, sync=self.state_crypto is not None)
+                self._write_state(document, sync=True)
+                self._saved_settings = copy.deepcopy(self.settings)
+            except DurabilityError:
+                self._saved_settings = copy.deepcopy(self.settings)
+                raise
             except OSError as err:
+                self.settings = copy.deepcopy(self._saved_settings)
                 log.warning("Could not write ROMarr state (%s)", type(err).__name__)
                 if raise_on_error:
                     raise
@@ -961,6 +976,8 @@ class Store:
             self.settings = copy.deepcopy(settings)
             try:
                 self.save(raise_on_error=True)
+            except DurabilityError:
+                raise
             except (OSError, StateCryptoError):
                 self.settings = previous
                 raise

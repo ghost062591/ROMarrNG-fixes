@@ -380,6 +380,26 @@ def safe_members(archive: zipfile.ZipFile, root: Path) -> list[str]:
     return keep
 
 
+class _BudgetReader:
+    """Charge streamed verification to both the member and the source."""
+
+    def __init__(self, stream, budget):
+        self.stream = stream
+        self.budget = budget
+        self.remaining = budget.member
+
+    def read(self, size=-1):
+        if time.monotonic() > self.budget.deadline:
+            raise OSError("verification exceeded its time budget")
+        maximum = min(self.remaining, self.budget.remaining) + 1
+        data = self.stream.read(min(size, maximum) if size >= 0 else maximum)
+        self.remaining -= len(data)
+        self.budget.remaining -= len(data)
+        if self.remaining < 0 or self.budget.remaining < 0:
+            raise OSError("verification exceeded its byte budget")
+        return data
+
+
 class _Source:
     """Where the files of a finished download are, and how to get at them.
 
@@ -433,6 +453,10 @@ class _Source:
         data = self.read(name)
         return None if data is None else hash_bytes(data, suffix=suffix)
 
+    def hashes(self, name):
+        """Verify a member using its own file extension."""
+        return self.hash(name, Path(name).suffix)
+
     def hash_variants(self, name: str, suffix: str = "") -> tuple[dict, ...]:
         """Return all DAT hash variants (e.g. headerless + headered) in one pass."""
         h = self.hash(name, suffix)
@@ -445,6 +469,8 @@ class _ZipSource(_Source):
         self.prefer_hardlinks = False
         self.last_transfer = ("copy", "")
         self.transfers = {}
+        self.budget = Budget()
+        self.verification_budget = Budget()
         self._archive = None
         self._sessions = 0
 
@@ -494,23 +520,25 @@ class _ZipSource(_Source):
             return [n for n in archive.namelist() if not n.endswith("/")]
 
     def read(self, name):
-        with self._reader() as archive:
-            return archive.read(name)
+        out = io.BytesIO()
+        with self._reader() as archive, archive.open(name) as src:
+            self.verification_budget.copy(src, out, maximum=limit("ROMARR_MAX_METADATA_BYTES", 1 << 20))
+        return out.getvalue()
 
     def copy(self, name, destination):
         with self._reader() as archive, archive.open(name) as src, \
                 open(destination, "wb") as dst:
-            shutil.copyfileobj(src, dst)
+            self.budget.copy(src, dst)
 
     def hash(self, name, suffix=""):
         """Hash one member as it decompresses, a chunk at a time."""
         with self._reader() as archive, archive.open(name) as src:
-            return hash_stream(src, suffix=suffix)
+            return hash_stream(_BudgetReader(src, self.verification_budget), suffix=suffix)
 
     def hash_variants(self, name, suffix=""):
         """Hash one member into all DAT variants in a single streaming read."""
         with self._reader() as archive, archive.open(name) as src:
-            return cartridge_hashes(src, suffix)
+            return cartridge_hashes(_BudgetReader(src, self.verification_budget), suffix)
 
 
 #: bsdtar treats every member argument as a shell-style glob: `[` opens a
@@ -632,7 +660,7 @@ class _BsdtarSource(_Source):
             guard.start()
             exited_after_eof = False
             try:
-                hashes = cartridge_hashes(_Progress(), suffix)
+                hashes = cartridge_hashes(_BudgetReader(_Progress(), self.verification_budget), suffix)
                 try:
                     # EOF only means stdout closed. Keep the child bounded too:
                     # a broken helper can close stdout and then hang forever.
@@ -813,6 +841,7 @@ class _PathSource(_Source):
     def __init__(self, path: Path, member_paths: list[Path] | None = None):
         self.path = path
         self.member_paths = member_paths
+        self.verification_budget = Budget()
         self.prefer_hardlinks = False
         self.last_transfer = ("copy", "")
         self.transfers = {}
@@ -828,7 +857,7 @@ class _PathSource(_Source):
 
     def read(self, name):
         out = io.BytesIO()
-        with source_file(self._path(name)) as source:
+        with source_file(self.path if self.path.is_file() else self.path / name) as source:
             self.verification_budget.copy(source, out, maximum=limit("ROMARR_MAX_METADATA_BYTES", 1 << 20))
         return out.getvalue()
 
@@ -840,18 +869,18 @@ class _PathSource(_Source):
         """Hash the file a chunk at a time; None if it can't be opened."""
         target = self.path if self.path.is_file() else self.path / name
         try:
-            with open(target, "rb") as handle:
-                return hash_stream(handle, suffix=suffix)
-        except OSError:
+            with source_file(target) as stream:
+                return hash_stream(_BudgetReader(stream, self.verification_budget), suffix=suffix)
+        except FileNotFoundError:
             return None
 
     def hash_variants(self, name, suffix=""):
         """Hash the file into all DAT variants in one read; () if unreadable."""
         target = self.path if self.path.is_file() else self.path / name
         try:
-            with open(target, "rb") as handle:
-                return cartridge_hashes(handle, suffix)
-        except OSError:
+            with source_file(target) as stream:
+                return cartridge_hashes(_BudgetReader(stream, self.verification_budget), suffix)
+        except FileNotFoundError:
             return ()
 
     def copy(self, name, destination):

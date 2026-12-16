@@ -2596,7 +2596,7 @@ class DebridClient:
                     json.dump(entries, handle)
                 tmp.replace(path)
                 return True
-            except (OSError, ValueError) as err:
+            except OSError as err:
                 log.warning("could not record the %s item id: %s", self.name, type(err).__name__)
                 return False
             finally:
@@ -3064,6 +3064,10 @@ class DebridClient:
                         seen_names.add(norm_known)
                         resolved_names[link_key] = known_dest.name
                         continue
+                ok = False
+                continue
+            parts = str(filename or "").replace("\\", "/").split("/")
+            if ".." in parts or parts[-1].strip() in (".", ".."):
                 ok = False
                 continue
             safe_name = os.path.basename(str(filename or "").replace("\\", "/")).strip() or "download.bin"
@@ -4551,11 +4555,11 @@ class _LedgerClient:
     def _read(self) -> list[dict]:
         try:
             rows = json.loads(self._ledger_path().read_text(encoding="utf-8"))
-        except (OSError, ValueError):
+        except FileNotFoundError:
             return []
-        if not isinstance(rows, list):
-            return []
-        return [r for r in rows if isinstance(r, dict)]
+        if not isinstance(rows, list) or any(not isinstance(row, dict) for row in rows):
+            raise ValueError("invalid download ledger; preserve and repair it")
+        return rows
 
     def _write(self, rows: list[dict]) -> bool:
         """Replace the ledger atomically. False (and a warning) if it failed."""
@@ -4852,7 +4856,14 @@ class SiteDownloader(_LedgerClient):
                 if self.protocol == "browser":
                     saved = self._browser_fetch(url, target)
                 else:
-                    saved = self._direct_fetch(url, target)
+                    target.mkdir(parents=True, exist_ok=True)
+                    job_dir = Path(tempfile.mkdtemp(prefix="site-", dir=target))
+                    try:
+                        saved = self._direct_fetch(url, job_dir)
+                    except Exception:
+                        with suppress(OSError):
+                            job_dir.rmdir()
+                        raise
         except Exception as err:
             row.update(state="failed", detail=f"{type(err).__name__}: {err}")
             log.warning("site download failed: %s", err)
