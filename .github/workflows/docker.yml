@@ -189,12 +189,14 @@ jobs:
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
+      - name: Resolve this fork's image name
+        id: image
+        run: echo "name=ghcr.io/${GITHUB_REPOSITORY,,}" >> "$GITHUB_OUTPUT"
+
       - id: meta
         uses: docker/metadata-action@dc802804100637a589fabce1cb79ff13a1411302 # v6.2.0
         with:
-          # Lowercase literal: GHCR rejects uppercase, and the repository owner
-          # is spelled with capitals.
-          images: ghcr.io/snapetech-org/romarrng
+          images: ${{ steps.image.outputs.name }}
           flavor: |
             latest=false
           # These are passed to the build as `labels:` below, which means they
@@ -293,9 +295,6 @@ jobs:
         env:
           SOURCE_COMMITTED_AT: ${{ steps.source.outputs.committed_at }}
           EXPECTED_BUILD_TYPE: ${{ startsWith(github.ref, 'refs/tags/') && 'release' || 'development' }}
-          EXPECTED_SOURCE_REF: ${{ github.ref }}
-          EXPECTED_SOURCE_REVISION: ${{ github.sha }}
-          EXPECTED_SOURCE_REPOSITORY: ${{ github.repository }}
         run: |
           set -e
           mkdir -p "$RUNNER_TEMP/romarr-config" "$RUNNER_TEMP/romarr-roms" \
@@ -338,9 +337,9 @@ jobs:
           docker exec smoke python -c "import requests, rom_hub; from rom_hub.ia_session import archive_transport; from rom_hub.sandbox import install; install()" \
             || { echo "a dependency did not install"; exit 1; }
           docker exec -e EXPECTED_BUILD_TYPE="$EXPECTED_BUILD_TYPE" \
-             -e EXPECTED_SOURCE_REF="$EXPECTED_SOURCE_REF" \
-             -e EXPECTED_SOURCE_REVISION="$EXPECTED_SOURCE_REVISION" \
-             -e EXPECTED_SOURCE_REPOSITORY="$EXPECTED_SOURCE_REPOSITORY" \
+             -e EXPECTED_SOURCE_REF="$GITHUB_REF" \
+             -e EXPECTED_SOURCE_REVISION="$GITHUB_SHA" \
+             -e EXPECTED_SOURCE_REPOSITORY="$GITHUB_REPOSITORY" \
              -e EXPECTED_SOURCE_COMMITTED_AT="$SOURCE_COMMITTED_AT" \
              smoke python -c 'import os; from romarr.build_info import get_build_info; from romarr.version import VERSION; b=get_build_info(VERSION); assert b["type"] == os.environ["EXPECTED_BUILD_TYPE"] and b["source_ref"] == os.environ["EXPECTED_SOURCE_REF"] and b["source_revision"] == os.environ["EXPECTED_SOURCE_REVISION"] and b["source_repository"] == os.environ["EXPECTED_SOURCE_REPOSITORY"] and b["source_committed_at"] == os.environ["EXPECTED_SOURCE_COMMITTED_AT"]; print(b)' \
             || { echo "build identity is missing or inconsistent"; exit 1; }
@@ -465,7 +464,7 @@ jobs:
           DIGEST: ${{ steps.push.outputs.digest }}
         run: |
           set -eu
-          ref="ghcr.io/snapetech-org/romarrng@${DIGEST}"
+          ref="${{ steps.image.outputs.name }}@${DIGEST}"
           cosign sign --yes "$ref"
           cosign verify "$ref" \
             --certificate-identity "https://github.com/${GITHUB_WORKFLOW_REF}" \
@@ -476,7 +475,7 @@ jobs:
         continue-on-error: ${{ !startsWith(github.ref, 'refs/tags/') }}
         uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
         with:
-          subject-name: ghcr.io/snapetech-org/romarrng
+          subject-name: ${{ steps.image.outputs.name }}
           subject-digest: ${{ steps.push.outputs.digest }}
           push-to-registry: true
 
@@ -570,9 +569,6 @@ jobs:
         env:
           SOURCE_COMMITTED_AT: ${{ steps.source.outputs.committed_at }}
           EXPECTED_BUILD_TYPE: ${{ startsWith(github.ref, 'refs/tags/') && 'release' || 'development' }}
-          EXPECTED_SOURCE_REF: ${{ github.ref }}
-          EXPECTED_SOURCE_REVISION: ${{ github.sha }}
-          EXPECTED_SOURCE_REPOSITORY: ${{ github.repository }}
         run: |
           set -euo pipefail
           refs=()
@@ -587,9 +583,9 @@ jobs:
           done
           docker exec smoke python -c "import playwright, rom_hub; from rom_hub.ia_session import archive_transport; from playwright.sync_api import sync_playwright"
           docker exec -e EXPECTED_BUILD_TYPE="$EXPECTED_BUILD_TYPE" \
-             -e EXPECTED_SOURCE_REF="$EXPECTED_SOURCE_REF" \
-             -e EXPECTED_SOURCE_REVISION="$EXPECTED_SOURCE_REVISION" \
-             -e EXPECTED_SOURCE_REPOSITORY="$EXPECTED_SOURCE_REPOSITORY" \
+             -e EXPECTED_SOURCE_REF="$GITHUB_REF" \
+             -e EXPECTED_SOURCE_REVISION="$GITHUB_SHA" \
+             -e EXPECTED_SOURCE_REPOSITORY="$GITHUB_REPOSITORY" \
              -e EXPECTED_SOURCE_COMMITTED_AT="$SOURCE_COMMITTED_AT" \
              smoke python -c 'import os; from romarr.build_info import get_build_info; from romarr.version import VERSION; b=get_build_info(VERSION); assert b["type"] == os.environ["EXPECTED_BUILD_TYPE"] and b["source_ref"] == os.environ["EXPECTED_SOURCE_REF"] and b["source_revision"] == os.environ["EXPECTED_SOURCE_REVISION"] and b["source_repository"] == os.environ["EXPECTED_SOURCE_REPOSITORY"] and b["source_committed_at"] == os.environ["EXPECTED_SOURCE_COMMITTED_AT"]; print(b)'
           docker exec smoke sh -c 'command -v bsdtar >/dev/null && command -v git >/dev/null'
@@ -640,7 +636,7 @@ jobs:
           DIGEST: ${{ steps.push.outputs.digest }}
         run: |
           set -eu
-          ref="ghcr.io/snapetech-org/romarrng@${DIGEST}"
+          ref="${{ steps.image.outputs.name }}@${DIGEST}"
           cosign sign --yes "$ref"
           cosign verify "$ref" \
             --certificate-identity "https://github.com/${GITHUB_WORKFLOW_REF}" \
@@ -651,7 +647,7 @@ jobs:
         continue-on-error: ${{ !startsWith(github.ref, 'refs/tags/') }}
         uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
         with:
-          subject-name: ghcr.io/snapetech-org/romarrng
+          subject-name: ${{ steps.image.outputs.name }}
           subject-digest: ${{ steps.push.outputs.digest }}
           push-to-registry: true
 

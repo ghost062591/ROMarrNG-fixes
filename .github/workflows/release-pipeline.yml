@@ -144,8 +144,10 @@ jobs:
           sha=$(git -C tagged rev-parse HEAD)
           deadline=$(( $(date +%s) + 3600 ))
           while :; do
-            run=$(gh api "repos/$GITHUB_REPOSITORY/actions/workflows/docker.yml/runs?head_sha=$sha&event=push&per_page=30" |
-              jq -c --arg tag "$TAG" '[.workflow_runs[] | select(.head_branch == $tag)] | sort_by(.created_at) | last // empty')
+            run=$(gh api "repos/$GITHUB_REPOSITORY/actions/workflows/docker.yml/runs?head_sha=$sha&event=release&per_page=100" |
+              jq -c --arg tag "$TAG" --arg sha "$sha" '[.workflow_runs[] |
+                select(.event == "release" and .head_sha == $sha and .head_branch == $tag)] |
+                max_by(.id) // empty')
             if [ -z "$run" ]; then
               if [ "$DRY_RUN" = true ]; then echo "::notice::No docker.yml run found for $TAG; continuing because this is a dry run."; exit 0; fi
               state="has not started"

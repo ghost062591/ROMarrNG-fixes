@@ -13,6 +13,23 @@ This is the ROMarrNG package status. A manifest or build workflow does not imply
 | Homebrew | `romarr` formula | Formula is prepared; publishing requires the ROMarrNG tap `snapetech-org/homebrew-romarrng` and `ROMARRNG_HOMEBREW_TAP_READY=true`. |
 | Flatpak / NAS / appliance packages | See [`packaging/`](../packaging/) | Manifests and build recipes are at varying maturity. No external catalog acceptance is claimed. |
 
+## NAS installation options
+
+Check the [NAS guide](NAS.md) and the assets attached to your release before installing. These files describe installation options and do not establish vendor approval.
+
+| Platform | Repository files |
+|---|---|
+| Synology | [SPK recipe and Container Manager template](../packaging/synology/) |
+| QNAP | [QPKG recipe and Container Station template](../packaging/qnap/) |
+| Asustor | [APK recipe and Portainer template](../packaging/asustor/) |
+| TerraMaster | [Compose template](../packaging/terramaster/) |
+| UGREEN | [Compose template](../packaging/ugreen/) |
+| openmediavault | [Compose template](../packaging/openmediavault/) |
+| ZimaOS and CasaOS | [App template](../packaging/casaos/) |
+| TrueNAS SCALE | [App configuration](../packaging/truenas/) |
+| Unraid | [Container template](../packaging/unraid/) |
+| Umbrel | [App files](../packaging/umbrel/) |
+
 ## Release checks
 
 The release pipeline renders package versions and checksums from the actual ROMarrNG release assets. Store publication jobs stay disabled until a ROMarrNG-owned listing is registered, the corresponding repository variables and secrets are configured, and the identity has been verified. Do not copy upstream IDs, signing keys, seller accounts, or repository targets into this fork.

@@ -707,3 +707,28 @@ def test_a_failed_draft_lookup_is_not_healthy(tmp_path, fake_msstore):
     done = run("store_health.sh", tmp_path=tmp_path, check=False, MSSTORE_SUBMISSION=COMMITTED, **fake_msstore)
     assert done.returncode != 0 and "open drafts were not checked" in done.stderr
     assert "Error while retrieving submission." in done.stderr
+
+
+@needs_bash
+@pytest.mark.skipif(not shutil.which("jq"), reason="requires jq")
+@pytest.mark.parametrize("conclusion", ["failure", "success"])
+def test_docker_wait_follows_only_the_matching_release(tmp_path, conclusion):
+    import json
+
+    script = next(block for block in run_blocks(jobs()["validate"]) if "docker.yml/runs?" in block)
+    release = dict(event="release", head_sha="abc", head_branch="v1.2.3", status="completed",
+                   conclusion=conclusion, html_url="https://example.org/expected", id=2)
+    other = dict(release, conclusion="success", html_url="https://example.org/other", id=3)
+    runs = [dict(other, id=1), release, dict(other, event="push"),
+            dict(other, head_branch="v1.2.4"), dict(other, head_sha="def")]
+    (tmp_path / "runs.json").write_text(json.dumps({"workflow_runs": runs}))
+    stubs = """
+git() { echo abc; }
+gh() { [[ "$2" == *'head_sha=abc&event=release&'* ]] && cat runs.json; }
+sleep() { exit 99; }
+"""
+    result = subprocess.run(["bash", "-c", stubs + script.removeprefix("|")], cwd=tmp_path, capture_output=True,
+                            text=True, timeout=5, env=dict(os.environ, TAG="v1.2.3",
+                            GITHUB_REPOSITORY="owner/repo", DRY_RUN="false"))
+    assert result.returncode == (0 if conclusion == "success" else 1)
+    assert "https://example.org/expected" in result.stdout

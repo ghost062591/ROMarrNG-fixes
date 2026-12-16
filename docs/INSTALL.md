@@ -64,7 +64,7 @@ docker run -d --name romarr \
   -p 6868:6868 \
   -e PUID=1000 -e PGID=1000 -e UMASK=002 -e TZ=Etc/UTC \
   -v /srv/romarr/config:/config \
-  ghcr.io/snapetech-org/romarrng:latest
+  ghcr.io/snapetech-org/romarrng:stable
 ```
 
 Open <http://localhost:6868> and set a password.

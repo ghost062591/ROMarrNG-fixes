@@ -23,7 +23,7 @@ import sys
 from time import sleep
 from urllib.error import HTTPError, URLError
 from urllib.request import Request, urlopen
-import xml.etree.ElementTree as ET
+from defusedxml import ElementTree as ET
 
 REPOSITORY = "snapetech-org/ROMarrNG"
 STATES = ("passed", "failed", "error", "skipped")
@@ -74,6 +74,10 @@ def api(path):
     while attempt < len(delays):
         delay = delays[attempt]
         try:
+            # Only the path varies under the fixed GitHub API origin above.
+            if request.type != "https" or request.host != "api.github.com":
+                raise ValueError("unexpected metadata origin")
+            # nosemgrep: python.lang.security.audit.dynamic-urllib-use-detected.dynamic-urllib-use-detected
             with urlopen(request, timeout=15) as response:
                 return json.load(response)
         except HTTPError as error:
@@ -221,7 +225,7 @@ def public_test_name(case, root, base):
     return "::".join(part for part in (path, class_name, name) if part)
 
 
-def collect(path, checkout=None, base=None):
+def collect(path, checkout=None, base=None, *, failures=None):
     """Reconcile declared JUnit totals with every serialized anonymous case."""
     if path.stat().st_size > 32 * 1024 * 1024:
         raise ValueError("oversized JUnit")
@@ -231,7 +235,8 @@ def collect(path, checkout=None, base=None):
         raise ValueError("invalid JUnit structure")
     counts = dict.fromkeys(STATES, 0)
     cases = []
-    failures = []
+    if failures is None:
+        failures = []
     for suite in suites:
         if suite.tag != "testsuite" or suite.find("testsuite") is not None:
             raise ValueError("invalid nested suite")
@@ -280,7 +285,8 @@ def run(args):
         command = [sys.executable, "-m", "pytest", *(["tests/"] if args.scope == "full" else STRUCTURAL),
                    "-q", "--junitxml=" + str(args.private / "junit.xml")]
         with (args.private / "pytest.log").open("wb") as output:
-            worker = subprocess.Popen(command, cwd=args.root, env=test_env(), stdout=output,
+            worker = subprocess.Popen(command, cwd=args.root, stdout=output,
+                                      env={**test_env(), "ROMARR_CI_COMPACT_FAILURES": "1"},
                                       stderr=subprocess.STDOUT, start_new_session=True)
             try:
                 result["exit"] = worker.wait(timeout=1200)
@@ -308,7 +314,10 @@ def finalize(args):
                 or (result["exit"] is not None and type(result["exit"]) is not int)):
             raise ValueError("invalid run status")
         summary.update({key: result[key] for key in ("environment", "test", "exit")})
-        counts, cases, failures = collect(args.private / "junit.xml", args.root, target["base"])
+        # Multiple failing subtests can share a JUnit case. Keep verified
+        # diagnostics even when totals disagree, but never pass that report.
+        counts, cases, _ = collect(args.private / "junit.xml", args.root, target["base"],
+                                   failures=failures)
         summary.update(counts=counts, collection="PASS")
         if summary["exit"] == 0 and (counts["failed"] or counts["error"]):
             summary["test"] = "FAIL"
@@ -379,7 +388,7 @@ def main():
         raise ValueError("raw output must remain outside public artifacts")
     if args.mode == "gate":
         raise SystemExit(0 if gate(args) else 1)
-    globals()[args.mode](args)
+    {"pin": pin, "run": run, "finalize": finalize}[args.mode](args)
 
 
 if __name__ == "__main__":

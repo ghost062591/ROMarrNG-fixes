@@ -82,3 +82,16 @@ def unmanaged_update_channel(monkeypatch):
     from romarr.app import ROMarr
 
     monkeypatch.setattr(ROMarr, "_installed_update_channel", lambda self: None)
+
+
+@pytest.hookimpl(tryfirst=True)
+def pytest_runtest_logreport(report):
+    """Bound failure text in CI's private JUnit file before pytest serializes it."""
+    import os
+
+    if report.failed and os.environ.get("ROMARR_CI_COMPACT_FAILURES") == "1":
+        # A single UI assertion can contain megabytes of generated HTML.
+        # Keep outcome, node ID and duration intact for the evidence gate.
+        detail = str(report.longrepr)
+        if len(detail) > 4096:
+            report.longrepr = detail[:4096] + " [truncated]"

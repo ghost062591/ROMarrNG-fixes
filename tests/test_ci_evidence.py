@@ -475,3 +475,13 @@ def test_a_quota_refusal_on_the_last_attempt_still_gets_an_anonymous_read(monkey
         ci.api("commits/refs/heads/main")
     assert refused.value.code == 403
     assert calls == ["Bearer t0ken", "Bearer t0ken", "Bearer t0ken", None]
+
+
+def test_failed_subtests_retain_diagnostics_but_cannot_pass(args, monkeypatch):
+    prepared(args, monkeypatch)
+    junit(args, '<testcase name="private"><failure/><failure/></testcase>', failures=2, tests=2)
+    ci.finalize(args)
+    summary = ci.read(args.public / "summary.json")
+    assert summary["collection"] == "FAIL"
+    assert summary["failed_cases"] == [{"id": 1, "test": None}]
+    assert not ci.gate(args)
