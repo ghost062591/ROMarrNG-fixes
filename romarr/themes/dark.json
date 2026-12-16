@@ -17,10 +17,10 @@
     "line-soft": "#1f2530",
     "fg": "#e8eaf0",
     "fg-2": "#b4bbca",
-    "dim": "#89909f",
+    "dim": "#9aa1b0",
     "ok": "#3ecf6d",
     "warn": "#f0a92c",
-    "bad": "#f4645f",
+    "bad": "#ff7771",
     "info": "#5aa2e8",
     "art": "#0b0d11",
     "accent": "#f2a33c"

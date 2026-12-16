@@ -191,19 +191,22 @@ def test_live_counts_update_parent_and_page_without_changing_selection():
     run_sidebar(counts + r'''
 let response={games:12345,missing:2,queued:7,games_on_disk:12000,games_catalogued:345};
 const j=async()=>response;
+const fmt=n=>Number(n).toLocaleString();
+const readInterfaceLanguage=()=>'en';
+const translateTemplate=(template,values)=>template.replace(/{(\w+)}/g,(_,key)=>values[key]);
 (async()=>{
   sidebarBindNav();go('status');
   await refreshCounts();
   const queueBadges=document.querySelectorAll('[data-ct="queued"]');
   assert.equal(queueBadges.length,2);
-  assert(queueBadges.every(b=>b.textContent===7));
+  assert(queueBadges.every(b=>b.textContent==='7'));
   assert.equal($('.navgroup[open]').dataset.group,'system');
   response={games:null,missing:null,queued:0};await refreshCounts();
   assert(queueBadges.every(b=>b.textContent===''));
   assert.equal($('[data-ct="games"]').textContent,'—');
   assert.equal($('[data-ct="missing"]').style.display,'none');
   response={games:99,missing:3,queued:11};await refreshCounts();
-  assert(queueBadges.every(b=>b.textContent===11 && b.style.display===''));
+  assert(queueBadges.every(b=>b.textContent==='11' && b.style.display===''));
   assert.equal($('[data-ct="missing"]').style.display,'');
   assert.equal($('.nav[aria-current="page"]').dataset.page,'status');
 })().catch(e=>{console.error(e);process.exitCode=1;});
@@ -236,7 +239,7 @@ def test_native_navigation_preserves_routes_in_requested_order():
     expected = {
         'Library': 'library add discover search soundtracks',
         'Wanted': 'missing lists calendar collections',
-        'Activity': 'queue history blocklist reports switch manualimport',
+        'Activity': 'queue history blocklist reports switch manualimport patches',
         'Hub': 'capabilities hub emulators portal handheld targets peers agents assistant ecosystem',
         'Settings': 'general themes media profiles indexers clients libraries cloud connections metadata setup',
         'System': 'status health stats update platforms tasks logs conversion',

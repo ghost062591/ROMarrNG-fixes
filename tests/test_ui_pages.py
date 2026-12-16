@@ -151,7 +151,8 @@ def test_rapid_hub_setup_clicks_open_one_existing_editor():
     harness = """
 const assert=require('node:assert/strict');
 const dialogs=[];
-let pageVersion=1;
+let pageVersion=1, SETTINGS={};
+const openModal=dialog=>document.body.append(dialog);
 const document={
   querySelector:()=>dialogs[0]||null,
   createElement:()=>({querySelector:()=>({})}),

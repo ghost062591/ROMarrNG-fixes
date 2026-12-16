@@ -236,7 +236,9 @@ a:hover{text-decoration:underline;text-underline-offset:2px}
   height:calc(100% + 8px);opacity:0;cursor:pointer;border:0;padding:0}
 
 /* ---- main ---- */
-#main-content{margin-inline-start:222px;min-height:100vh}
+.skip-link{position:fixed;inset-block-start:-8em;z-index:9999;background:var(--surface);color:var(--fg);padding:12px}
+.skip-link:focus{inset-block-start:0}
+#main{margin-inline-start:222px;min-height:100vh}
 #top{position:sticky;top:0;display:flex;align-items:center;gap:14px;
   padding:13px 26px;z-index:10;border-bottom:1px solid var(--line);
   background:color-mix(in srgb,var(--bg) 80%,transparent);
@@ -614,7 +616,7 @@ code{font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;
    column of blank clickable boxes. It gives up width instead. */
 @media(max-width:820px){
   #rail{width:168px}
-  #main-content{margin-inline-start:168px}
+  #main{margin-inline-start:168px}
   #brand{font-size:17px;padding:14px 13px 13px}
   .navhead{padding:5px 14px}
   .nav{width:calc(100% - 14px);padding:7px 9px;margin:1px 7px;font-size:13px;gap:6px}
@@ -630,7 +632,7 @@ code{font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;
 }
 @media(max-width:540px){
   #rail{width:138px}
-  #main-content{margin-inline-start:138px}
+  #main{margin-inline-start:138px}
   #brand{font-size:15px;padding:13px 10px 12px}
   .nav{width:calc(100% - 10px);padding:7px 8px;margin:1px 5px;font-size:12.5px}
   .thm-modes{flex-direction:column;gap:2px}
@@ -643,7 +645,7 @@ code{font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;
   #rail{width:min(282px,calc(100vw - 48px));transform:translateX(-105%);
     transition:transform var(--t);box-shadow:var(--shadow-3)}
   #rail.mobile-open{transform:translateX(0)}
-  #main-content{margin-inline-start:0}
+  #main{margin-inline-start:0}
   .nav-toggle{display:inline-flex}
   #nav-backdrop:not([hidden]){display:block}
   #top{flex-wrap:wrap;gap:8px;padding:10px 12px}
@@ -1651,6 +1653,11 @@ def _theme_control_html() -> str:
         f'{" checked" if idx == 0 else ""}></label>'
         for idx, (value, name) in enumerate(ACCENTS)
     )
+    language_options = '<option value="system" data-i18n-key="ui.use-browser-settings.02d22d3f39">Use browser settings</option>' + ''.join(
+        f'<option value="{code}" lang="{code}" dir="{item["direction"]}">{item["nativeName"]}</option>'
+        for code in UI_AVAILABLE_LOCALES
+        for item in (UI_LOCALE_OPTIONS[code],)
+    )
     return (
         '<div id="railfoot">'
         '<details id="appearance-details">'
@@ -1660,6 +1667,8 @@ def _theme_control_html() -> str:
         '<svg class="appearance-chevron" aria-hidden="true" viewBox="0 0 24 24">'
         '<polyline points="6 15 12 9 18 15"/></svg>'
         '</summary><div id="appearance-panel">'
+        '<label class="thm-lbl" for="interface-language" data-i18n-key="ui.interface-language.8027f432a7">Interface language</label>'
+        f'<select id="interface-language" style="width:100%;margin:0 0 10px;padding:7px 8px;background:var(--surface);color:var(--fg);border:1px solid var(--line);border-radius:7px">{language_options}</select>'
         '<div class="thm-lbl">Theme</div>'
         '<div class="thm-modes" role="group" aria-label="Colour mode">'
         '<button class="thm" type="button" data-theme-set="dark" '
@@ -1758,6 +1767,7 @@ NAV = [
         ('reports', 'Reports & Help', None),
         ('switch', 'Switch Updates & DLC', 'switch_gaps'),
         ('manualimport', 'Manual Import', None),
+        ('patches', 'Patches', None),
     ]),
     ('Hub', [
         ('capabilities', 'All Capabilities', None),
@@ -1861,10 +1871,11 @@ def _nav_html() -> str:
                         f'{escape(title)}</div>'
                     )
             badge = f'<b class="ct" data-ct="{count}"></b>' if count else ""
-            label_key = UI_SOURCE_TO_ID.get(label, label)
+            label_key = _ui_key('Library' if page == 'library' else label)
+            marker = f' data-i18n-key="{escape(label_key)}"' if label_key in UI_MESSAGES else ''
             out.append(
                 f'<a id="nav-{page}" class="nav" href="#{page}" data-page="{page}">'
-                f'<span class="lbl">{escape(label)}</span>{badge}</a>'
+                f'<span class="lbl"{marker}>{escape(label)}</span>{badge}</a>'
             )
         if subgroup_open:
             out.append('</div>')
@@ -1880,6 +1891,385 @@ for(const [key,message] of Object.entries(UI_MESSAGES)){
   UI_SOURCE_TO_KEY[message.source]=key;
 }
 const $=s=>document.querySelector(s);
+const INTERFACE_LANGUAGE_KEY='romarrng.interface-language';
+const INTERFACE_LANGUAGES=__INTERFACE_LANGUAGES__;
+let activeInterfaceLanguage=null;
+const browserInterfaceLanguage=()=>ROMarrI18n.resolveLocale(
+  navigator.languages&&navigator.languages.length?navigator.languages:[navigator.language],
+  UI_CATALOG,INTERFACE_LANGUAGES);
+const readInterfacePreference=()=>{
+  try{const value=localStorage.getItem(INTERFACE_LANGUAGE_KEY);
+    return value==='system'||!INTERFACE_LANGUAGES.includes(value)?'system':value;}
+  catch(_){return 'system';}
+};
+const readInterfaceLanguage=()=>{
+  if(INTERFACE_LANGUAGES.includes(activeInterfaceLanguage)) return activeInterfaceLanguage;
+  const preference=readInterfacePreference();
+  return preference==='system'?browserInterfaceLanguage():preference;
+};
+const stableLocalizationKey=source=>Object.hasOwn(UI_MESSAGES,source)?source:(UI_SOURCE_TO_KEY[source]||'');
+const hasLabel=source=>Boolean(stableLocalizationKey(source));
+const translationInfo=(source,language)=>ROMarrI18n.lookup(UI_CATALOG,source,language);
+const isTranslated=(source,language)=>translationInfo(source,language).translated;
+const translateLegacyLabel=(source,language)=>{
+  const value=UI_LABELS[source]?.[language];
+  return typeof value==='string'&&value?value:source;
+};
+const translateLabel=(source,language)=>{
+  const legacy=translateLegacyLabel(source,language);
+  return legacy!==source?legacy:ROMarrI18n.translate(UI_CATALOG,source,language);
+};
+const translateTemplate=(source,values,language=readInterfaceLanguage())=>
+  ROMarrI18n.formatMessage(translationInfo(source,language).value,values,language,
+    getRegionalLocale(),(nested,nestedValues)=>translateTemplate(nested,nestedValues,language));
+const DOWNLOAD_STATE_LABELS={queued:'Queued',grabbed:'Grabbed',imported:'Imported',
+  failed:'Failed','import-failed':'Import failed',cancelled:'Cancelled',
+  'scan-held':'Held for security review','scan-passed':'Screening passed',
+  quarantined:'Quarantined',
+  available:'Available',downloading:'Downloading',importing:'Importing',done:'Done',
+  pending:'Pending',running:'Running',paused:'Paused',ignored:'Ignored',
+  wanted:'Wanted',decompress:'Decompress',playing:'Playing',completed:'Completed',
+  shelved:'Shelved',verified:'Verified',bad:'Bad',unknown:'Unknown'};
+const interfaceMarkup=source=>'<span data-i18n-key="'+esc(stableLocalizationKey(source)||source)+'">'
+  +esc(translateLabel(source,readInterfaceLanguage()))+'</span>';
+const interfaceTemplateMarkup=(source,values)=>'<span data-i18n-template-key="'+esc(stableLocalizationKey(source)||source)
+  +'" data-i18n-values="'+esc(JSON.stringify(values))+'">'
+  +esc(translateTemplate(source,values))+'</span>';
+const interfaceTitleTemplate=(source,values)=>'title="'+esc(translateTemplate(source,values))
+  +'" data-i18n-title-template-key="'+esc(stableLocalizationKey(source)||source)+'" data-i18n-title-values="'
+  +esc(JSON.stringify(values))+'"';
+const sniffedMessageTemplate=value=>{
+  const source=String(value??'');
+  if(hasLabel(source))return {source,values:{}};
+  let match=source.match(/^Nintendo 64 magic, (.+)$/);
+  if(match)return {source:'Nintendo 64 magic, {order}',values:{order:match[1]}};
+  match=source.match(/^TMR SEGA signature at (0x[0-9a-f]+) \(Master System or Game Gear\)$/);
+  if(match)return {source:'TMR SEGA signature at {offset} (Master System or Game Gear)',values:{offset:match[1]}};
+  match=source.match(/^(CISO|RVZ|WIA|GCZ) compressed disc image \(GameCube or Wii\)$/);
+  if(match)return {source:'{format} compressed disc image (GameCube or Wii)',values:{format:match[1]}};
+  for(const [prefix,sourceKey] of [
+    ['Sega CD boot header at ','Sega CD boot header at {offset}'],
+    ['Saturn boot header at ','Saturn boot header at {offset}'],
+    ['Dreamcast boot header at ','Dreamcast boot header at {offset}'],
+  ]){
+    if(source.startsWith(prefix)&&/^0x[0-9a-f]+$/.test(source.slice(prefix.length)))
+      return {source:sourceKey,values:{offset:source.slice(prefix.length)}};
+  }
+  return null;
+};
+const manualDiagnosticTitle=value=>{
+  const source=String(value??''),hollow=source.match(/^(\d+) of (\d+) sampled regions are empty, including the start — the file has its full size \((\d+) MB\) and almost no content, which is what an interrupted download leaves behind$/s);
+  if(hollow)return interfaceTitleTemplate('ui.empty-of-sampled-sampled-regions-are.adfa41e739',
+    {empty:fmt(Number(hollow[1])),sampled:fmt(Number(hollow[2])),size:fmt(Number(hollow[3]))});
+  const parsed=sniffedMessageTemplate(source);
+  return parsed?interfaceTitleTemplate(parsed.source,parsed.values)
+    :'title="'+esc(source)+'" lang="und" dir="auto"';
+};
+const appMessageMarkup=value=>{
+  const source=String(value??'');
+  if(hasLabel(source)) return interfaceMarkup(source);
+  let match=source.match(/^(.+) — confirmed by the header$/s);
+  if(match){
+    const reason=sniffedMessageTemplate(match[1]);
+    if(reason)return interfaceTemplateMarkup('ui.reason-confirmed-by-the-header.28b2925292',{reason});
+  }
+  match=source.match(/^(.+) — chosen over (\d+) platforms sharing this extension$/s);
+  if(match){
+    const reason=sniffedMessageTemplate(match[1]);
+    if(reason)return interfaceTemplateMarkup('ui.reason-chosen-over-count-platforms-s.b80ce37980',
+      {reason,count:fmt(Number(match[2]))});
+  }
+  match=source.match(/^seeders: (\d+)$/);
+  if(match)return interfaceTemplateMarkup('ui.seeders-count.c31e318db5',{count:fmt(Number(match[1]))});
+  match=source.match(/^unknown platform: (.+)$/s);
+  if(match)return interfaceTemplateMarkup('ui.unknown-platform-platform.489002d02a',{platform:match[1]});
+  match=source.match(/^search failed: (.+)$/s);
+  if(match)return interfaceTemplateMarkup('ui.search-failed-error.b8182b49a5',{error:match[1]});
+  match=source.match(/^No usable release was found\. Checked results: (\d+)\.$/);
+  if(match)return interfaceTemplateMarkup('ui.no-usable-release-was-found-checked.eef9a1aaab',
+    {count:fmt(Number(match[1]))});
+  match=source.match(/^no usable release among (\d+) result\(s\)$/);
+  if(match)return interfaceTemplateMarkup('ui.no-usable-release-was-found-checked.eef9a1aaab',
+    {count:fmt(Number(match[1]))});
+  match=source.match(/^(.+) does not exist$/s);
+  if(match)return interfaceTemplateMarkup('ui.path-does-not-exist.5fac9594c5',{path:match[1]});
+  match=source.match(/^no (.+) ROM found; candidate count: (\d+)\.$/);
+  if(match)return interfaceTemplateMarkup('ui.no-platform-rom-found-candidate-coun.5e7e52a86f',
+    {platform:match[1],count:fmt(Number(match[2]))});
+  match=source.match(/^no (.+) ROM among (\d+) file\(s\)$/);
+  if(match)return interfaceTemplateMarkup('ui.no-platform-rom-found-candidate-coun.5e7e52a86f',
+    {platform:match[1],count:fmt(Number(match[2]))});
+  match=source.match(/^game import failed: (.+)$/s);
+  if(match)return interfaceTemplateMarkup('ui.game-import-failed-error.8386b9617a',{error:match[1]});
+  match=source.match(/^download path does not exist in this container: (.+)\. Mount the download client's completed directory at that exact path, or add a remote path mapping under Settings -> Media Management\.$/s);
+  if(match)return interfaceTemplateMarkup('ui.download-path-does-not-exist-in-this.112b0d17bf',
+    {path:match[1]});
+  match=source.match(/^(.+) is a (\.[^ ]+) archive and bsdtar is not installed, so its contents cannot be read\. Install libarchive-tools \(Debian\/Alpine\) or use the official ROMarr image, which ships it\.$/s);
+  if(match)return interfaceTemplateMarkup('ui.filename-is-a-extension-archive-and.140419113e',
+    {filename:match[1],extension:match[2]});
+  match=source.match(/^two files in this download are both called (.+) \((.+) and (.+)\); refusing to guess which one the game needs$/s);
+  if(match)return interfaceTemplateMarkup('ui.two-files-in-this-download-are-both.344d3762f0',
+    {name:match[1],first:match[2],second:match[3]});
+  match=source.match(/^in a folder named (['"])(.*)\1$/s);
+  if(match)return interfaceTemplateMarkup('ui.in-a-folder-named-folder.d46c20bd54',{folder:match[2]});
+  match=source.match(/^(\.[^ ]+) is unique to it$/);
+  if(match)return interfaceTemplateMarkup('ui.extension-is-unique-to-it.8c668c3c22',{extension:match[1]});
+  match=source.match(/^(\.[^ ]+) is used by (.+) -- confirm before importing$/s);
+  if(match)return interfaceTemplateMarkup('ui.extension-is-used-by-platforms-confi.7a1f227e3e',
+    {extension:match[1],platforms:match[2]});
+  match=source.match(/^(.+) is not a directory$/s);
+  if(match)return interfaceTemplateMarkup('ui.path-is-not-a-directory.26fe0ef3e3',{path:match[1]});
+  match=source.match(/^repository: (.+) is not an allowed source\. Allowed: (.+)\. Add it under Settings if you host your own forge\.$/s);
+  if(match)return interfaceTemplateMarkup('ui.repository-host-is-not-an-allowed-so.5a31078d00',
+    {host:match[1],allowed:match[2]});
+  match=source.match(/^(.+) is not an allowed source\. Allowed: (.+)\. Add it under Settings if you host your own forge\.$/);
+  if(match)return interfaceTemplateMarkup('ui.host-is-not-an-allowed-source-allowe.1727dfe88c',
+    {host:match[1],allowed:match[2]});
+  match=source.match(/^title does not match (['"])(.*)\1$/s);
+  if(match)return interfaceTemplateMarkup('ui.title-does-not-match-title.ca6044dd1f',{title:match[2]});
+  match=source.match(/^blocklisted: (.+)$/s);
+  if(match)return interfaceTemplateMarkup('ui.blocklisted-reason.b9150b07d2',{
+    reason:match[1]==='blocked by the operator'
+      ?{source:'blocked by the operator',values:{}}:match[1]});
+  match=source.match(/^release profile prefers (['"])(.*)\1$/s);
+  if(match)return interfaceTemplateMarkup('ui.release-profile-prefers-term.180cc22f98',{term:match[2]});
+  match=source.match(/^excluded by release profile \((['"])(.*)\1\)$/s);
+  if(match)return interfaceTemplateMarkup('ui.excluded-by-release-profile-term.37468ce4d2',{term:match[2]});
+  match=source.match(/^missing a required term \((['"])(.*)\1\)$/s);
+  if(match)return interfaceTemplateMarkup('ui.missing-a-required-term-term.73761d6be6',{term:match[2]});
+  match=source.match(/^looks like a hack, beta or repack \((.*)\)$/s);
+  if(match)return interfaceTemplateMarkup('ui.looks-like-a-hack-beta-or-repack-mar.810e638d6c',{marker:match[1]});
+  match=source.match(/^names another platform \((.+)\)$/);
+  if(match)return interfaceTemplateMarkup('ui.names-another-platform-platform.35058a3537',{platform:match[1]});
+  match=source.match(/^a PC release \((.+)\)$/);
+  if(match)return interfaceTemplateMarkup('ui.a-pc-release-marker.a4d0405064',{marker:match[1]});
+  match=source.match(/^trusted repacker \((.+)\)$/);
+  if(match)return interfaceTemplateMarkup('ui.trusted-repacker-name.bc8c3237ca',{name:match[1]});
+  match=source.match(/^a compilation, not a single game \((.+)\)$/);
+  if(match)return interfaceTemplateMarkup('ui.a-compilation-not-a-single-game-mark.a15bc468ef',{marker:match[1]});
+  match=source.match(/^a (.+) dump$/);
+  if(match&&match[1]==='Redump')return interfaceTemplateMarkup('ui.a-project-dump.90fa1e1349',{project:match[1]});
+  match=source.match(/^carries a (.+) ROM extension$/);
+  if(match)return interfaceTemplateMarkup('ui.carries-a-platform-rom-extension.f9cc7e449e',{platform:match[1]});
+  match=source.match(/^provider declares (.+)$/);
+  if(match)return interfaceTemplateMarkup('ui.provider-declares-platform.cd233110a9',{platform:match[1]});
+  match=source.match(/^names (.+)$/);
+  if(match)return interfaceTemplateMarkup('ui.names-platform.13dd488b08',{platform:match[1]});
+  match=source.match(/^region ranks lower \((.+)\)$/);
+  if(match)return interfaceTemplateMarkup('ui.region-ranks-lower-region.983968b588',{region:match[1]});
+  match=source.match(/^region (.+)$/);
+  if(match&&/^(?:usa|world|europe|japan|[a-z]{1,3})$/.test(match[1]))
+    return interfaceTemplateMarkup('ui.region-region.17e5cc0b09',{region:match[1]});
+  match=source.match(/^(.+) translation, kept as a variant$/);
+  if(match)return interfaceTemplateMarkup('ui.language-translation-kept-as-a-varia.a07ee0c96f',{language:match[1]});
+  match=source.match(/^(.+) translation used because no dump exists in your preferred regions$/);
+  if(match)return interfaceTemplateMarkup('ui.language-translation-used-because-no.aeb8345bd9',{language:match[1]});
+  match=source.match(/^(.+) translation preferred over (.+)$/);
+  if(match)return interfaceTemplateMarkup('ui.language-translation-preferred-over.af52539e78',{language:match[1],name:match[2]});
+  match=source.match(/^(.+) translation added to the set$/);
+  if(match)return interfaceTemplateMarkup('ui.language-translation-added-to-the-se.28bfcbdfa9',{language:match[1]});
+  return '<span lang="und" dir="auto">'+esc(source)+'</span>';
+};
+const searchReasonMarkup=value=>{
+  const source=String(value??''),scored=source.match(/^([+-])(\d+)\s+(.+)$/s);
+  const score=scored?'<span lang="und" dir="ltr">'+scored[1]+fmt(Number(scored[2]))+'</span> ':'';
+  const reason=scored?scored[3]:source;
+  return score+appMessageMarkup(reason);
+};
+const collectionReasonMarkup=value=>{
+  const source=String(value??'');
+  let match=source.match(/^region (.+) is (\d+) of (\d+) in your preference(; it is the parent dump)?$/);
+  if(match)return interfaceTemplateMarkup(
+    match[4]
+      ?'region {region} is {rank} of {count} in your preference; it is the parent dump'
+      :'region {region} is {rank} of {count} in your preference',
+    {region:match[1],rank:fmt(Number(match[2])),count:fmt(Number(match[3]))});
+  if(source==='no dump matched your preferred regions, so the set keeps this one rather than losing the game')
+    return interfaceMarkup(source);
+  if(source==='no dump matched your preferred regions, so the set keeps this one rather than losing the game; it is the parent dump')
+    return interfaceMarkup(source);
+  return appMessageMarkup(source);
+};
+const statusMarkup=value=>{
+  const raw=String(value??''),source=DOWNLOAD_STATE_LABELS[raw];
+  return source
+    ? interfaceMarkup(source)
+    : '<span lang="und" dir="auto">'+esc(raw)+'</span>';
+};
+const applyTranslatedLabel=(el,language)=>{
+  const source=el.dataset.i18nKey||el.dataset.i18n, translated=isTranslated(source,language);
+  if(!source||el.childElementCount)return;
+  el.textContent=translateLabel(source,language);
+  el.lang=translated?language:'en';
+  el.dir=translated&&ROMarrI18n.isRTL(language,UI_CATALOG)?'rtl':'ltr';
+};
+const applyTranslatedLabels=(root,language)=>{
+  const elements=[];
+  if(root.nodeType===Node.ELEMENT_NODE&&root.matches?.('[data-i18n],[data-i18n-key]'))elements.push(root);
+  if(root.querySelectorAll)elements.push(...root.querySelectorAll('[data-i18n],[data-i18n-key]'));
+  for(const el of elements)applyTranslatedLabel(el,language);
+};
+const applyTranslatedTemplates=(root,language)=>{
+  const elements=[];
+  if(root.nodeType===Node.ELEMENT_NODE&&root.matches?.('[data-i18n-template],[data-i18n-template-key]'))elements.push(root);
+  if(root.querySelectorAll)elements.push(...root.querySelectorAll('[data-i18n-template],[data-i18n-template-key]'));
+  for(const el of elements){
+    let values={};
+    try{values=JSON.parse(el.dataset.i18nValues||'{}')}catch(_){continue}
+    const source=el.dataset.i18nTemplateKey||el.dataset.i18nTemplate;
+    const translated=isTranslated(source,language);
+    el.textContent=translateTemplate(source,values,language);
+    el.lang=translated?language:'en';
+    el.dir=translated&&ROMarrI18n.isRTL(language,UI_CATALOG)?'rtl':'ltr';
+  }
+};
+const applyTranslatedAttribute=(el,source,attribute,language)=>{
+  const translated=isTranslated(source,language);
+  el.setAttribute(attribute,translateLabel(source,language));
+  el.lang=translated?language:'en';
+  el.dir=translated&&ROMarrI18n.isRTL(language,UI_CATALOG)?'rtl':'ltr';
+};
+const translatedTextSources=new WeakMap();
+const translatedAttributeSources=new WeakMap();
+const applyTranslatedTextNode=(node,language)=>{
+  const parent=node.parentElement;
+  if(!parent||parent.closest('script,style,textarea,input,select,[contenteditable="true"],[lang="und"],[data-i18n],[data-i18n-key]'))return;
+  const original=translatedTextSources.get(node)||node.data.trim().replace(/\s+/g,' ');
+  if(!hasLabel(original))return;
+  translatedTextSources.set(node,original);
+  const leading=node.data.match(/^\s*/)?.[0]||'',trailing=node.data.match(/\s*$/)?.[0]||'';
+  const value=leading+translateLabel(original,language)+trailing;
+  if(node.data!==value)node.data=value;
+  const translated=Boolean(isTranslated(original,language));
+  parent.lang=translated?language:'en';
+  parent.dir=translated&&ROMarrI18n.isRTL(language,UI_CATALOG)?'rtl':'ltr';
+};
+const applyTranslatedTextTree=(root,language)=>{
+  if(root.nodeType===Node.TEXT_NODE){applyTranslatedTextNode(root,language);return;}
+  const walker=document.createTreeWalker(root,NodeFilter.SHOW_TEXT);
+  while(walker.nextNode())applyTranslatedTextNode(walker.currentNode,language);
+};
+const keepPlaceholderLiteral=source=>/^(?:https?:\/\/|[a-z]+\.[a-z.]+\/|[A-Z0-9_-]{5,}$|[a-z0-9_-]+(?:,\s*[a-z0-9_-]+)+$)/i.test(source)
+  ||['Dave\'s RomM','K7RM-9TFQ','Phantasy Star IV','Super Mario World','Your Plugin','your-plugin','search, importer','snes, n64'].includes(source);
+const applyTranslatedAttributes=(root,language)=>{
+  const elements=[];
+  if(root.nodeType===Node.ELEMENT_NODE)elements.push(root);
+  if(root.querySelectorAll)elements.push(...root.querySelectorAll('[title],[aria-label],[placeholder],[data-i18n-title],[data-i18n-aria-label],[data-i18n-placeholder],[data-i18n-title-template],[data-i18n-title-template-key]'));
+  for(const el of elements){
+    for(const [attribute,marker] of [['title','data-i18n-title'],['aria-label','data-i18n-aria-label'],['placeholder','data-i18n-placeholder']]){
+      const template=el.getAttribute(marker+'-template-key')??el.getAttribute(marker+'-template');
+      if(template!==null){
+        let values={};
+        try{values=JSON.parse(el.getAttribute(marker+'-values')||'{}')}catch(_){continue}
+        el.setAttribute(attribute,translateTemplate(template,values,language));
+        const localized=Boolean(isTranslated(template,language));
+        el.lang=localized?language:'en';
+        el.dir=localized&&ROMarrI18n.isRTL(language,UI_CATALOG)?'rtl':'ltr';
+        continue;
+      }
+      const explicit=el.getAttribute(marker),current=el.getAttribute(attribute);
+      if(explicit===null&&current===null)continue;
+      if(explicit===null&&el.closest('[lang="und"]'))continue;
+      let source=explicit;
+      if(source===null){
+        if(attribute==='placeholder'&&keepPlaceholderLiteral(current))continue;
+        let tracked=translatedAttributeSources.get(el);
+        if(!tracked){tracked=new Map();translatedAttributeSources.set(el,tracked)}
+        source=tracked.get(attribute)||current;
+        tracked.set(attribute,source);
+      }
+      if(!hasLabel(source))continue;
+      const localized=Boolean(isTranslated(source,language));
+      el.setAttribute(attribute,translateLabel(source,language));
+      el.lang=localized?language:'en';
+      el.dir=localized&&ROMarrI18n.isRTL(language,UI_CATALOG)?'rtl':'ltr';
+    }
+  }
+};
+let interfaceTextObserver=null;
+const observeInterfaceText=()=>{
+  if(interfaceTextObserver||!document.body)return;
+  interfaceTextObserver=new MutationObserver(records=>{
+    for(const record of records){
+      if(record.type==='characterData')applyTranslatedTextNode(record.target,readInterfaceLanguage());
+      for(const node of record.addedNodes){
+        enhanceFormLabels(node);
+        applyTranslatedLabels(node,readInterfaceLanguage());
+        applyTranslatedTemplates(node,readInterfaceLanguage());
+        applyTranslatedTextTree(node,readInterfaceLanguage());
+        applyTranslatedAttributes(node,readInterfaceLanguage());
+      }
+    }
+  });
+  interfaceTextObserver.observe(document.body,{subtree:true,childList:true,characterData:true});
+};
+let generatedControlId=0;
+function enhanceFormLabels(root=document.body){
+  if(!root)return;
+  const labels=[];
+  if(root.nodeType===Node.ELEMENT_NODE&&root.matches('label:not([for])'))labels.push(root);
+  if(root.querySelectorAll)labels.push(...root.querySelectorAll('label:not([for])'));
+  for(const label of labels){
+    if(label.querySelector('input,select,textarea,button'))continue;
+    const field=label.closest('.field,.mapping-field');
+    if(!field)continue;
+    const control=[...field.querySelectorAll('input,select,textarea')]
+      .find(el=>!el.closest('label'));
+    if(!control)continue;
+    if(!control.id){
+      let id;
+      do{id='romarr-field-'+(++generatedControlId)}while(document.getElementById(id));
+      control.id=id;
+    }
+    label.htmlFor=control.id;
+    const help=field.querySelector(':scope > .help');
+    if(help&&!control.hasAttribute('aria-describedby')){
+      if(!help.id){
+        let id;
+        do{id='romarr-help-'+(++generatedControlId)}while(document.getElementById(id));
+        help.id=id;
+      }
+      control.setAttribute('aria-describedby',help.id);
+    }
+  }
+  const selectNames={genre:'Genre',region:'Region',decade:'Decade',origin:'Origin',source:'Source',sort:'Sort by'};
+  const controls=[];
+  if(root.nodeType===Node.ELEMENT_NODE&&root.matches('input,select,textarea'))controls.push(root);
+  if(root.querySelectorAll)controls.push(...root.querySelectorAll('input,select,textarea'));
+  for(const control of controls){
+    if(control.hasAttribute('aria-label')||control.hasAttribute('aria-labelledby'))continue;
+    if(control.id&&[...document.querySelectorAll('label[for]')].some(label=>label.htmlFor===control.id))continue;
+    if(control.closest('label'))continue;
+    const source=selectNames[control.dataset.lf];
+    const fallback=source?translateLabel(source,readInterfaceLanguage()):
+      (control.getAttribute('placeholder')||control.getAttribute('title'));
+    if(fallback){
+      control.setAttribute('aria-label',fallback);
+      if(source)control.dataset.i18nAriaLabel=source;
+    }
+  }
+}
+const applyInterfaceLanguage=(language=readInterfaceLanguage())=>{
+  document.documentElement.lang=language;
+  document.documentElement.dir=ROMarrI18n.isRTL(language,UI_CATALOG)?'rtl':'ltr';
+  applyTranslatedLabels(document,language);
+  applyTranslatedTemplates(document,language);
+  document.querySelectorAll('[data-i18n-aria-label]').forEach(el=>applyTranslatedAttribute(el,el.dataset.i18nAriaLabel,'aria-label',language));
+  document.querySelectorAll('[data-i18n-title]').forEach(el=>applyTranslatedAttribute(el,el.dataset.i18nTitle,'title',language));
+  document.querySelectorAll('[data-i18n-placeholder]').forEach(el=>{
+    const source=el.dataset.i18nPlaceholder, translated=isTranslated(source,language);
+    el.placeholder=translateLabel(source,language);
+    el.lang=translated?language:'en';
+    el.dir=translated&&ROMarrI18n.isRTL(language,UI_CATALOG)?'rtl':'ltr';
+  });
+  applyTranslatedTextTree(document.body,language);
+  applyTranslatedAttributes(document.body,language);
+  enhanceFormLabels(document.body);
+  observeInterfaceText();
+  const selector=$('#interface-language'); if(selector) selector.value=readInterfacePreference();
+  const heading=$('#page-title');
+  if(heading)document.title=heading.textContent.trim()+' · ROMarr';
+};
 const j=(url,options,requireSuccess=false)=>fetch(url,options).then(response=>{
   if(requireSuccess&&!response.ok)throw new Error('Request failed: HTTP '+response.status);
   return response.json();
@@ -1888,7 +2278,18 @@ const esc=s=>String(s==null?'':s).replace(/[&<>"]/g,c=>
   ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));
 // Library counts here run to six figures; grouped, they are readable at a
 // glance instead of a digit-counting exercise.
-const fmt=n=>Number(n||0).toLocaleString();
+const REGIONAL_FORMAT_KEY='romarrng.regional-format';
+const REGIONAL_FORMATS=[["system", "Use browser settings"],...__REGIONAL_FORMATS__];
+const REGIONAL_LANGUAGE_TAGS=Object.fromEntries(REGIONAL_FORMATS.filter(([code])=>code!=='system').map(([code])=>[code,code]));
+const readRegionalPreference=()=>{
+  try{
+    const value=localStorage.getItem(REGIONAL_FORMAT_KEY);
+    return REGIONAL_FORMATS.some(([code])=>code===value)?value:'system';
+  }catch(_){return 'system';}
+};
+let activeRegionalPreference=readRegionalPreference();
+const getRegionalLocale=()=>activeRegionalPreference==='system'?undefined:activeRegionalPreference;
+const fmt=n=>Number(n||0).toLocaleString(getRegionalLocale());
 const fmtBytes=n=>{let v=Number(n||0),u='B';for(const next of ['KiB','MiB','GiB','TiB']){if(v<1024)break;v/=1024;u=next;}return v.toFixed(v<10&&u!=='B'?1:0)+' '+u;};
 const _parseUtc=s=>{
   if(!s) return null;
@@ -1910,7 +2311,7 @@ const fmtDateTime=(s,sec=false,utc=false)=>{
   const base=`${d.getFullYear()}-${_pad2(d.getMonth()+1)}-${_pad2(d.getDate())} ${_pad2(d.getHours())}:${_pad2(d.getMinutes())}`;
   return sec?`${base}:${_pad2(d.getSeconds())}`:base;
 };
-let PLATFORMS=[], SETTINGS={};
+let PLATFORMS=[], SETTINGS={}, SEARCH_PREFILL=null;
 const platformsAZ=()=>[...PLATFORMS].sort((a,b)=>
   a.name.localeCompare(b.name,undefined,{sensitivity:'base',numeric:true}));
 
@@ -2366,16 +2767,35 @@ function go(pageSpec){
     status:'System Status',health:'Health',platforms:'Platforms',tasks:'Tasks',logs:'Logs',
     update:'Update',
     blocklist:'Blocklist',connections:'Connections',metadata:'Metadata',
-    calendar:'Release Calendar',manualimport:'Manual Import',conversion:'Conversion',
+    calendar:'Release Calendar',manualimport:'Manual Import',patches:'Patches',conversion:'Conversion',
     collections:'Collections \u2014 full sets and 1G1R',
     setup:'Setup Guide',reports:'Reports & Help',
     hub:'ROM Hub — Plugins',emulators:'Emulator Hub',portal:'Library & Devices',assistant:'Chat Agent',cloud:'Cloud & File Hosts',agents:'AI Agents (MCP)'};
   $('#top h1').textContent=t(titles[page]||'ROMarr');
   $('#search').classList.toggle('hide', page !== 'library');
-  (RENDER[page]||RENDER.library)();
+  const renderVersion=pageVersion;
+  const content=$('#page');
+  content?.setAttribute('aria-busy','true');
+  const failed=()=>{
+    if(renderVersion!==pageVersion)return;
+    const status=document.createElement('p');
+    status.setAttribute('role','alert');
+    status.textContent=t('Page could not be loaded');
+    content?.replaceChildren(status);
+  };
+  try{
+    Promise.resolve((RENDER[page]||RENDER.library)()).catch(failed).finally(()=>{
+      if(renderVersion===pageVersion)content?.removeAttribute('aria-busy');
+    });
+  }catch(_){failed();content?.removeAttribute('aria-busy');}
 }
 addEventListener('hashchange',()=>{
   const page=location.hash.slice(1)||'library';
+  if(page==='main-content'){
+    history.replaceState(null,'','#'+ROUTE_SPEC);
+    document.getElementById('main-content')?.focus();
+    return;
+  }
   if(page!==ROUTE_SPEC) go(page);
 });
 
@@ -2662,7 +3082,7 @@ RENDER.hub=async()=>{
   // rather than in a log the operator will never read.
   const version=typeof pageVersion==='number'?pageVersion:null;
   const current=()=>version===null||(version===pageVersion&&activePage==='hub');
-  let showingCatalogue=true;
+  let showingCatalogue=true, catalogueRequest=0;
   let hs=await j('/api/v1/hub/status').catch(()=>({}));
   if(!current())return;
   const p=$('#page');
@@ -2670,7 +3090,7 @@ RENDER.hub=async()=>{
 
   // State lives here rather than in the DOM: a filter that has to be read
   // back out of the markup drifts from what is actually displayed.
-  let q='', cap='', inst='', actionError='', communityStatus='', unofficialOnly=false;
+  let q='', cap='', inst='', actionError=null, communityStatus='', unofficialOnly=false;
 
   const load=async()=>{
     const qs=new URLSearchParams();
@@ -2820,7 +3240,7 @@ RENDER.hub=async()=>{
   };
 
   const render=d=>{
-  if(!current()||!showingCatalogue)return;
+  if(!current()||!showingCatalogue||d._catalogueRequest!==catalogueRequest)return;
   const confined=hs.sandboxed===true;
   const sandboxNote=hs.available===false ? '' :
     (confined
@@ -2933,7 +3353,8 @@ RENDER.hub=async()=>{
       +chips+'</div>'
       +'<div class="cat-bar" style="margin-top:6px"><span class="help" style="margin:0 6px 0 0">Explore:</span>'+quickFilters+'</div>'
       +(d.error?'<div class="panel-note panel-warn">'+esc(d.error)+'</div>':'')
-      +(actionError?'<div class="panel-note panel-warn">'+esc(actionError)+'</div>':'')
+      +(actionError?'<div id="hub-action-error" class="panel-note panel-warn" role="alert">'
+        +(actionError.source?interfaceTemplateMarkup(actionError.source,actionError.values):esc(actionError))+'</div>':'')
       +'<div class="cat-scroll">'
       +(items.length?'<div class="pgrid">'+items.map(card).join('')+'</div>'
         :inst==='0'&&(d.total||0)>0
@@ -3486,8 +3907,7 @@ RENDER.hub=async()=>{
         let result={};
         try{result=await r.json();}catch(_){result={};}
         if(!r.ok||result.ok!==true){
-          const detail=result.error||result.reason;
-          actionError=detail?{raw:detail}:{
+          actionError=result.error||result.reason||{
             source:`Could not ${action} {slug} (HTTP {status}).`,
             values:{slug,status:r.status}};
         }
@@ -3580,7 +4000,7 @@ function libraryScanHelp(d){
   const read=Number.isFinite(Number(scan.read))?Math.max(0,Number(scan.read)):null;
   const elapsed=Number.isFinite(Number(scan.elapsed_seconds))?Math.max(0,Number(scan.elapsed_seconds)):null;
   const progress=[read===null?'':num(read)+' games read',elapsed===null?'':num(elapsed)+' s elapsed'].filter(Boolean).join(' · ');
-  return `<div class="panel-note" role="status"><b>${esc(stage)}</b>
+  return `<div id="org-announcement" class="panel-note" role="status" aria-live="polite"><b>${esc(stage)}</b>
     ${scan.library?`<span> · ${esc(scan.library)}</span>`:''}
     <p>${esc(d.scan_message||d.message||fallback)}</p>
     ${progress?`<p class="help">${esc(progress)}</p>`:''}
@@ -4029,7 +4449,7 @@ RENDER.add=async()=>{
   const withParts=(body,platform)=>{const parts=chosenParts(platform);return parts&&parts.length?{...body,parts}:body;};
   $('#g-go').onclick=async()=>{
     const game=$('#g-name').value.trim(), platform=$('#g-plat').value;
-    if(!game){toast('Enter a game name');return;}
+    if(!game){toastLabel('ui.enter-a-game-name.ea7e4635a4');return;}
     if(!platform){toast('Select a platform');return;}
     $('#g-out').innerHTML='<div class="empty">Searching indexers…</div>';
     const r=await j('/api/request',{method:'POST',
@@ -4165,7 +4585,7 @@ RENDER.search=async()=>{
   const run=async()=>{
     const request=++searchRequest;
     const game=$('#s-name').value.trim(), platform=$('#s-plat').value;
-    if(!game){toast('Enter a game name');return;}
+    if(!game){toastLabel('ui.enter-a-game-name.ea7e4635a4');return;}
     $('#s-out').innerHTML='<div class="empty">Searching enabled sources…</div>';
     $('#s-linked').innerHTML='<div class="empty">Looking in your library and your friends’ libraries…</div>';
     const qs=`game=${encodeURIComponent(game)}&platform=${encodeURIComponent(platform)}`;
@@ -10056,7 +10476,7 @@ RENDER.queue=async()=>{
       <td>${esc(i.release||'—')}</td><td>${i.seeders||'—'}</td>
       <td><span class="pill ${esc(i.state)}">${esc(i.state)}</span>
       ${Number.isFinite(i.progress)?`<div class="help">${i.progress.toFixed(1)}% · ${i.eta===null?'ETA unknown':Math.ceil(i.eta/60)+' min left'} · ${(i.speed/1048576).toFixed(1)} MB/s</div>`:''}
-      ${i.detail?`<div style="color:var(--dim);font-size:11.5px">${esc(i.detail)}</div>`:''}
+      ${i.detail?`<div style="color:var(--dim);font-size:11.5px">${appMessageMarkup(i.detail)}</div>`:''}
       </td><td style="text-align:right"><div class="rowact">
         ${['failed','import-failed'].includes(i.state)?`<button data-qretry="${n}">Retry</button>`:''}
         ${i.can_preview_import?`<button data-qplan="${n}">Preview import</button>`:''}
@@ -10301,7 +10721,7 @@ function dialogFocusables(dialog){
 }
 function openModal(modal){
   if(activeDialog&&activeDialog!==modal)closeModal();
-  if($('#rail')?.classList.contains('mobile-open'))setMobileNavOpen(false,false);
+  if($('#rail')?.classList.contains('drawer-open'))sidebarCloseDrawer();
   const heading=modal.querySelector('.box h1,.box h2,.box h3,[data-dialog-title]');
   const description=modal.querySelector('.box .sub');
   if(heading){
@@ -10370,8 +10790,8 @@ document.addEventListener('keydown',event=>{
     }
     return;
   }
-  if($('#rail')?.classList.contains('mobile-open')){
-    if(event.key==='Escape'){event.preventDefault();setMobileNavOpen(false);return;}
+  if($('#rail')?.classList.contains('drawer-open')){
+    if(event.key==='Escape'){event.preventDefault();sidebarCloseDrawer();return;}
     if(event.key==='Tab'){
       const focusables=Array.from($('#rail').querySelectorAll('a[href],button:not([disabled]),input:not([disabled]),select:not([disabled]),textarea:not([disabled])'))
         .filter(el=>el.getClientRects().length>0);
@@ -11896,6 +12316,21 @@ RENDER.general=async()=>{
       <button class="btn ghost" id="g-totpoff" type="button">Disable</button>
       <span class="help" style="margin:0">Gates sign-in; the API key is
         already a high-entropy secret and is not gated.</span></div>
+    <div class="field"><label>Current password (for security changes)</label><input id="g-security-password" type="password" autocomplete="current-password"></div>
+    <div class="field"><label>Current authenticator or recovery code, if enabled</label><input id="g-security-totp" type="text" autocomplete="one-time-code"></div>
+    <div class="field"><label>New password</label><input id="g-new-password" type="password" autocomplete="new-password"></div>
+    <button class="btn ghost" id="g-password-change" type="button">Change password</button>
+    <button class="btn ghost" id="g-revoke" type="button">Revoke other sessions</button>
+    <button class="btn ghost" id="g-totpconfirm" type="button" hidden>Confirm authenticator code</button>
+    <h3>SeerrNG provider key</h3>
+    <p class="help">Give this key to SeerrNG. It can use the SeerrNG
+      integration routes, while your main API key keeps full administrator
+      access.</p>
+    <div class="row" style="gap:8px;align-items:center;margin:8px 0">
+      <button class="btn ghost" id="g-seerrng-key" type="button">Reveal provider key</button>
+      <button class="btn ghost" id="g-seerrng-rotate" type="button">Rotate provider key</button>
+      <code id="g-seerrng-keyout" style="font-size:12px;color:var(--dim)"></code>
+    </div>
     <pre id="g-totpout" style="display:none;font:12px/1.6 ui-monospace,Menlo,monospace;color:var(--dim);white-space:pre-wrap;background:var(--bg);border:1px solid var(--line);border-radius:6px;padding:10px"></pre>
     <h3 style="margin-top:18px">Sign in with an identity provider (OIDC)</h3>
     <p class="help">Let people sign in through Authentik, Keycloak, Zitadel,
@@ -12103,10 +12538,6 @@ RENDER.general=async()=>{
       'State: '+(st.state||'')+' · Cache: '+((st.cache||{}).backend||'memory')
       +((st.cache||{}).error?' ('+st.cache.error+')':'');}).catch(()=>{});
     $('#g-key').onclick=async()=>{
-      const d=await j('/api/v1/system/apikey').catch(()=>({}));
-      $('#g-keyout').textContent=d.api_key||'could not read it';
-    };
-    $('#g-key').onclick=async()=>{
       const d=await j('/api/v1/system/apikey',{headers:{'X-ROMarr-Password':$('#g-security-password').value,'X-ROMarr-TOTP':$('#g-security-totp').value}}).catch(()=>({}));
       clearSecurity();
       $('#g-keyout').innerHTML=d.api_key
@@ -12249,6 +12680,9 @@ RENDER.status=async()=>{
     <div class="status-action-group"><div><p class="help">Download a backup or restore settings from a file. The standard backup excludes credentials. If state encryption is enabled, credential backups are encrypted and need the original key, which is not included.</p></div>
     <div class="row" style="flex-wrap:wrap;gap:8px">
       <button class="btn ghost accent-label" id="bk-dl">Download Settings Backup</button>
+      <button class="btn ghost" id="bk-catalog">Download inventory and jobs database</button>
+      <label>Current password for credential backup <input id="bk-password" type="password" autocomplete="current-password"></label>
+      <label>Authenticator or recovery code, if enabled <input id="bk-code" type="password" autocomplete="one-time-code"></label>
       <button class="btn ghost" id="bk-dls">Download Backup with Credentials</button>
       <button class="btn ghost" id="bk-rs">Restore Settings…</button>
       <input type="file" id="bk-file" accept="application/json" style="display:none">
@@ -12284,9 +12718,21 @@ RENDER.status=async()=>{
     a.href=url; a.download=name; document.body.append(a); a.click(); a.remove();};
 
   $('#bk-dl').onclick=()=>save('/api/v1/backup','romarr-backup.json');
-  $('#bk-dls').onclick=()=>{
-    if(confirm('This backup includes sensitive credentials, including your ROMarr API key. If state encryption is enabled, they are encrypted and the key is not included.\n\nDownload it?'))
-      save('/api/v1/backup?secrets=1','romarr-backup-with-credentials.json');
+  $('#bk-catalog').onclick=()=>save('/api/v1/backup/catalog','romarr-catalog.sqlite3');
+  $('#bk-dls').onclick=async()=>{
+    if(!confirm('This file includes credentials. Keep it private. Download it?'))return;
+    const password=$('#bk-password'),code=$('#bk-code');
+    const headers={'X-ROMarr-Password':password.value,'X-ROMarr-TOTP':code.value};
+    password.value='';code.value='';
+    try{
+      const response=await fetch('/api/v1/backup?secrets=1',{headers,cache:'no-store',redirect:'error'});
+      if(!response.ok)throw new Error();
+      const url=URL.createObjectURL(await response.blob());
+      try{save(url,'romarr-backup-with-credentials.json');}
+      finally{setTimeout(()=>URL.revokeObjectURL(url),1000);}
+    }catch(_){
+      if(current())msg(false,'Backup failed. Check your password and authentication code.');
+    }
   };
   $('#bk-rs').onclick=()=>$('#bk-file').click();
   $('#bk-file').onchange=async e=>{
@@ -14668,7 +15114,7 @@ function wireCollectionPlanRows(root,titles){
          +'</ul></details>':'';
       return '<tr><td>'+esc(t.name)
         +(t.outside_preference?' <span class="pill" title="No dump in your preferred regions; kept so the game is not lost">outside regions</span>':'')
-        +'</td><td>'+pill(t)+'</td><td class="help" style="margin:0">'+esc(t.why)
+        +'</td><td>'+pill(t)+'</td><td class="help" style="margin:0">'+collectionReasonMarkup(t.why)
         +clones+'</td></tr>';
 
     }).join('')||'<tr><td colspan="3">No titles match this filter.</td></tr>';
@@ -15001,8 +15447,9 @@ RENDER.manualimport=async()=>{
   // refusal: shown on the scan row and again on the import result, because
   // the operator may have picked the other platform after the scan.
   const headerPill=x=>x.header_says
-    ? '<br><span class="pill" style="background:var(--warn);color:#2a1c05" title="'
-      +esc(x.header_detail||'')+'">header says '+esc(x.header_says)+'</span>'
+    ? '<br><span class="pill" style="background:var(--warn);color:var(--warn-ink)" '
+      +manualDiagnosticTitle(x.header_detail||'')+'>'+interfaceMarkup('ui.header-says.b5143b147b')
+      +' <span lang="und" dir="auto">'+esc(x.header_says)+'</span></span>'
     : '';
 
   async function adopt(row, force){
@@ -18367,6 +18814,30 @@ async function refreshCounts(){
 }
 (async()=>{
   sidebarBindNav();
+  const languageSelect=$('#interface-language');
+  if(languageSelect){
+    languageSelect.addEventListener('change',()=>{
+      const preference=languageSelect.value;
+      if(preference==='system'){
+        try{localStorage.removeItem(INTERFACE_LANGUAGE_KEY);}catch(_){}
+        activeInterfaceLanguage=null;
+        applyInterfaceLanguage(browserInterfaceLanguage());
+        return;
+      }
+      try{localStorage.setItem(INTERFACE_LANGUAGE_KEY,preference);activeInterfaceLanguage=null;}
+      catch(_){activeInterfaceLanguage=preference;}
+      applyInterfaceLanguage(preference);
+    });
+  }
+  window.addEventListener('languagechange',()=>{
+    if(readInterfacePreference()==='system')applyInterfaceLanguage(browserInterfaceLanguage());
+  });
+  window.addEventListener('storage',event=>{
+    if(event.key!==INTERFACE_LANGUAGE_KEY&&event.key!==null)return;
+    activeInterfaceLanguage=null;
+    applyInterfaceLanguage();
+  });
+  applyInterfaceLanguage();
   bindTheme();
   let searchTimer=null;
   $('#search').oninput=()=>{const p=location.hash.slice(1)||'library';
@@ -19118,6 +19589,8 @@ def page() -> str:
     return f"""<!doctype html><html lang="en"><head><meta charset="utf-8">
 <title>ROMarr</title><meta name="viewport" content="width=device-width,initial-scale=1">
 {FAVICON_LINK}{APP_HEAD}<style>{CSS}</style><script>{THEME_BOOT}</script></head><body>
+<a class="skip-link" href="#main-content">Skip to content</a>
+<div id="app-announcement" class="sr-only" role="status" aria-live="polite" aria-atomic="true"></div>
 <div id="bg-layer" aria-hidden="true"></div>
 <input id="sidebar-native-toggle" type="checkbox" aria-label="Toggle navigation" aria-controls="rail">
 <nav id="rail" aria-label="Main navigation"><div id="brand">{BRAND_ICON_SVG}ROM<span>arr</span></div>
@@ -19130,7 +19603,7 @@ def page() -> str:
   <div id="top"><label id="sidebar-menu-native" for="sidebar-native-toggle">☰</label>
   <button id="sidebar-menu" type="button" aria-label="Open navigation"
     aria-controls="rail" aria-expanded="false">☰</button><h1>Games</h1><button id="cmd-trigger" class="btn ghost" type="button" title="Quick jump or search any game">Quick Launch <kbd>⌘K</kbd></button><button id="ui-mode-toggle" class="btn ghost" type="button" aria-pressed="false" title="Toggle Simple / Advanced view">Simple view</button><button id="install-app" class="btn ghost" type="button" hidden>Install app</button><input id="search" aria-label="Filter current page" placeholder="Filter…" data-i18n-placeholder="Filter…" autocomplete="off"></div>
-  <div class="page" id="page"{update_method}></div>
+  <main id="main-content" tabindex="-1"><div class="page" id="page"{update_method}></div></main>
 </div>
 <div id="chat-dock-fab-wrap"><button id="chat-dock-fab" type="button" aria-label="Open AI Assistant" title="Open ROMarr AI Assistant (drag to move)">✦ AI Chat</button><button id="chat-dock-fab-hide" type="button" aria-label="Hide AI Chat button" title="Hide AI Chat button (restore in Appearance or Quick Launch)">×</button></div>
 <aside id="chat-dock" aria-label="AI Assistant" hidden>
@@ -19147,7 +19620,7 @@ def page() -> str:
   </div>
 </aside>
 {_release_announcement()}
-<script>{PAD_JS}</script><script>{JS}</script><script>{APP_BOOT}</script><script>{RELEASE_ANNOUNCEMENT_JS}</script></body></html>"""
+<script>{I18N_RUNTIME}</script><script>{PAD_JS}</script><script>{JS}</script><script>{APP_BOOT}</script><script>{RELEASE_ANNOUNCEMENT_JS}</script></body></html>"""
 
 
 # ------------------------------------------------------------ the door in --

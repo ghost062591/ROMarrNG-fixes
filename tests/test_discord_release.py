@@ -111,12 +111,17 @@ class DiscordReleaseTests(unittest.TestCase):
         with self.assertRaises(delivery.DeliveryError):
             delivery.announce(**self.arguments, request=request)
 
-    def test_rejects_non_discord_or_plaintext_webhooks(self):
-        for url in ("http://discord.com/api/webhooks/1/token",
-                    "https://example.com/api/webhooks/1/token",
-                    "https://discord.com.evil.example/api/webhooks/1/token"):
-            with self.subTest(url=url), self.assertRaises(delivery.DeliveryError):
-                delivery.webhook_url(url)
+    def test_rejects_plaintext_webhook(self):
+        with self.assertRaises(delivery.DeliveryError):
+            delivery.webhook_url("http://discord.com/api/webhooks/1/token")
+
+    def test_rejects_non_discord_webhook(self):
+        with self.assertRaises(delivery.DeliveryError):
+            delivery.webhook_url("https://example.com/api/webhooks/1/token")
+
+    def test_rejects_discord_prefix_on_another_domain(self):
+        with self.assertRaises(delivery.DeliveryError):
+            delivery.webhook_url("https://discord.com.evil.example/api/webhooks/1/token")
 
     def test_network_errors_never_print_webhook_credentials(self):
         with patch.object(delivery, "HTTPSConnection") as connection:

@@ -61,12 +61,33 @@ def contrast(first: str, second: str) -> float:
 
 
 def theme_tokens(mode: str) -> dict[str, str]:
-    selector = (r":root\{([^}]*)\}" if mode == "dark" else
-                r":root\[data-theme=\"" + re.escape(mode) + r"\"\]\{([^}]*)\}")
+    selector = re.escape(f"#fallback-mode-{mode}:checked))") + r"\{([^}]*)\}"
     block = re.search(selector, CSS, re.S)
     if not block:
         raise AssertionError(f"missing theme block: {mode}")
     return dict(re.findall(r"(--[\w-]+):\s*(#[0-9a-fA-F]{3,6})", block.group(1)))
+
+
+class ThemeContrastTests(unittest.TestCase):
+    """One JUnit case per contrast pair so declared totals match the XML."""
+
+
+def contrast_test(mode, foreground, background):
+    def check(self):
+        tokens = theme_tokens(mode)
+        self.assertGreaterEqual(contrast(tokens[foreground], tokens[background]), 4.5)
+    return check
+
+
+SURFACES = ("--bg", "--surface", "--surface-2", "--surface-3", "--rail", "--rail-2")
+STATUS_COLORS = ("--ok", "--warn", "--bad", "--info")
+PAIRS = [(fg, bg) for fg in ("--dim", *STATUS_COLORS) for bg in SURFACES]
+PAIRS.extend((color + "-ink", color) for color in STATUS_COLORS)
+
+for mode in ("dark", "light", "sepia"):
+    for foreground, background in PAIRS:
+        name = f"test_{mode}_{foreground[2:]}_on_{background[2:]}".replace("-", "_")
+        setattr(ThemeContrastTests, name, contrast_test(mode, foreground, background))
 
 
 class AccessibilityQATests(unittest.TestCase):
@@ -76,24 +97,11 @@ class AccessibilityQATests(unittest.TestCase):
         parsed.feed(rendered)
         self.assertIn('href="#main-content"', rendered)
         self.assertIn('id="main-content" tabindex="-1"', rendered)
-        self.assertEqual([tag for tag, _ in parsed.landmarks], ["aside", "nav", "main"])
-        self.assertEqual(parsed.nav_links, 31)
+        self.assertEqual([tag for tag, _ in parsed.landmarks], ["nav", "main", "aside"])
+        self.assertEqual(parsed.nav_links, 51)
         self.assertFalse([key for key, count in Counter(parsed.ids).items() if count > 1])
         self.assertFalse([label for label in parsed.labels
                           if not label["for"] and not label["contains_control"]])
-
-    def test_secondary_and_status_text_meets_wcag_aa_on_theme_surfaces(self) -> None:
-        surfaces = ("--bg", "--surface", "--surface-2", "--surface-3", "--rail", "--rail-2")
-        for mode in ("dark", "light", "sepia"):
-            tokens = theme_tokens(mode)
-            for foreground in ("--dim", "--ok", "--warn", "--bad", "--info"):
-                for background in surfaces:
-                    with self.subTest(mode=mode, foreground=foreground, background=background):
-                        self.assertGreaterEqual(contrast(tokens[foreground], tokens[background]), 4.5)
-            for foreground, background in (("--ok-ink", "--ok"), ("--warn-ink", "--warn"),
-                                           ("--bad-ink", "--bad"), ("--info-ink", "--info")):
-                with self.subTest(mode=mode, foreground=foreground, background=background):
-                    self.assertGreaterEqual(contrast(tokens[foreground], tokens[background]), 4.5)
 
     def test_accent_text_accounts_for_every_surface_and_active_nav_tint(self) -> None:
         for token in ("--bg", "--surface", "--surface-2", "--surface-3", "--rail", "--rail-2"):
@@ -105,7 +113,7 @@ class AccessibilityQATests(unittest.TestCase):
         self.assertIn("aria-current','page'", JS)
         self.assertIn("aria-expanded", JS)
         self.assertIn("main.inert=true", JS)
-        self.assertIn("setMobileNavOpen(false)", JS)
+        self.assertIn("sidebarCloseDrawer()", JS)
         self.assertIn("focusables[focusables.length-1]", JS)
         self.assertIn("history.replaceState", JS)
 
@@ -132,9 +140,9 @@ class AccessibilityQATests(unittest.TestCase):
         self.assertIn("org-announcement", JS)
 
     def test_library_and_catalogue_discard_stale_responses(self) -> None:
-        self.assertIn("let mobileNavPreviousOverflow='', routeEpoch=0", JS)
-        self.assertIn("renderEpoch!==routeEpoch", JS)
-        self.assertIn("request!==libraryRequest", JS)
+        self.assertIn("const renderVersion=pageVersion", JS)
+        self.assertIn("renderVersion!==pageVersion", JS)
+        self.assertIn("request===RENDER._libraryRequest", JS)
         self.assertIn("d._catalogueRequest!==catalogueRequest", JS)
         self.assertIn("Page could not be loaded", JS)
         self.assertIn("aria-busy", JS)
