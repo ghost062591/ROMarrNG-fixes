@@ -1330,7 +1330,7 @@ def judge(release: Release, wanted: str,
             if not has_ext:
                 return Judgement(-300, verdict="collection path has no platform evidence")
 
-    if (platform is not None and hint and not path_confirms_platform
+    if (platform is not None and hint and release.protocol != "hub" and not path_confirms_platform
             and same_machine(hint, platform.slug)):
         add(60, f"the source files it under {platform.name}")
         path_confirms_platform = True
@@ -1367,7 +1367,7 @@ def judge(release: Release, wanted: str,
         or release.protocol == "hub"
         or release.platform_slug == platform.slug
         or path_confirms_platform
-        or has_ext
+        or (has_ext and not platform.requires_platform_label)
         or names_plat
         or names_explicit_name
         or has_native_marker

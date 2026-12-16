@@ -1840,6 +1840,8 @@ def import_rom(download: Path, platform: Platform, library_root: Path, *,
                requested_game: str | None = None, catalog_platforms=None,
                hash_index=None, duplicate_roots=(),
                switch_extras: bool = False,
+               switch_index=None, switch_keys_path=None, route_switch_catalog=False,
+               switch_updates_dir="Updates", switch_dlc_dir="DLC",
                member_paths: list[Path] | None = None,
                package_folders: bool = False, game_title: str = "",
                package_roles: dict[str, str] | None = None,
@@ -1901,6 +1903,9 @@ def import_rom(download: Path, platform: Platform, library_root: Path, *,
             selected_primaries=selected_primaries, bundle_routes=bundle_routes,
             requested_game=requested_game, catalog_platforms=catalog_platforms,
             hash_index=hash_index, duplicate_roots=duplicate_roots,
+            switch_index=switch_index, switch_keys_path=switch_keys_path,
+            route_switch_catalog=route_switch_catalog, switch_updates_dir=switch_updates_dir,
+            switch_dlc_dir=switch_dlc_dir,
             switch_extras=switch_extras, package_folders=package_folders,
             game_title=game_title, package_roles=package_roles, disc_client=disc_client,
             staged_scan=staged_scan)
@@ -1929,6 +1934,8 @@ def _import_rom_from_source(source, candidates, chosen_sets, download, platform,
                             selected_primaries=None, bundle_routes=None,
                             requested_game=None, catalog_platforms=None,
                             hash_index=None, duplicate_roots=(),
+                            switch_index=None, switch_keys_path=None, route_switch_catalog=False,
+                            switch_updates_dir="Updates", switch_dlc_dir="DLC",
                             switch_extras=False, package_folders=False, game_title="",
                             package_roles=None, disc_client=None, staged_scan=None):
     """Finish import while the validated source and its scratch ZIPs remain open."""
@@ -2025,6 +2032,8 @@ def _import_rom_from_source(source, candidates, chosen_sets, download, platform,
             else:
                 name = (_digital_set_name(download) if platform.media == "digital"
                         else _set_name(chosen.primary))
+            if not name and chosen.preserve_paths:
+                name = download.stem if download.is_file() else download.name
             destination = target_dir / name
         else:
             destination = target_dir / _import_name(chosen.primary, verdict, rename=rename)
@@ -2094,7 +2103,7 @@ def _import_rom_from_source(source, candidates, chosen_sets, download, platform,
         if (not is_real_directory_chain(library_root, target_dir)
                 or destination.is_symlink()
                 or (chosen.is_multi_file and not is_real_directory_chain(library_root, destination))):
-            results.append(ImportResult(False, destination, "unsafe import destination"))
+            results.append(ImportResult(False, destination, "unsafe import destination (link or invalid directory)"))
             continue
         if not chosen.is_multi_file:
             if destination in attached and not is_real_directory_chain(attached[destination], target_dir):
@@ -2145,6 +2154,32 @@ def _import_rom_from_source(source, candidates, chosen_sets, download, platform,
                             continue
                     if staged_scan is not None and _came_from_archive(source, [chosen.primary]):
                         staged_scan(staged)
+                    info = {}
+                    if platform.slug == "switch":
+                        from dataclasses import asdict
+                        from .titled import identify_switch_rom
+                        switch = identify_switch_rom(
+                            staged, filename=Path(chosen.primary).name,
+                            index=switch_index, keys_path=switch_keys_path)
+                        title = switch.get("title")
+                        info["switch"] = {**switch, "title": asdict(title) if title else None}
+                        kind = switch.get("kind")
+                        subdir = str({"update": switch_updates_dir, "dlc": switch_dlc_dir}.get(kind) or "").strip()
+                        known = (switch.get("status") == "verified" or
+                                 (switch.get("metadata_status") == "identified" and
+                                  switch.get("source") in ("cnmt", "nca_header")))
+                        # Explicit review and existing game attachments take precedence.
+                        if (route_switch_catalog and known and switch.get("routing_eligible")
+                                and bundle_routes is None and destination not in attached
+                                and subdir and _canonical_component(subdir) == subdir):
+                            routed = target_dir / subdir / name
+                            if (not is_real_directory_chain(library_root, routed.parent)
+                                    or routed.is_symlink()):
+                                raise ValueError("unsafe Switch destination")
+                            routed.parent.mkdir(parents=True, exist_ok=True)
+                            if routed.exists() and (not overwrite or routed.stat().st_size == 0):
+                                raise ValueError(_existing_destination(routed))
+                            destination = routed
                     publish_staged(staged, destination, overwrite)
             except (OSError, ValueError, zipfile.BadZipFile, RuntimeError, subprocess.SubprocessError) as exc:
                 results.append(ImportResult(False, destination, f"copy/extraction or publication failed: {exc}"))
@@ -2155,7 +2190,7 @@ def _import_rom_from_source(source, candidates, chosen_sets, download, platform,
                                                        platform.slug, path=str(destination.absolute()))
             log.info("imported %s -> %s", chosen.primary, destination)
             results.append(ImportResult(True, destination,
-                                        verification=verdict, sha1=imported_sha1,
+                                        verification=verdict, sha1=imported_sha1, info=info,
                                         **_transfer_summary(source)))
             continue
 

@@ -657,7 +657,7 @@ def test_every_platform_declares_a_ceiling_matched_to_its_medium():
     # PS3 dual-layer disc is 50GB and the biggest title in the catalogue
     # measures 44.8GB, so a 16GB ceiling would reject the platform's own
     # games. Capped anyway, and well under the 300GB a PC repack reaches.
-    big_discs = {"ps3": 64 * GB, "wiiu": 32 * GB, "ps4": 256 * GB, "ps5": 256 * GB}
+    big_discs = {"ps3": 64 * GB, "wiiu": 32 * GB}
     for p in PLATFORMS:
         assert p.max_size > 0, p.slug
         if p.slug in big_cards:

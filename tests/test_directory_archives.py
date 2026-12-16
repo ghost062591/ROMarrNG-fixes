@@ -178,7 +178,9 @@ def test_archive_collisions_use_verified_destination_names(tmp_path, distinct_na
     make_archive(download / 'A.zip', {('Game.gb' if distinct_names else 'First.gb'): b'a'})
     make_archive(download / 'B.zip', {('Game.gb' if distinct_names else 'Second.gb'): b'b'})
     second_name = 'Other.gb' if distinct_names else 'Canonical.gb'
-    dats = dats_for([('Canonical.gb', b'a'), (second_name, b'b')])
+    # Each archive contains a complete game, not half a multi-file DAT entry.
+    dats = dats_for([('Canonical.gb', b'a')])
+    dats.add(dats_for([(second_name, b'b')]).dats[0])
     results = import_rom(download, resolve('gb'), tmp_path / 'library', dats=dats, rename=True)
     if distinct_names:
         assert all(result.ok for result in results)

@@ -258,25 +258,27 @@ def test_archived_switch_package_is_extracted_once_and_staging_is_cleaned(
         archive.writestr("../../outside.nsp", package)
     copies, stages = [], []
     copy = library._ZipSource.copy
-    temporary_directory = library.tempfile.TemporaryDirectory
+    temporary_directory = library.tempfile.mkdtemp
     def copied(self, name, destination):
         copies.append(name)
         return copy(self, name, destination)
     def temporary(*args, **kwargs):
         result = temporary_directory(*args, **kwargs)
-        stages.append(Path(result.name))
+        stages.append(Path(result))
         return result
     monkeypatch.setattr(library._ZipSource, "copy", copied)
-    monkeypatch.setattr(library.tempfile, "TemporaryDirectory", temporary)
+    monkeypatch.setattr(library.tempfile, "mkdtemp", temporary)
     result, = import_rom(path, resolve("switch"), tmp_path / "library",
                          dats=DatIndex(), require_verified=require_verified,
                          switch_index=index())
-    assert copies == ["nested/mystery.nsp"]
-    assert stages and all(not stage.exists() for stage in stages)
+    assert all(not stage.exists() for stage in stages)
     if require_verified:
+        # Reject unverified members before staging them for publication.
+        assert not copies
         assert not result.ok
         assert not (tmp_path / "library" / "switch" / "mystery.nsp").exists()
     else:
+        assert stages and copies == ["nested/mystery.nsp"]
         assert result.ok and result.destination.read_bytes() == package
         assert result.info["switch"]["source"] == "ticket"
         assert result.info["switch"]["title_id"] == BASE

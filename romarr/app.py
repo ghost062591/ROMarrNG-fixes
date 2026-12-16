@@ -5017,20 +5017,12 @@ class ROMarr:
         timings: list[dict] = []
         self._last_search_timings = []
         try:
-            if platform is None and not self.indexers:
-                t0 = time.monotonic()
-                p_rel = list(self.prowlarr.search(game) or [])
-                timings.append({"source": "prowlarr", "ms": int((time.monotonic() - t0) * 1000),
-                                "found": len(p_rel)})
-                t1 = time.monotonic()
-                h_rel = list(self._hub_releases(game, None) or [])
-                timings.append({"source": "rom-hub", "ms": int((time.monotonic() - t1) * 1000),
-                                "found": len(h_rel)})
-                timings.sort(key=lambda x: -x["ms"])
-                releases = p_rel + h_rel
-            else:
-                releases = self._search_releases(game, platform)
-                timings = list(getattr(self, "_last_search_timings", []) or [])
+            releases, source_failures = self._search_releases(game, platform, with_errors=True)
+            timings = list(self._last_search_timings)
+            if source_failures and not releases:
+                return {"error": "search failed: all configured sources failed",
+                        "game": game, "platform": platform.slug if platform else None,
+                        "source_failures": source_failures, "items": [], "timings": timings}
         except Exception as err:
             log.warning("interactive search failed for %r: %s", game, err)
             return {"error": f"search failed: {type(err).__name__}",
@@ -5107,6 +5099,7 @@ class ROMarr:
             "platform": platform.slug if platform else None,
             "found": len(items),
             "accepted": sum(1 for i in items if i["accepted"]),
+            "source_failures": source_failures,
             "elapsed_ms": elapsed_ms,
             "timings": timings,
             "items": items,
@@ -6285,6 +6278,15 @@ class ROMarr:
             def runner(progress):
                 return switch_pack.extract_firmware(source, progress=progress)
         return self._nsz_jobs().submit(source, action, runner)
+
+    def _switch_import_options(self, platform):
+        if platform.slug != "switch":
+            return {}
+        settings = self.store.settings
+        return dict(switch_index=self.ensure_titled(), switch_keys_path=self._switch_keys_path,
+                    route_switch_catalog=bool(settings.get("switch_auto_route")),
+                    switch_updates_dir=settings.get("switch_updates_dir") or "Updates",
+                    switch_dlc_dir=settings.get("switch_dlc_dir") or "DLC")
 
     def ensure_titled(self) -> TitleDBIndex:
         """Load TitleDB on first use, independently of whether DATs exist.
@@ -7856,6 +7858,16 @@ class ROMarr:
                     ]
                 except (OSError, ValueError):
                     pass
+            if row.get("platform") == "switch":
+                catalogue = identify_switch_rom(
+                    row["path"], filename=row.get("filename", ""),
+                    index=self.ensure_titled(), keys_path=self._switch_keys_path)
+                title = catalogue.get("title")
+                catalogue["title"] = asdict(title) if title else None
+                catalogue["checksum_verified"] = False
+                if catalogue.get("status") == "verified":
+                    catalogue["status"] = "known_title_id"
+                row["catalogue"] = catalogue
             rows.append(row)
         return {
             "candidates": rows,
@@ -8040,6 +8052,7 @@ class ROMarr:
                                       rename=bool(self.store.settings.get("rename_on_import", True)),
                         prefer_hardlinks=staged_source == source and bool(self.store.settings.get("prefer_hardlinks", False)),
                                       switch_extras=bool(self.store.settings.get("switch_attach_extras", True)),
+                                      **self._switch_import_options(platform),
                                       package_folders=self._package_folders(target_cfg),
                                       layout=self.library_layout(target_cfg),
                                       translation=is_translation(source.name),
@@ -17021,7 +17034,7 @@ class ROMarr:
                                              selected_primaries=reviewed_selection(queue_item.import_intent))
                     preview = decorate_preview(preview, platform, self.library_root(target_cfg),
                                                kind=target_cfg.get("type", ""), layout=self.library_layout(target_cfg),
-                                               platform_folders=target_folders, translation=is_translation(name))
+                                               platform_folders=target_folders, translation=is_translation(getattr(queue_item, "release", "") or name))
                 except (OSError, ValueError, RuntimeError, MissingArchiveTool,
                         UnsupportedNestedArchive,
                         zipfile.BadZipFile, subprocess.SubprocessError) as exc:
@@ -17123,12 +17136,13 @@ class ROMarr:
                         # writes to it and it is removed after the sweep.
                         prefer_hardlinks=(unpacked is not None
                                           or bool(settings.get("prefer_hardlinks", False))),
+                        **self._switch_import_options(platform),
                         switch_extras=bool(settings.get("switch_attach_extras", True)),
                         package_folders=self._package_folders(target_cfg),
                         game_title=getattr(queue_item, "game", "") or "",
                         package_roles=package_roles,
                         layout=self.library_layout(target_cfg),
-                        translation=is_translation(name),
+                        translation=is_translation(getattr(queue_item, "release", "") or name),
                         platform_folders=target_folders,
                         member_paths=screened_members,
                         staged_scan=self._extracted_scanner(name, platform, queue_item),
@@ -17288,6 +17302,9 @@ class ROMarr:
                                 assets=imported_paths,
                                 status="available")
                 pending = self._pending_parts(queue_item, platform)
+                identities = _fulfil_identities(name, outcomes)
+                if queue_item and (queue_item.download_id or queue_item.release_id):
+                    identities.add(queue_item.game)
                 for w in (list(self.store.wanted) if fulfils_base else []):
                     if w.platform != platform.slug:
                         continue
@@ -17301,7 +17318,7 @@ class ROMarr:
                     # wanted title against the verified identities as well as
                     # the client-reported download name.
                     if any(_titles_are_same(w.game, identity)
-                           for identity in _fulfil_identities(name, outcomes)):
+                           for identity in identities):
                         self.store.fulfil(w.game, w.platform)
                 self._settle_parts(queue_item, platform, outcomes, pending)
                 self._retain_updates(queue_item.game, platform, outcomes, label)

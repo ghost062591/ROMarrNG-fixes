@@ -62,6 +62,7 @@ def _hub(title: str, size: int, *, plugin: str = "archive-org") -> Release:
         download_url=hub.encode_result(row),
         protocol="hub",
         indexer=f"hub:{plugin}",
+        platform_hint="nes",
     )
 
 
@@ -431,6 +432,7 @@ def test_disc_hub_release_without_extension_still_accepted():
         }),
         protocol="hub",
         indexer="hub:archive-org",
+        platform_hint="ps2",
     )
     verdict = judge(ps2_hub, "Shadow of the Colossus", PS2)
     assert verdict.accepted

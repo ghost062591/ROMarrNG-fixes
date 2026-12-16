@@ -51,19 +51,21 @@ def test_a_different_infohash_does_not_claim_an_unrelated_queue_row():
                                      "hash": "f" * 40}) is None
 
 
-class Reply:
-    def __init__(self, body):
-        self.body = body
-
-    def raise_for_status(self):
-        pass
-
-    def json(self):
-        return self.body
+def Reply(body):
+    import json
+    from requests import Response
+    response = Response()
+    response.status_code = 200
+    response._content = json.dumps(body).encode()
+    response._content_consumed = True
+    return response
 
 
 class SabSession:
-    def get(self, url, *, params, timeout):
+    def get(self, url, *, params=None, timeout, stream=False):
+        if params is None:
+            from requests import ConnectionError
+            raise ConnectionError("use SAB addurl fallback")
         if params["mode"] == "addurl":
             return Reply({"status": True, "nzo_ids": ["SABnzbd_nzo_abc123"]})
         return Reply({"history": {"slots": [{
@@ -94,7 +96,7 @@ def test_real_debrid_passes_the_torrent_hash_to_the_importer(tmp_path):
         "status": "downloaded", "hash": HASH, "filename": "Game",
         "links": ["https://download/game.gba"],
     }
-    client._fetch_links = lambda links, target: True
+    client._fetch_links = lambda links, target, **kwargs: True
     assert client.completed()[0]["hash"] == HASH
 
 
@@ -130,10 +132,13 @@ def test_renamed_import_fulfils_original_request_and_keeps_translation_layout(tm
     target = tmp_path / "library" / "rom.sfc"
     calls = []
     def imported_file(*args, **kwargs):
+        target.parent.mkdir()
+        target.write_bytes(b"game")
         calls.append(kwargs)
-        return [SimpleNamespace(ok=True, destination=target, verification=None)]
+        from romarr.library import ImportResult
+        return [ImportResult(True, target)]
     monkeypatch.setattr(app, "import_rom", imported_file)
-    monkeypatch.setattr(service, "library_for", lambda slug: ({}, SimpleNamespace(name="test")))
+    monkeypatch.setattr(service, "library_for", lambda slug: ({"path": str(target.parent)}, SimpleNamespace(name="test")))
     monkeypatch.setattr(service, "notify", lambda message: None)
     service.store.settings["rescan_after_import"] = False
     assert service.import_finished(retry_failed=False)[0]["ok"]
@@ -153,7 +158,7 @@ def test_base32_magnets_match_hex_completion_and_legacy_queue_rows():
 
 
 def test_matching_is_scoped_to_download_client():
-    item = QueueItem("Game", "nes", "same", 1, "grabbed", download_id="1", download_client_id="A")
+    item = QueueItem("Game", "nes", "same", 1, "grabbed", download_id="1", download_client="A")
     assert match_queue_item([item], {"id": "1", "name": "same"}, client_id="B") is None
     assert match_queue_item([item], {"id": "1"}, client_id="A") is item
 

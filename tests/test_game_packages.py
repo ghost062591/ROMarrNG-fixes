@@ -2,8 +2,7 @@
 import json
 import sys
 import threading
-import urllib.error
-import urllib.request
+from http.client import HTTPConnection
 from http.server import ThreadingHTTPServer
 from pathlib import Path
 from types import SimpleNamespace
@@ -406,7 +405,7 @@ def test_package_points_never_make_an_unmarked_release_usable():
 @pytest.mark.parametrize("release", [
     unmarked("The Last of Us Remastered [CUSA00552] + Update 1.11 + 3 DLC"),   # title ID
     unmarked("The Last of Us Remastered + Update 1.11 + 3 DLC", (1180,)),      # Console/PS4
-    Release("The Last of Us Remastered + Update 1.11", 0, 0, (1000,), "hub://x", "hub"),
+    Release("The Last of Us Remastered + Update 1.11", 0, 0, (1000,), "hub://x", "hub", platform_hint="ps4"),
 ])
 def test_ps4_evidence_besides_the_name(release):
     assert judge(release, GAME, PS4).accepted
@@ -619,19 +618,20 @@ def server(tmp_path):
     service = ROMarr({"ROMARR_DATA": str(tmp_path / "s.json"), "ROMARR_API_KEY": "k"})
     httpd = ThreadingHTTPServer(("127.0.0.1", 0), make_handler(service))
     threading.Thread(target=httpd.serve_forever, daemon=True).start()
-    yield f"http://127.0.0.1:{httpd.server_address[1]}", service
+    yield httpd.server_port, service
     httpd.shutdown()
     httpd.server_close()
 
 
 def call(base, path, body):
-    req = urllib.request.Request(base + path, method="POST", data=json.dumps(body).encode(),
-                                 headers={"X-Api-Key": "k", "Content-Type": "application/json"})
+    conn = HTTPConnection("127.0.0.1", base, timeout=10)
     try:
-        with urllib.request.urlopen(req, timeout=10) as response:
-            return response.status, json.loads(response.read())
-    except urllib.error.HTTPError as exc:
-        return exc.code, json.loads(exc.read() or b"{}")
+        conn.request("POST", path, body=json.dumps(body).encode(),
+                     headers={"X-Api-Key": "k", "Content-Type": "application/json"})
+        response = conn.getresponse()
+        return response.status, json.loads(response.read() or b"{}")
+    finally:
+        conn.close()
 
 
 def test_wanted_add_stores_the_requested_parts(server):
@@ -649,9 +649,13 @@ def test_parts_are_validated(server):
     assert code == 200 and out["ok"] is False and "unknown part" in out["error"]
 
 
+def frozen_search(game, platform, *, with_errors=False):
+    return (list(FROZEN), []) if with_errors else list(FROZEN)
+
+
 def test_a_request_scores_and_grabs_with_its_parts(server, monkeypatch):
     _, service = server
-    monkeypatch.setattr(service, "_search_releases", lambda game, platform: list(FROZEN))
+    monkeypatch.setattr(service, "_search_releases", frozen_search)
     grabbed = {}
 
     def fake_grab(pick, game, platform_slug, *, external_request_id="", parts=None, **kw):
@@ -665,7 +669,7 @@ def test_a_request_scores_and_grabs_with_its_parts(server, monkeypatch):
 
 def test_interactive_search_shows_the_package(server, monkeypatch):
     _, service = server
-    monkeypatch.setattr(service, "_search_releases", lambda game, platform: list(FROZEN))
+    monkeypatch.setattr(service, "_search_releases", frozen_search)
     items = {i["title"]: i for i in service.candidates(GAME, "ps4")["items"]}
     assert items[FROZEN[2].title]["package"] == "base game + update + DLC"
     assert items[FROZEN[1].title]["package"] == "update"
@@ -689,7 +693,7 @@ class FakeClient:
 
 def test_the_queue_row_remembers_the_requested_parts(tmp_path, monkeypatch):
     service = ROMarr({"ROMARR_DATA": str(tmp_path / "s.json")})
-    monkeypatch.setattr(service, "_search_releases", lambda game, platform: list(FROZEN))
+    monkeypatch.setattr(service, "_search_releases", frozen_search)
     service.clients = [FakeClient()]
     result = service.request(GAME, "ps4", parts=["base", "update", "dlc"])
     assert result["ok"] and result["release"] == FROZEN[2].title

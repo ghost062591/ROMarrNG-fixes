@@ -5585,10 +5585,12 @@ def match_queue_item(queue, download: dict, *,
         chosen_tags = exact_tags or tag_matches
         return chosen_tags[0] if len(chosen_tags) == 1 else None
 
-    found = str(download.get("hash") or "").strip().lower()
+    from .profiles import normalise_infohash
+    found = normalise_infohash(download.get("hash"))
     jobs = _completed_job_ids(download)
     if found or jobs:
         compatible = [item for item in queue if client_matches(item)]
+        compatible.sort(key=lambda item: getattr(item, "state", "") != "grabbed")
         exact = [item for item in compatible
                  if reporting_id and str(getattr(item, "download_client", "") or "").strip() == reporting_id]
         legacy = [item for item in compatible
@@ -5601,7 +5603,7 @@ def match_queue_item(queue, download: dict, *,
                     return item
         for pool in (exact, legacy):
             for item in pool:
-                if found and item.release_id == f"btih:{found}":
+                if found and item.release_id.startswith("btih:") and normalise_infohash(item.release_id[5:]) == found:
                     return item
 
     def identity_conflicts(item):
