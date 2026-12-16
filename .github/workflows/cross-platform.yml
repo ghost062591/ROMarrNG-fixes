@@ -385,7 +385,7 @@ jobs:
           # The first packaging PR replaces the placeholder with the published
           # tarball digest. Until then, exercise this checkout in the local tap.
           if grep -Eq '^  sha256 "0{64}"$' "$formula"; then
-            archive="$RUNNER_TEMP/ROMarrNG-$(git rev-parse HEAD).tar.gz"
+            archive="$RUNNER_TEMP/ROMarrNG-0.0.${GITHUB_RUN_ID}.tar.gz"
             git archive --format=tar.gz --prefix=ROMarrNG/ -o "$archive" HEAD
             digest=$(shasum -a 256 "$archive" | awk '{print $1}')
             sed -i '' -E \
