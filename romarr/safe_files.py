@@ -104,21 +104,27 @@ def staging(parent):
             shutil.rmtree(fd_path(parent) / temporary)
 
 
+@contextmanager
+def _windows_staging(root, destination):
+    target = Path(os.path.abspath(destination))
+    relative_parts(target.relative_to(os.path.abspath(root)).as_posix())
+    if _reserved(target.name):
+        raise ValueError("reserved file name")
+    with directory_fd(target.parent, create=True):
+        with tempfile.TemporaryDirectory(dir=target.parent, prefix=".romarr-stage-") as stage:
+            payload = Path(stage) / "payload"
+            yield payload, target
+
+
 def atomic_file(root, destination, write, *, overwrite=False):
     if os.name == "nt":
-        target = Path(os.path.abspath(destination))
-        relative_parts(target.relative_to(os.path.abspath(root)).as_posix())
-        if _reserved(target.name):
-            raise ValueError("reserved file name")
-        with directory_fd(target.parent, create=True):
-            with tempfile.TemporaryDirectory(dir=target.parent, prefix=".romarr-stage-") as stage:
-                payload = Path(stage) / "payload"
-                with payload.open("xb") as output:
-                    write(output)
-                    output.flush()
-                    os.fsync(output.fileno())
-                # Windows rename fails atomically if the destination exists.
-                (os.replace if overwrite else os.rename)(payload, target)
+        with _windows_staging(root, destination) as (payload, target):
+            with payload.open("xb") as output:
+                write(output)
+                output.flush()
+                os.fsync(output.fileno())
+            # Windows rename fails atomically if the destination exists.
+            (os.replace if overwrite else os.rename)(payload, target)
         return Path(destination)
     with parent_fd(root, destination) as (parent, name), staging(parent) as stage:
         fd = os.open("payload", os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW,
@@ -158,6 +164,14 @@ def _rename_directory(source_fd, source, target_fd, target, flags):
 
 
 def atomic_directory(root, destination, write, *, overwrite=False):
+    if os.name == "nt":
+        with _windows_staging(root, destination) as (payload, target):
+            payload.mkdir()
+            write(payload)
+            # Windows cannot exchange populated directories. Refuse an
+            # existing target rather than deleting the last complete set.
+            os.rename(payload, target)
+        return Path(destination)
     with parent_fd(root, destination) as (parent, name), staging(parent) as stage:
         os.mkdir("payload", dir_fd=stage)
         payload = os.open("payload", os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=stage)
