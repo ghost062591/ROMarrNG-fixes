@@ -217,6 +217,28 @@ jobs:
               stat -c '%n %t:%T' "/dev/$device"
             done
           fi
+      - name: Prepare Android shared memory on the disposable ARM64 runner
+        shell: bash
+        run: |
+          # Android 16 checks ashmem ioctl compatibility before using memfd.
+          # Without either backend, SurfaceFlinger aborts before instrumentation.
+          # See remote-android/redroid-doc#934 and redroid-modules#23.
+          if [[ ! -c /dev/ashmem ]]; then
+            if [[ ! -f /lib/modules/$(uname -r)/build/Makefile ]]; then
+              sudo apt-get install --yes --no-install-recommends "linux-headers-$(uname -r)"
+            fi
+            cd "$RUNNER_TEMP"
+            rev=1ec533fa82ecb2d34a45141a10fbc7b4d80c1d7a
+            curl --fail --silent --show-error --location --proto '=https' --retry 3 \
+              "https://codeload.github.com/remote-android/redroid-modules/tar.gz/$rev" -o modules.tar.gz
+            echo "074969e25a39aaacfdbac69f0a30c7b57dfef0dc4e8120f21770f867ecc53a43  modules.tar.gz" | sha256sum -c -
+            tar -xzf modules.tar.gz "redroid-modules-$rev/ashmem"
+            cd "redroid-modules-$rev/ashmem"
+            make -j2
+            sudo insmod ./ashmem_linux.ko
+            sudo udevadm settle --timeout=15
+          fi
+          test -c /dev/ashmem
       - name: Start Android 16 on ARM64 (64-bit only)
         shell: bash
         run: |
@@ -232,7 +254,7 @@ jobs:
               --device /dev/loop-control --device /dev/mapper/control \
               --publish 127.0.0.1:5555:5555 \
               redroid/redroid@sha256:e194edc99aa364358d1f8c214acb18b6d006c74fa0561f39259a20173ec30b66 \
-              androidboot.use_memfd=true androidboot.redroid_gpu_mode=guest
+              androidboot.use_memfd=false androidboot.redroid_gpu_mode=guest
           }
           start_redroid
           diagnose() {
