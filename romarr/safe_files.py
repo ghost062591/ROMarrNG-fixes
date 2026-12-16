@@ -1,5 +1,7 @@
 """Descriptor-relative, transactional writes beneath an operator-chosen root."""
 from contextlib import contextmanager
+import sys
+import tempfile
 import os
 from pathlib import Path, PurePosixPath
 import secrets
@@ -16,12 +18,39 @@ def relative_parts(name):
     return parts
 
 
+def _reserved(name):
+    if hasattr(os.path, "isreserved"):
+        return os.path.isreserved(name)
+    return Path(name).is_reserved() or name.endswith((" ", ".")) or ":" in name
+
+
+@contextmanager
+def _windows_directory(path, create):
+    """Use the same native parent handles as library moves and sidecar reads."""
+    from .file_reports import _PinnedLibrary
+    path = Path(os.path.abspath(path))
+    if any(_reserved(part) for part in path.parts[1:]):
+        raise ValueError("reserved path component")
+    with _PinnedLibrary(path.anchor) as pins:
+        # parent() pins all but the last component without opening that leaf.
+        relative = (path / "leaf").relative_to(path.anchor)
+        parent, _, _ = pins.parent(relative.as_posix(), create_windows_parents=create)
+        yield pins, parent, path
+
+
 @contextmanager
 def directory_fd(path, *, create=False):
     """Walk every component with O_NOFOLLOW; keep the selected inode open."""
+    if os.name == "nt":
+        with _windows_directory(path, create) as pinned:
+            yield pinned
+        return
     if os.name != "posix" or not hasattr(os, "O_NOFOLLOW"):
         raise OSError("safe imports require descriptor-relative filesystem support")
     path = Path(os.path.abspath(path))
+    if sys.platform == "darwin" and path.parts[1:2] in (("var",), ("tmp",), ("etc",)):
+        # macOS exposes these system directories through aliases to /private.
+        path = Path("/private").joinpath(*path.parts[1:])
     fd = os.open(path.anchor, os.O_RDONLY | os.O_DIRECTORY)
     try:
         for part in path.parts[1:]:
@@ -68,10 +97,35 @@ def staging(parent):
         yield fd
     finally:
         os.close(fd)
-        shutil.rmtree(fd_path(parent) / temporary)
+        # Darwin's /dev/fd entries cannot be traversed as directories.
+        if sys.version_info >= (3, 11):
+            shutil.rmtree(temporary, dir_fd=parent)
+        else:
+            shutil.rmtree(fd_path(parent) / temporary)
+
+
+@contextmanager
+def _windows_staging(root, destination):
+    target = Path(os.path.abspath(destination))
+    relative_parts(target.relative_to(os.path.abspath(root)).as_posix())
+    if _reserved(target.name):
+        raise ValueError("reserved file name")
+    with directory_fd(target.parent, create=True):
+        with tempfile.TemporaryDirectory(dir=target.parent, prefix=".romarr-stage-") as stage:
+            payload = Path(stage) / "payload"
+            yield payload, target
 
 
 def atomic_file(root, destination, write, *, overwrite=False):
+    if os.name == "nt":
+        with _windows_staging(root, destination) as (payload, target):
+            with payload.open("xb") as output:
+                write(output)
+                output.flush()
+                os.fsync(output.fileno())
+            # Windows rename fails atomically if the destination exists.
+            (os.replace if overwrite else os.rename)(payload, target)
+        return Path(destination)
     with parent_fd(root, destination) as (parent, name), staging(parent) as stage:
         fd = os.open("payload", os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW,
                      0o666, dir_fd=stage)
@@ -110,6 +164,14 @@ def _rename_directory(source_fd, source, target_fd, target, flags):
 
 
 def atomic_directory(root, destination, write, *, overwrite=False):
+    if os.name == "nt":
+        with _windows_staging(root, destination) as (payload, target):
+            payload.mkdir()
+            write(payload)
+            # Windows cannot exchange populated directories. Refuse an
+            # existing target rather than deleting the last complete set.
+            os.rename(payload, target)
+        return Path(destination)
     with parent_fd(root, destination) as (parent, name), staging(parent) as stage:
         os.mkdir("payload", dir_fd=stage)
         payload = os.open("payload", os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=stage)
@@ -138,6 +200,13 @@ def atomic_directory(root, destination, write, *, overwrite=False):
 def source_file(path):
     path = Path(path)
     with directory_fd(path.parent) as parent:
+        if os.name == "nt":
+            if _reserved(path.name):
+                raise ValueError("reserved file name")
+            pins, handle, directory = parent
+            with pins.open((handle, directory, path.name)) as source:
+                yield source
+            return
         fd = os.open(path.name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=parent)
         with os.fdopen(fd, "rb") as source:
             if not stat.S_ISREG(os.fstat(source.fileno()).st_mode):

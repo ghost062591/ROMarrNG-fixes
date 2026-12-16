@@ -10,7 +10,7 @@ import pytest
 
 @pytest.mark.parametrize("failure", ["release", "pip", "configure", "health", "none"])
 def test_upgrade_failure_preserves_live_state_and_running_release(tmp_path, failure):
-    if os.geteuid() != 0:
+    if not sys.platform.startswith("linux") or os.geteuid() != 0:
         pytest.skip("updater requires root; CI runs this in a disposable root namespace")
     root = tmp_path / "install"
     old = root / "old"

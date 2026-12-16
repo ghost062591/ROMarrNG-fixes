@@ -8,8 +8,8 @@ android {
   minSdk 24
   targetSdk 36
   testInstrumentationRunner 'androidx.test.runner.AndroidJUnitRunner'
-  versionCode Integer.parseInt(System.getenv('ROMARR_ANDROID_VERSION_CODE') ?: '42')
-  versionName (System.getenv('ROMARR_ANDROID_VERSION') ?: '0.16.0')
+  versionCode Integer.parseInt(System.getenv('ROMARR_ANDROID_VERSION_CODE') ?: '43')
+  versionName (System.getenv('ROMARR_ANDROID_VERSION') ?: '0.16.1')
   ndk { abiFilters 'arm64-v8a', 'x86_64' }
  }
  signingConfigs {
@@ -33,7 +33,7 @@ android {
 }
 tasks.register('stageROMarr', Sync) {
  from('../../../romarr') {
-  include '**/*.py', '**/*.json', 'i18n_runtime.js', 'oidc-provider-icons.svg', 'public_help.md'
+  include '**/*.py', '**/*.json', 'i18n_runtime.js', 'pass-pad.mjs', 'oidc-provider-icons.svg', 'public_help.md'
   exclude '_version.py'
  }
  into(layout.buildDirectory.dir('generated/python/romarr'))

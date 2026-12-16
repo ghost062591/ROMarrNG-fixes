@@ -1648,6 +1648,11 @@ class Store:
         with self._lock:
             return [dict(v) for v in (self.settings.get("game_meta") or {}).values()]
 
+    def close(self) -> None:
+        """Release the metadata file once the service has stopped."""
+        with self._lock:
+            self._metadata_db.close()
+
     @staticmethod
     def _library_metadata_key(library_id: str, item_id: str) -> str:
         raw = f"{library_id or 'default'}\0{item_id}".encode("utf-8")

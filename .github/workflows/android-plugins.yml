@@ -61,8 +61,12 @@ jobs:
           set -eu
           sdk="${ANDROID_HOME:-/usr/local/lib/android/sdk}"
           yes | "$sdk/cmdline-tools/latest/bin/sdkmanager" --licenses > /dev/null || true
-          "$sdk/cmdline-tools/latest/bin/sdkmanager" "platforms;android-36" "build-tools;36.0.0" \
-            "platform-tools" "emulator" "system-images;android-34;google_apis;x86_64" > /dev/null
+          for attempt in 1 2 3; do
+            "$sdk/cmdline-tools/latest/bin/sdkmanager" "platforms;android-36" "build-tools;36.0.0" \
+              "platform-tools" "emulator" "system-images;android-34;google_apis;x86_64" > /dev/null && break
+            if [ "$attempt" = 3 ]; then exit 1; fi
+            sleep "$((attempt * 10))"
+          done
           echo "ANDROID_HOME=$sdk" >> "$GITHUB_ENV"
           echo "$sdk/platform-tools" >> "$GITHUB_PATH"
           echo "$sdk/emulator" >> "$GITHUB_PATH"
@@ -213,7 +217,29 @@ jobs:
               stat -c '%n %t:%T' "/dev/$device"
             done
           fi
-      - name: Start Android 16 on ARM64
+      - name: Prepare Android shared memory on the disposable ARM64 runner
+        shell: bash
+        run: |
+          # Android 16 checks ashmem ioctl compatibility before using memfd.
+          # Without either backend, SurfaceFlinger aborts before instrumentation.
+          # See remote-android/redroid-doc#934 and redroid-modules#23.
+          if [[ ! -c /dev/ashmem ]]; then
+            if [[ ! -f /lib/modules/$(uname -r)/build/Makefile ]]; then
+              sudo apt-get install --yes --no-install-recommends "linux-headers-$(uname -r)"
+            fi
+            cd "$RUNNER_TEMP"
+            rev=1ec533fa82ecb2d34a45141a10fbc7b4d80c1d7a
+            curl --fail --silent --show-error --location --proto '=https' --retry 3 \
+              "https://codeload.github.com/remote-android/redroid-modules/tar.gz/$rev" -o modules.tar.gz
+            echo "074969e25a39aaacfdbac69f0a30c7b57dfef0dc4e8120f21770f867ecc53a43  modules.tar.gz" | sha256sum -c -
+            tar -xzf modules.tar.gz "redroid-modules-$rev/ashmem"
+            cd "redroid-modules-$rev/ashmem"
+            make -j2
+            sudo insmod ./ashmem_linux.ko
+            sudo udevadm settle --timeout=15
+          fi
+          test -c /dev/ashmem
+      - name: Start Android 16 on ARM64 (64-bit only)
         shell: bash
         run: |
           sudo modprobe loop
@@ -227,14 +253,15 @@ jobs:
             docker run --detach --name romarr-android-arm64 --privileged \
               --device /dev/loop-control --device /dev/mapper/control \
               --publish 127.0.0.1:5555:5555 \
-              redroid/redroid@sha256:0d774872e66ba99306c3e21172b251485bbb794cfb8f8e754add99d3e75f050e \
-              androidboot.use_memfd=true androidboot.redroid_gpu_mode=guest
+              redroid/redroid@sha256:e194edc99aa364358d1f8c214acb18b6d006c74fa0561f39259a20173ec30b66 \
+              androidboot.use_memfd=false androidboot.redroid_gpu_mode=guest
           }
           start_redroid
           diagnose() {
             docker inspect --format '{{json .State}}' romarr-android-arm64
             docker exec romarr-android-arm64 /system/bin/getprop sys.boot_completed || true
             docker exec romarr-android-arm64 /system/bin/getprop init.svc.adbd || true
+            docker exec romarr-android-arm64 /system/bin/logcat -d -b crash -t 100 || true
             docker exec romarr-android-arm64 /system/bin/logcat -d -t 80 || true
             sudo dmesg | grep -Ei 'binder|android|redroid|cgroup|audit.*denied|oom' | tail -45 || true
           }

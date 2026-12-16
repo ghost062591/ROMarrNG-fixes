@@ -13,6 +13,7 @@ from romarr.plugin_runtime.landlock import probe
 from romarr.plugin_runtime.scratch import probe as probe_scratch, tmpfs_root
 
 
+@pytest.mark.skipif(sys.platform != "linux", reason="Linux tmpfs mount accounting")
 def test_plugin_scratch_uses_a_finite_tmpfs():
     supported, detail = probe_scratch()
     assert supported, detail

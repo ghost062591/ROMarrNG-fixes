@@ -9,7 +9,7 @@ import http.client
 import io
 import os
 import re
-import select
+import selectors
 import socket
 import ssl
 import threading
@@ -117,6 +117,7 @@ def _response(upstream: socket.socket, key: str, offered: tuple[str, ...]) -> tu
 
 def accept_key(key: str) -> str:
     """Compute the RFC 6455 challenge response."""
+    # nosemgrep: python.lang.security.insecure-hash-algorithms.insecure-hash-algorithm-sha1 -- RFC 6455 requires SHA-1 for the WebSocket handshake nonce.
     digest = hashlib.sha1((key + WS_GUID).encode("ascii"), usedforsecurity=False).digest()
     return base64.b64encode(digest).decode("ascii")
 
@@ -134,6 +135,7 @@ def open_upstream(origin: str, path: str, key: str, offered: tuple[str, ...],
     """Open one connection to the selected library and validate its response."""
     target = urlsplit(origin)
     if target.scheme == "https":
+        # nosemgrep: python.lang.security.audit.httpsconnection-detected.httpsconnection-detected -- Explicit default SSL context verifies hostnames and certificates using the configured CA bundle.
         upstream = http.client.HTTPSConnection(
             target.hostname, target.port, timeout=IO_TIMEOUT, context=_tls_context())
     else:
@@ -163,15 +165,20 @@ def relay(client: socket.socket, upstream: socket.socket, initial: bytes) -> Non
     if initial:
         client.sendall(initial)
     peers = {client: upstream, upstream: client}
-    while True:
-        buffered = isinstance(upstream, ssl.SSLSocket) and upstream.pending() > 0
-        readable, _, _ = select.select(list(peers), [], [], 0 if buffered else IDLE_TIMEOUT)
-        if buffered and upstream not in readable:
-            readable.append(upstream)
-        if not readable:
-            return
-        for source in readable:
-            block = source.recv(16384)
-            if not block:
+    # select() cannot monitor high-numbered descriptors on Unix.
+    with selectors.DefaultSelector() as selector:
+        for peer in peers:
+            selector.register(peer, selectors.EVENT_READ)
+        while True:
+            buffered = isinstance(upstream, ssl.SSLSocket) and upstream.pending() > 0
+            events = selector.select(0 if buffered else IDLE_TIMEOUT)
+            readable = [key.fileobj for key, _ in events]
+            if buffered and upstream not in readable:
+                readable.append(upstream)
+            if not readable:
                 return
-            peers[source].sendall(block)
+            for source in readable:
+                block = source.recv(16384)
+                if not block:
+                    return
+                peers[source].sendall(block)

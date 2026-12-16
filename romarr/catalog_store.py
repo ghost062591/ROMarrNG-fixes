@@ -11,6 +11,7 @@ LXC storage whose locking and fsync semantics have not been qualified.
 
 from __future__ import annotations
 
+from contextlib import closing
 import hashlib
 import json
 import logging
@@ -665,7 +666,7 @@ class CatalogStore:
         temp = target.with_name(target.name + f".{uuid.uuid4().hex}.tmp")
         try:
             with self._lock:
-                with sqlite3.connect(str(temp)) as dest:
+                with closing(sqlite3.connect(str(temp))) as dest:
                     self._db.backup(dest)
             os.replace(temp, target)
         except Exception:

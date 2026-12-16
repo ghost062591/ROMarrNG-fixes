@@ -25,7 +25,9 @@ def test_the_service_registers_its_jobs(tmp_path, monkeypatch):
                          "ListSync", "UpdateCheck", "PluginUpdateCheck", "PluginUpdate", "HashIndex",
                          "FailedDownloads", "PlayTimeLeases", "SoundtrackTorrents", "CloudJobs",
                          "CollectionSets", "SwitchCompression", "FreeGameCollector", "LanCachePrefill",
-                         "SaveSync", "ManualUploadCleanup", "LaunchBoxMetadata"}
+                         "SaveSync", "ManualUploadCleanup", "LaunchBoxMetadata",
+                         "MetadataEnrichment"}
+    assert not jobs["MetadataEnrichment"]["enabled"]
     assert not jobs["LaunchBoxMetadata"]["enabled"]
     assert not jobs["SwitchCompression"]["enabled"]
     assert not jobs["SaveSync"]["enabled"], "save sync is off until it is switched on"

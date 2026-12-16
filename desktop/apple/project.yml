@@ -1,5 +1,5 @@
 # XcodeGen spec for the native ROMarr apps on iPhone, iPad and Mac.
-# scripts/apple/generate.sh turns it into ROMarr.xcodeproj; the project itself is not committed.
+# scripts/apple/generate.sh turns it into ROMarrNG.xcodeproj; the project itself is not committed.
 name: ROMarrNG
 options:
   bundleIdPrefix: org.snapetech
@@ -9,8 +9,8 @@ options:
     macOS: "14.0"
 settings:
   base:
-    MARKETING_VERSION: "0.16.0"
-    CURRENT_PROJECT_VERSION: "3"
+    MARKETING_VERSION: "0.16.1"
+    CURRENT_PROJECT_VERSION: "4"
     SWIFT_VERSION: "5.0"
     CODE_SIGN_STYLE: Automatic
     DEVELOPMENT_TEAM: ""

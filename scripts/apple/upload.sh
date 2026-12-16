@@ -75,7 +75,7 @@ for spec in 'ROMarr-iOS|generic/platform=iOS' 'ROMarr-macOS|generic/platform=mac
   else
     archive_sign=(CODE_SIGN_STYLE=Automatic CODE_SIGN_IDENTITY="" CODE_SIGNING_REQUIRED=NO CODE_SIGNING_ALLOWED=NO)
   fi
-  xcodebuild -project ROMarr.xcodeproj -scheme "$scheme" -configuration Release -destination "${spec#*|}" \
+  xcodebuild -project ROMarrNG.xcodeproj -scheme "$scheme" -configuration Release -destination "${spec#*|}" \
     -archivePath "$work/$scheme.xcarchive" -derivedDataPath "$work/derived" \
     MARKETING_VERSION="$version" CURRENT_PROJECT_VERSION="$build" \
     DEVELOPMENT_TEAM="$APPLE_TEAM_ID" "${archive_sign[@]}" archive

@@ -22,6 +22,10 @@ def test_authenticated_set_search_plan_and_download(tmp_path, monkeypatch, archi
     plugin_dir = tmp_path / "plugins" / "archive-org"
     shutil.copytree(source, plugin_dir, ignore=shutil.ignore_patterns(".git", ".venv", "__pycache__"))
     monkeypatch.setattr(hub, "HOME", tmp_path)
+    # This fixture explicitly runs a trusted test plugin on non-Linux hosts.
+    import sys
+    if sys.platform != "linux":
+        monkeypatch.setattr("romarr.plugin_runtime.scratch.tmpfs_root", lambda: tmp_path)
     monkeypatch.setattr(hub, "_unsandboxed", lambda: True)
     for prefix in ("ROM_HUB_ARCHIVE_ORG_", "ROMARR_ARCHIVE_ORG_"):
         for key in ("EMAIL", "PASSWORD", "EMAIL_FILE", "PASSWORD_FILE"):

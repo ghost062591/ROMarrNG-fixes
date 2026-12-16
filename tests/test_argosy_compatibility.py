@@ -3,6 +3,7 @@
 import json
 import os
 import tempfile
+from contextlib import ExitStack
 from romarr.app import ROMarr, is_portal_subpath
 
 
@@ -29,9 +30,10 @@ def test_is_portal_subpath_covers_argosy_and_romm_mobile_routes():
 
 
 def test_standalone_portal_proxy_answers_argosy_heartbeat_and_platforms():
-    with tempfile.TemporaryDirectory() as td:
+    with tempfile.TemporaryDirectory() as td, ExitStack() as stack:
         cfg = os.path.join(td, "romarr.json")
         service = ROMarr(env={"LIBRARY_KIND": "folder", "LIBRARY_PATH": td, "ROMARR_DATA": cfg})
+        stack.callback(service.close)
 
         code, ctype, body = service.proxy_portal(url="", path="/api/heartbeat")
         assert code == 200

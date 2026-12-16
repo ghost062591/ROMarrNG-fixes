@@ -11,12 +11,12 @@ derived=${RUNNER_TEMP:-${TMPDIR:-/tmp}}/romarr-apple-derived
 case "${1:-}" in
   test)
     # Ad-hoc "sign to run locally" so the test bundle loads on Apple silicon without a team.
-    xcodebuild -project ROMarr.xcodeproj -scheme ROMarrTests -destination 'platform=macOS' \
+    xcodebuild -project ROMarrNG.xcodeproj -scheme ROMarrTests -destination 'platform=macOS' \
       -derivedDataPath "$derived" CODE_SIGN_IDENTITY=- CODE_SIGN_STYLE=Manual DEVELOPMENT_TEAM= test
     ;;
   unsigned)
     for spec in 'ROMarr-iOS|generic/platform=iOS' 'ROMarr-macOS|generic/platform=macOS'; do
-      xcodebuild -project ROMarr.xcodeproj -scheme "${spec%%|*}" -configuration Release \
+      xcodebuild -project ROMarrNG.xcodeproj -scheme "${spec%%|*}" -configuration Release \
         -destination "${spec#*|}" -derivedDataPath "$derived" CODE_SIGNING_ALLOWED=NO build
     done
     ;;
@@ -39,12 +39,12 @@ case "${1:-}" in
     mkdir "$output"
     for spec in 'iOS|generic/platform=iOS|iphoneos' 'macOS|generic/platform=macOS|macosx'; do
       IFS='|' read -r platform destination sdk <<< "$spec"
-      xcodebuild -project ROMarr.xcodeproj -scheme "ROMarr-$platform" -configuration Release \
+      xcodebuild -project ROMarrNG.xcodeproj -scheme "ROMarr-$platform" -configuration Release \
         -destination "$destination" -derivedDataPath "$derived" CODE_SIGNING_ALLOWED=NO \
         "MARKETING_VERSION=$version" "CURRENT_PROJECT_VERSION=$build" build
-      app="$derived/Build/Products/Release-$sdk/ROMarr.app"
+      app="$derived/Build/Products/Release-$sdk/ROMarrNG.app"
       if [[ $platform == macOS ]]; then
-        app="$derived/Build/Products/Release/ROMarr.app"
+        app="$derived/Build/Products/Release/ROMarrNG.app"
         plist="$app/Contents/Info.plist"
       else
         plist="$app/Info.plist"

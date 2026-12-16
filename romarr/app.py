@@ -2687,6 +2687,9 @@ class ROMarr:
         catalog = getattr(self, "catalog_store", None)
         if catalog is not None:
             catalog.close()
+        store = getattr(self, "store", None)
+        if isinstance(store, Store):
+            store.close()
         handler = getattr(self, "_log_handler", None)
         if handler is not None:
             logging.getLogger().removeHandler(handler)
