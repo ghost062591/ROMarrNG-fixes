@@ -1,5 +1,18 @@
 # Changelog
 
+## [0.16.1] - 2026-12-16
+
+### User-facing changes
+
+#### Added
+
+- **Library:** Open Pass the pad on Stats to run a local tournament. Rotate the starter each round, give players a handicap, choose high or low score, undo a mistake or run a rematch. The scoreboard stays in this browser tab.
+
+#### Fixed
+
+- **Library:** Renamed downloads now match active requests more reliably and retain their translation folders. Library metadata refresh, Switch identification, optional update and DLC routing, frontend import previews and authenticated archive downloads work again. SeerrNG requests retain their status when a download is replaced.
+- **Release Pipeline:** Docker release validation now follows the build for the exact release tag and commit. If that build fails, validation reports the failed run immediately. The Proxmox updater stages code and dependencies together and can roll back a failed switch without restoring stale library state.
+
 ## [0.16.0] - 2026-12-16
 
 - Try patches with a copy of your save in a fresh directory. Verify the patch order and resulting game against a saved recipe. Point your emulator at the trial save and state folders before launching.
