@@ -7,6 +7,7 @@ none of them survives into any file of the downloadable archive.
 
 from __future__ import annotations
 
+import base64
 import io
 import json
 import zipfile
@@ -21,7 +22,8 @@ FAKE_QBIT_PASS = "hunter2-fake-qbit-password"
 FAKE_TOKEN = "fake-metadata-token-ZZZ999"
 FAKE_URL_PASS = "urlpass-FAKE-1234"
 FAKE_BEARER = "FAKEBEARERTOKENabcdef123456"
-FAKE_JWT = "eyJFAKEHEADER12345.eyJFAKEPAYLOAD6789.FAKESIGNATURE_abc"
+FAKE_JWT = ".".join(base64.urlsafe_b64encode(part).decode().rstrip("=")
+                    for part in (b'{"alg":"fixture"}', b'{"sub":"test-user"}', b"sample-signature"))
 FAKE_EMAIL = "someone.fake@example.invalid"
 FAKE_USER = "Fakeperson"
 
@@ -169,7 +171,7 @@ def test_bundle_keeps_the_diagnostic_value(service):
     client = settings["download_clients"][0]
     assert client["type"] == "qbittorrent"
     assert client["enable"] is True
-    assert "127.0.0.1:9" in client["url"]
+    assert client["url"] == "********"  # retain type and enabled state, redact connection details
     assert "ROMarr" in members["README.txt"]
     env = json.loads(members["environment.json"])
     assert "version" in env and "python" in env

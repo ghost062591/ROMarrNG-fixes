@@ -177,10 +177,10 @@ def test_rs256_without_cryptography_over_https_falls_back_to_channel_trust(
     silently and not refused."""
     client = _client(token_url="https://idp.example.com/token/")
 
-    def no_crypto(name):
+    def no_crypto(name, *args, **kwargs):
         if name == "cryptography":
             raise ImportError("not installed")
-        return real_import(name)
+        return real_import(name, *args, **kwargs)
 
     real_import = __import__
     monkeypatch.setattr("builtins.__import__", no_crypto)
@@ -197,10 +197,10 @@ def test_rs256_without_cryptography_over_http_is_refused(monkeypatch):
     client = OidcClient(issuer="http://idp.lan/o/romarr/", client_id="romarr",
                         token_url="http://idp.lan/o/romarr/token/")
 
-    def no_crypto(name):
+    def no_crypto(name, *args, **kwargs):
         if name == "cryptography":
             raise ImportError("not installed")
-        return real_import(name)
+        return real_import(name, *args, **kwargs)
 
     real_import = __import__
     monkeypatch.setattr("builtins.__import__", no_crypto)

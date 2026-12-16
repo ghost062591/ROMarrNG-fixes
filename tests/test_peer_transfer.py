@@ -240,20 +240,13 @@ def linked(tmp_path, monkeypatch):
     ant_lib = tmp_path / "pc_roms"
     (ant_lib / "psx").mkdir(parents=True)
     borb = ROMarr({"ROMARR_DATA": str(tmp_path / "server" / "romarr.json"),
-                   "LIBRARY_PATH": str(borb_lib), "ROMARR_API_KEY": "bk"})
+                   "LIBRARY_PATH": str(borb_lib), "ROMARR_API_KEY": "bk"}, start_background=False)
     ant = ROMarr({"ROMARR_DATA": str(tmp_path / "pc" / "romarr.json"),
-                  "LIBRARY_PATH": str(ant_lib), "ROMARR_API_KEY": "ak"})
+                  "LIBRARY_PATH": str(ant_lib), "ROMARR_API_KEY": "ak"}, start_background=False)
     ant.store.put_item("libraries", {"type": "folder", "name": "PC ROMs",
                                      "path": str(ant_lib), "is_default": True, "enable": True})
     ant.reload_libraries()
-    # The tests set each shelf by hand, so the background library read must
-    # be finished first: left running, it can publish the real (empty)
-    # folder over the shelf a test just set. Slower runners, macOS above
-    # all, hit that race.
-    for service in (borb, ant):
-        service.close()
-        service._count_thread.join(timeout=30)
-        assert not service._count_thread.is_alive()
+    # Keep the manual snapshots stable while leaving both catalogues open.
     borb._library_cache = ([Game(id="1", name="Final Fantasy VII (USA)", platform="Sony PlayStation",
                                  platform_slug="psx")], 9e18, "")
     ant._library_cache = ([], 9e18, "")
@@ -275,6 +268,8 @@ def linked(tmp_path, monkeypatch):
         for srv in servers:
             srv.shutdown()
             srv.server_close()
+        for service in (borb, ant):
+            service.close()
 
 
 def test_a_whole_disc_game_is_copied_checked_and_filed(linked):

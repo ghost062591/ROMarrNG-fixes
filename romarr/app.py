@@ -2252,6 +2252,10 @@ class ROMarr:
         self.play_time = PlayTime(self.play_journal, self._play_time_enabled)
         self.scheduler = Scheduler()
         self.manual_uploads = manual_upload.ManualUploads(self.store.path.parent)
+        self.scheduler.add(
+            "MetadataEnrichment", "Identify games and refresh artwork",
+            lambda: 900 if self.store.settings.get("metadata_auto_identify", False) else 0,
+            self.start_metadata_enrichment)
         self.scheduler.add("ManualUploadCleanup", "Remove expired browser uploads",
                            lambda: 3600, self.manual_uploads.prune)
         self.scheduler.add(
@@ -21246,6 +21250,8 @@ def make_handler(service: ROMarr):
                 # The file itself is capped at 20 MiB by the parser. Leave a
                 # little room for the surrounding JSON request envelope.
                 limit, error = 21 << 20, "frontend import too large"
+            elif path == "/api/v1/backlog/screenshot":
+                limit = SCREENSHOT_MAX_BYTES * 4 // 3 + 64 * 1024
             elif path == "/api/v1/capture":
                 limit, error = CAPTURE_MAX_BODY, "capture too large"
             if length > limit:

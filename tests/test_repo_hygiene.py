@@ -53,7 +53,7 @@ def test_the_readme_still_opens_with_what_romarr_is():
     # The page may open inside a centred <div>; what matters is that the first
     # heading names the product and the tagline follows straight after it.
     first = next(line for line in head.splitlines() if line.startswith("# "))
-    assert first.rstrip().endswith("ROMarr"), first
+    assert first.rstrip().endswith("ROMarrNG"), first
     assert "arr for games" in head
 
 

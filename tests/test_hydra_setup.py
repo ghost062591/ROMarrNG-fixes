@@ -293,8 +293,19 @@ def test_a_search_without_a_platform_asks_the_hydra_source_too(tmp_path):
     assert found["items"][0]["platform"] == "gbc"
 
 
-def test_the_proof_script_checks_saves_searches_grabs_and_imports(tmp_path):
+def test_the_proof_script_checks_saves_searches_grabs_and_imports(tmp_path, monkeypatch):
     """scripts/hydra_proof.py, end to end, exactly as docs/HYDRA.md runs it."""
+    # The production download client accepts public addresses only. Limit
+    # this fixture transport to the proof server's two local resources.
+    class FixtureSession(requests.Session):
+        def get(self, url, **kwargs):
+            from urllib.parse import urlsplit
+            endpoint = urlsplit(url)
+            assert endpoint.hostname == "127.0.0.1"
+            assert endpoint.path in {"/robots.txt", "/" + proof.FIXTURE_FILE}
+            return super().get(url, allow_redirects=False, **kwargs)
+
+    monkeypatch.setattr("romarr.downloaders.PublicSession", FixtureSession)
     proof = _proof_module()
     service, base, httpd = _service(tmp_path)
     library, downloads = tmp_path / "roms", tmp_path / "downloads"

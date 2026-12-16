@@ -15,13 +15,7 @@ Find games, verify ROMs, and import them into your library.
 [![Downloads](https://img.shields.io/github/downloads/snapetech-org/ROMarrNG/total)](https://github.com/snapetech-org/ROMarrNG/releases)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue)](LICENSE)
 [![GHCR](https://img.shields.io/badge/ghcr.io-snapetech-org%2Fromarrng-2496ED?logo=docker&logoColor=white)](https://github.com/snapetech-org/ROMarrNG/pkgs/container/romarr)
-[![GG Requestz](https://img.shields.io/badge/Companion-GG_Requestz-8A2BE2?logo=gamepad&logoColor=white)](https://github.com/XTREEMMAK/ggrequestz)
-[![RomM Ecosystem](https://img.shields.io/badge/Ecosystem-RomM-blue?logo=gamepad&logoColor=white)](https://github.com/rommapp/romm)
-[![Argosy Compatible](https://img.shields.io/badge/Frontend-Argosy_Launcher-purple?logo=android&logoColor=white)](https://github.com/rommapp/argosy-launcher)
-[![r/romm](https://img.shields.io/badge/Reddit-r%2Fromm-FF4500?logo=reddit&logoColor=white)](https://www.reddit.com/r/romm)
-[![r/arr](https://img.shields.io/badge/Reddit-r%2Farr-FF4500?logo=reddit&logoColor=white)](https://www.reddit.com/r/arr)
 
-[![Android APK](https://img.shields.io/badge/Android-Download_APK-2EA043?style=for-the-badge&logo=android&logoColor=white)](https://github.com/snapetech-org/ROMarrNG/releases/latest)
 **Chrome & ChromeOS:** [ROMarrNG Companion](docs/CHROME.md) can scan pages and optionally send links to your server. Its ZIP ships with ROMarrNG releases; it is not listed in either store yet.
 
 **If ROMarrNG saves you time, [give it a ⭐ on GitHub](https://github.com/snapetech-org/ROMarrNG/stargazers).** Stars are how other self-hosters find it.
@@ -65,6 +59,16 @@ bash -c "$(curl -fsSL https://raw.githubusercontent.com/snapetech-org/ROMarrNG/m
 | **Synology, QNAP, Asustor** | `.spk` (Synology), `.qpkg` (QNAP) and `romarr_<version>_any.apk` (Asustor NAS — not Android) on the [latest release](https://github.com/snapetech-org/ROMarrNG/releases/latest); [NAS guide](docs/NAS.md) |
 
 More choices, Docker Compose and first-run steps are under [Install](#install) below.
+
+## Works with
+
+[![GG Requestz](https://img.shields.io/badge/Companion-GG_Requestz-8A2BE2?logo=gamepad&logoColor=white)](https://github.com/XTREEMMAK/ggrequestz)
+[![RomM Ecosystem](https://img.shields.io/badge/Ecosystem-RomM-blue?logo=gamepad&logoColor=white)](https://github.com/rommapp/romm)
+[![Argosy Compatible](https://img.shields.io/badge/Frontend-Argosy_Launcher-purple?logo=android&logoColor=white)](https://github.com/rommapp/argosy-launcher)
+[![r/romm](https://img.shields.io/badge/Reddit-r%2Fromm-FF4500?logo=reddit&logoColor=white)](https://www.reddit.com/r/romm)
+[![r/arr](https://img.shields.io/badge/Reddit-r%2Farr-FF4500?logo=reddit&logoColor=white)](https://www.reddit.com/r/arr)
+
+[![Android APK](https://img.shields.io/badge/Android-Download_APK-2EA043?style=for-the-badge&logo=android&logoColor=white)](https://github.com/snapetech-org/ROMarrNG/releases/latest)
 
 ## A quick look
 

@@ -58,7 +58,7 @@ def test_every_catalog_key_is_text_the_ui_shows():
             assert isinstance(value, str) and value.strip(), (path.name, key)
             # A literal apostrophe in a JS string is escaped in source, but
             # the rendered text and its catalog key omit the backslash.
-            assert (key in capability_names or key in source
+            assert (key in capability_names or key in romarr.ui.UI_SOURCE_TO_ID or key in source
                     or key in unescape(source).replace(r"\'", "'")), (
                 f"{path.name}: {key!r} is not in the UI"
             )

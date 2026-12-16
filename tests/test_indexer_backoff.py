@@ -241,6 +241,8 @@ def test_timeout_reaches_every_driver_and_configuration_schema(kind):
     if kind != "prowlarr":
         client = build_indexer({"type": kind, "url": "https://host/api", "timeout": "17"})
         reply = Response()
+        if kind == "internetarchive":
+            reply.json = lambda: {"response": {"numFound": 0}}
         if kind == "hydra":   # a Hydra source is JSON, not a feed
             from romarr.hydra import clear_cache
             clear_cache()

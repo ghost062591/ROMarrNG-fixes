@@ -56,8 +56,9 @@ def install_trusted_startup() -> None:
                 paths.append(value)
         # Editable/user-site installs need their resolved trusted source roots;
         # importing .pth hooks would reintroduce pre-confinement execution.
-        for name in ("rom_hub", "rom_hub_sdk"):
-            package = importlib.import_module(name)
+        import rom_hub
+        import rom_hub_sdk
+        for package in (rom_hub, rom_hub_sdk):
             origin = getattr(package, "__file__", None)
             if not origin:
                 raise RuntimeError("ROM Hub package location cannot be verified")
@@ -74,3 +75,8 @@ def install_trusted_startup() -> None:
         if host.subprocess is not subprocess:
             raise RuntimeError("unsupported ROM Hub broker subprocess adapter")
         host.subprocess = _BrokerSubprocess(subprocess, paths)
+
+
+def trusted_interpreter_prefix() -> str:
+    """Return the absolute interpreter prefix for the isolated Hub child."""
+    return str(Path(sys.prefix).resolve(strict=True))

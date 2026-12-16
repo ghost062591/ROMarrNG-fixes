@@ -1,5 +1,6 @@
 """Test isolation for shared GitHub metadata state."""
 
+import os
 import weakref
 from collections import OrderedDict
 
@@ -87,7 +88,6 @@ def unmanaged_update_channel(monkeypatch):
 @pytest.hookimpl(tryfirst=True)
 def pytest_runtest_logreport(report):
     """Bound failure text in CI's private JUnit file before pytest serializes it."""
-    import os
 
     if report.failed and os.environ.get("ROMARR_CI_COMPACT_FAILURES") == "1":
         # A single UI assertion can contain megabytes of generated HTML.

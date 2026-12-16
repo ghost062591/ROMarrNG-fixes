@@ -16,7 +16,12 @@ def test_modern_sony_import_preserves_package(tmp_path, name, slug, ext):
     platform = resolve(name)
     assert platform.slug == slug
     source = tmp_path / ("Homebrew" + ext)
-    source.write_bytes(b"synthetic package for import test")
+    if ext == ".zip":
+        import zipfile
+        with zipfile.ZipFile(source, "w") as archive:
+            archive.writestr("eboot.bin", b"synthetic package for import test")
+    else:
+        source.write_bytes(b"synthetic package for import test")
     results = import_rom(source, platform, tmp_path / "library")
     assert len(results) == 1 and results[0].ok
     assert results[0].destination.read_bytes() == source.read_bytes()

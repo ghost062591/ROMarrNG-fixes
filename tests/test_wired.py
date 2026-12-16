@@ -57,6 +57,9 @@ def imported_names(path: pathlib.Path) -> set[str]:
 def reachable() -> set[str]:
     """Everything app.py imports, plus what those modules import."""
     seen = imported_names(ROOT / "app.py")
+    # The separately shipped playset CLI has its own executable entry point.
+    if 'if __name__ == "__main__":' in (ROOT / "playset.py").read_text(encoding="utf-8"):
+        seen.add("playset")
     frontier = list(seen)
     while frontier:
         name = frontier.pop()

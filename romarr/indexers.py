@@ -1176,7 +1176,7 @@ def build_indexer(cfg: dict):
     timeout = indexer_timeout(cfg)
 
     if driver == "internetarchive":
-        return InternetArchiveIndexer(name=name)
+        return InternetArchiveIndexer(name=name, timeout=timeout)
     if not cfg.get("url"):
         return None
     if driver == "rss":
@@ -1315,6 +1315,7 @@ INDEXER_TYPES = {
                 "files through Direct HTTP. No URL or API key is needed.",
         "fields": [
             INDEXER_FIELD("name", "Name", default="Internet Archive"),
+            _TIMEOUT_FIELD,
             INDEXER_FIELD("enable", "Enable", "bool", True),
         ],
     },

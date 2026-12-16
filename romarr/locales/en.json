@@ -912,5 +912,17 @@
   "Use the host-provided VirusTotal key for direct and unpacked-file scans": "Use the host-provided VirusTotal key for direct and unpacked-file scans",
   "VirusTotal API key": "VirusTotal API key",
   "VirusTotal detection threshold": "VirusTotal detection threshold",
-  "Your ROMarr asks for a claim code: eight characters your friend sends separately. It is not in this link and expires after 15 minutes.": "Your ROMarr asks for a claim code: eight characters your friend sends separately. It is not in this link and expires after 15 minutes."
+  "Your ROMarr asks for a claim code: eight characters your friend sends separately. It is not in this link and expires after 15 minutes.": "Your ROMarr asks for a claim code: eight characters your friend sends separately. It is not in this link and expires after 15 minutes.",
+  "Patches": "Patches",
+  "Change password": "Change password",
+  "Confirm authenticator code": "Confirm authenticator code",
+  "Current authenticator or recovery code, if enabled": "Current authenticator or recovery code, if enabled",
+  "Current password (for security changes)": "Current password (for security changes)",
+  "Reveal provider key": "Reveal provider key",
+  "Revoke other sessions": "Revoke other sessions",
+  "Rotate provider key": "Rotate provider key",
+  "SeerrNG provider key": "SeerrNG provider key",
+  "Switch updates folder": "Switch updates folder",
+  "Switch DLC folder": "Switch DLC folder",
+  "Automatically identify games and artwork": "Automatically identify games and artwork"
 }

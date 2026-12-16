@@ -7,8 +7,7 @@ import subprocess
 import sys
 import threading
 import time
-import urllib.error
-import urllib.request
+import requests
 from pathlib import Path
 
 from http.server import ThreadingHTTPServer
@@ -184,7 +183,7 @@ def test_651_http_async_igir_job_and_concurrent_409(tmp_path: Path, monkeypatch)
     lib = tmp_path / "library"
     lib.mkdir()
     svc = ROMarr({
-        "ROMARR_CONFIG": str(tmp_path / "data"),
+        "ROMARR_DATA": str(tmp_path / "state.json"),
         "ROMARR_LIBRARY": str(lib),
         "ROMARR_API_KEY": "test-key",
     }, defer_dats=True)
@@ -194,40 +193,20 @@ def test_651_http_async_igir_job_and_concurrent_409(tmp_path: Path, monkeypatch)
     t.start()
     hdrs = {"Content-Type": "application/json", "X-Api-Key": "test-key"}
     try:
-        req = urllib.request.Request(
-            f"http://127.0.0.1:{port}/api/v1/hub/igir",
-            data=json.dumps({"dry_run": True, "async": True}).encode("utf-8"),
-            headers=hdrs,
-            method="POST",
-        )
-        with urllib.request.urlopen(req, timeout=5) as resp:
-            assert resp.status == 202
-            body = json.loads(resp.read().decode("utf-8"))
+        url = f"http://127.0.0.1:{port}/api/v1/hub/igir"
+        payload = {"dry_run": True, "async": True}
+        response = requests.post(url, headers=hdrs, json=payload, timeout=5)
+        assert response.status_code == 202
+        body = response.json()
         assert body["status"] == "running"
         job_id = body["job_id"]
         assert started.wait(timeout=5)
 
         # Second concurrent request is rejected with 409 Conflict
-        req2 = urllib.request.Request(
-            f"http://127.0.0.1:{port}/api/v1/hub/igir",
-            data=json.dumps({"dry_run": True, "async": True}).encode("utf-8"),
-            headers=hdrs,
-            method="POST",
-        )
-        try:
-            urllib.request.urlopen(req2, timeout=5)
-            raise AssertionError("Expected HTTP 409 for concurrent Igir run")
-        except urllib.error.HTTPError as err:
-            assert err.code == 409
-
+        assert requests.post(url, headers=hdrs, json=payload, timeout=5).status_code == 409
         gate.set()
         for _ in range(50):
-            poll_req = urllib.request.Request(
-                f"http://127.0.0.1:{port}/api/v1/hub/igir?job_id={job_id}",
-                headers={"X-Api-Key": "test-key"},
-            )
-            with urllib.request.urlopen(poll_req, timeout=5) as poll:
-                state = json.loads(poll.read().decode("utf-8"))
+            state = requests.get(url, params={"job_id": job_id}, headers=hdrs, timeout=5).json()
             if state["status"] != "running":
                 break
             time.sleep(0.05)

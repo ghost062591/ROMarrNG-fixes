@@ -317,6 +317,8 @@ def test_retrobat_uses_system_folders_and_keeps_switch_generations_separate(tmp_
         result = service.adopt(str(source), platform)
         assert result["ok"], result
         assert (root / folder / filename).read_bytes() == payload
+    retrobat.rescan()
+    retrobat.scan_slice()
     assert retrobat.count() == len(cases)
 
 

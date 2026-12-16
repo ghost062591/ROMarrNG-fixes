@@ -5,8 +5,7 @@ import base64
 import datetime as dt
 import json
 import threading
-import urllib.error
-import urllib.request
+from http.client import HTTPConnection
 from http.server import ThreadingHTTPServer
 
 import pytest
@@ -81,22 +80,22 @@ def server(tmp_path):
     service = ROMarr({"ROMARR_DATA": str(tmp_path / "s.json"), "ROMARR_API_KEY": "k"})
     httpd = ThreadingHTTPServer(("127.0.0.1", 0), make_handler(service))
     threading.Thread(target=httpd.serve_forever, daemon=True).start()
-    yield f"http://127.0.0.1:{httpd.server_address[1]}"
+    yield httpd.server_port
     httpd.shutdown()
     httpd.server_close()
 
 
 def call(base, path, body=None, raw=False):
     data = None if body is None else json.dumps(body).encode()
-    req = urllib.request.Request(base + path, data=data, method="POST" if data else "GET")
-    req.add_header("X-Api-Key", "k")
-    req.add_header("Content-Type", "application/json")
+    conn = HTTPConnection("127.0.0.1", base, timeout=10)
     try:
-        with urllib.request.urlopen(req, timeout=10) as r:
-            payload = r.read()
-            return r.status, (r.headers, payload) if raw else json.loads(payload)
-    except urllib.error.HTTPError as exc:
-        return exc.code, json.loads(exc.read() or b"{}")
+        conn.request("POST" if data else "GET", path, body=data,
+                     headers={"X-Api-Key": "k", "Content-Type": "application/json"})
+        r = conn.getresponse()
+        payload = r.read()
+        return r.status, (r.headers, payload) if raw else json.loads(payload or b"{}")
+    finally:
+        conn.close()
 
 
 def test_routes_round_trip(server):
@@ -134,10 +133,14 @@ def test_routes_refuse_bad_uploads(server):
 
 
 def test_an_oversized_upload_is_refused_before_it_is_read(server):
-    big = b"x" * (MAX_IMAGE_BYTES * 4 // 3 + 70 * 1024)
-    req = urllib.request.Request(server + "/api/v1/backlog/screenshot", data=big, method="POST")
-    req.add_header("X-Api-Key", "k")
-    req.add_header("Content-Type", "application/json")
-    with pytest.raises(urllib.error.HTTPError) as exc:
-        urllib.request.urlopen(req, timeout=20)
-    assert exc.value.code == 413
+    # Send the headers without a body, then signal EOF to the bounded discard loop.
+    import socket
+    conn = HTTPConnection("127.0.0.1", server, timeout=5)
+    try:
+        conn.request("POST", "/api/v1/backlog/screenshot", headers={
+            "X-Api-Key": "k", "Content-Type": "application/json",
+            "Content-Length": str(MAX_IMAGE_BYTES * 4 // 3 + 70 * 1024)})
+        conn.sock.shutdown(socket.SHUT_WR)
+        assert conn.getresponse().status == 413
+    finally:
+        conn.close()

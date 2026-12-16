@@ -1719,7 +1719,7 @@ def _theme_control_html() -> str:
         '<button id="chat-fab-restore" type="button" hidden>Show AI Chat button</button>'
         '</div></details>'
         '<a id="github-star-link" class="nav rail-community" href="https://github.com/snapetech-org/ROMarrNG" '
-        'target="_blank" rel="noopener noreferrer" aria-describedby="github-star-goal">'
+        'target="_blank" rel="noopener noreferrer">'
         '<span aria-hidden="true">★</span><span>Star us on GitHub</span></a>'
         '<div id="fork-links" style="margin:8px 10px 4px;display:flex;flex-direction:column;gap:4px;">'
         '<a class="nav" href="https://github.com/snapetech-org/ROMarrNG/releases" target="_blank" rel="noopener noreferrer">ROMarrNG releases ↗</a>'
@@ -11083,6 +11083,11 @@ RENDER.media=()=>settingsPage('Media Management',
   +chk('reconcile_after_import','Reconcile Wanted aliases against verified library files after an import',SETTINGS.reconcile_after_import!==false)
   +`</details>`
   +`<details class="adv"><summary>Advanced: Switch NSZ/XCI compression &amp; multi-part package folders</summary>`
+  +chk('switch_auto_route',interfaceMarkup('ui.route-switch-updates-and-dlc-by-titl.5147945bf6'),SETTINGS.switch_auto_route)
+  +`<div class="help" style="margin:-6px 0 12px" data-i18n-key="ui.reads-embedded-switch-ids-and-versio.3430617925">Reads embedded Switch IDs and versions when available, with filename fallback and TitleDB lookup. Optional keys enable encrypted metadata. Identification does not verify package bytes. Routing requires one update or DLC, with complete embedded metadata or corroborated filename evidence and no conflicts.</div>`
+  +fld('switch_updates_dir','Switch updates folder',SETTINGS.switch_updates_dir||'Updates')
+  +fld('switch_dlc_dir','Switch DLC folder',SETTINGS.switch_dlc_dir||'DLC')
+  +chk('metadata_auto_identify','Automatically identify games and artwork',SETTINGS.metadata_auto_identify)
   +chk('switch_attach_extras','File Switch updates and DLC inside their game\'s folder (update/, dlc/) when the game already has one',SETTINGS.switch_attach_extras!==false)
   +chk('compress_switch_imports','Compress Switch imports (NSP to NSZ) through Compressatorium; the original is removed only after the compressed file verifies',SETTINGS.compress_switch_imports)
   +chk('compress_switch_xci','Also compress XCI imports to XCZ',SETTINGS.compress_switch_xci)
@@ -11870,10 +11875,11 @@ RENDER.libraries=async()=>{
   // Answering is not the same as usable. A RomM whose credentials had
   // expired answered its heartbeat and rejected every read, so this said
   // "connected" while nothing could be read out of it.
-  const state=l=>!l.ok?'<span class="dot down"></span>unreachable'
-    :l.readable===false?'<span class="dot down"></span>cannot read'
-    :!l.path_exists?'<span class="dot warn"></span>path missing'
-    :'<span class="dot up"></span>connected';
+  const stateLabel=l=>!l.ok?'Unreachable'
+    :l.readable===false?'Cannot read'
+    :!l.path_exists?'Path missing':'Connected';
+  const state=l=>'<span class="dot '+(!l.ok||l.readable===false?'down':!l.path_exists?'warn':'up')
+    +'"></span>'+interfaceMarkup(stateLabel(l));
   // catches_rest is the server's answer (route_library): the default, or the
   // first library when none is marked. Reading is_default alone called that
   // first library unused while every import went to it.
@@ -12702,6 +12708,26 @@ RENDER.status=async()=>{
     </div>
     </div><div class="status-action-group"><div><h4>Or Export for a Frontend</h4></div>
     <div class="row" style="flex-wrap:wrap;gap:8px" id="fe-row"></div>
+    <hr style="border:0;border-top:1px solid var(--line);margin:18px 0">
+    <h4>Import frontend metadata</h4>
+    <p class="help">Preview a ROMarr, LaunchBox, Playnite or ES-DE/EmulationStation file against a complete local folder scan. ROMarr never moves ROMs or fetches imported artwork URLs.</p>
+    <div class="row" style="flex-wrap:wrap;gap:8px;align-items:center">
+      <select id="fe-import-format" aria-label="Frontend format"></select>
+      <select id="fe-import-library" aria-label="Local folder library"></select>
+      <input type="file" id="fe-import-file" accept=".json,.xml,application/json,application/xml,text/xml">
+      <input id="fe-source-prefix" placeholder="Source path prefix for absolute paths (optional)">
+      <input id="fe-relative-prefix" placeholder="Relative path prefix under library root (optional)">
+      <input id="fe-default-platform" placeholder="Default platform if the file omits it">
+      <select id="fe-conflict-policy" aria-label="Metadata conflict policy">
+        <option value="keep">Keep existing metadata</option>
+        <option value="replace">Replace conflicting metadata</option>
+      </select>
+      <button class="btn" id="fe-import-preview">Preview import</button>
+      <button class="btn ghost" id="fe-import-commit" disabled>Apply preview</button>
+    </div>
+    <div id="fe-import-msg" class="testline"></div>
+    <div id="fe-import-results"></div>
+
     </div>
     </div>
     ${ggrequestzCard(g)}
@@ -15572,7 +15598,7 @@ RENDER.manualimport=async()=>{
            +'<td><span lang="und" dir="auto">'+esc(x.filename)+'</span></td>'
            +'<td><select class="mi-pf">'+opts(x.platform)+'</select></td>'
            +'<td class="help" style="margin:0">'+esc(x.reason)+'</td>'
-           +'<td>'+(x.hollow?'<span class="pill" style="background:var(--bad);color:#2a0b0b" title="'+esc(x.hollow)+'">EMPTY FILE</span><br>':'')+verdict(x.verdict)+headerPill(x)+'</td>'
+           +'<td>'+(x.hollow?'<span class="pill" lang="und" dir="auto" style="background:var(--bad);color:var(--bad-ink)" '+manualDiagnosticTitle(x.hollow)+'>'+interfaceMarkup('ui.empty-file.0045fa2e36')+'</span><br>':'')+verdict(x.verdict)+headerPill(x)+'</td>'
            +'<td><button class="btn mi-go">Import</button>'
            +((x.patch_sidecars||[]).length
              ?'<div><select class="mi-sidecar" aria-label="Matching patch">'

@@ -575,13 +575,14 @@ def _plugin_runtime_context(process) -> dict:
     # tempfile.mkdtemp creates this private to the owning process user (0700).
     # Python <3.14 with -S resolves sysconfig against the base interpreter.
     # Include only the parent interpreter's installation paths, never cwd.
+    from .plugin_safety import trusted_interpreter_prefix
     child_env = {
         "HOME": str(scratch),
         "TMPDIR": str(scratch),
         "TEMP": str(scratch),
         "TMP": str(scratch),
         "PYTHONPATH": str(runtime_dir),
-        "ROMARR_HUB_PYTHON_PREFIX": sys.prefix,
+        "ROMARR_HUB_PYTHON_PREFIX": trusted_interpreter_prefix(),
         "PYTHONNOUSERSITE": "1",
         "PYTHONDONTWRITEBYTECODE": "1",
         "ROMARR_HUB_LANDLOCK": "1",

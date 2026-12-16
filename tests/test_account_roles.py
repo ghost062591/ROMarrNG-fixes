@@ -28,6 +28,8 @@ def server(tmp_path):
 
     def call(method, path, *, user=None, body=None, headers=None):
         request_headers = dict(headers or {})
+        if method not in {"GET", "HEAD"}:
+            request_headers.setdefault("Origin", f"http://127.0.0.1:{httpd.server_port}")
         if user:
             request_headers["Remote-User"] = user
         if body is not None:

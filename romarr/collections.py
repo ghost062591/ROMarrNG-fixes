@@ -473,8 +473,8 @@ def explain(dat: Dat, winner: Game, group: list[Game],
         parts.append(f"region {order[rank].upper()} is {rank + 1} of "
                      f"{len(order)} in your preference")
     else:
-        parts.append("no dump matched your preferred regions, so the set "
-                     "keeps this one rather than losing the game")
+        parts.append("no dump matched your preferred regions, so the set keeps "
+                     "this one rather than losing the game")
     because = "; ".join(parts)
     if not winner.cloneof:
         because += "; it is the parent dump"

@@ -1104,7 +1104,7 @@ def judge(release: Release, wanted: str,
                 return Judgement(-400, verdict=f"less than {min_seeders} seeders on a public tracker ({release.seeders} seeders)")
             add(-20, "no seeders (private tracker, often temporary)")
         else:
-            add(min(release.seeders, 20) * 2, f"{release.seeders} seeders")
+            add(min(release.seeders, 20) * 2, f"seeders: {release.seeders}")
     elif release.protocol == "usenet" and profile is not None:
         refusal = usenet_age_refusal(release, profile)
         if refusal:

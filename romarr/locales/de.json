@@ -910,5 +910,17 @@
   "Use the host-provided VirusTotal key for direct and unpacked-file scans": "Den vom Host bereitgestellten VirusTotal-Schlüssel zum Prüfen direkter und entpackter Dateien verwenden",
   "VirusTotal API key": "VirusTotal-API-Schlüssel",
   "VirusTotal detection threshold": "VirusTotal-Erkennungsschwelle",
-  "Your ROMarr asks for a claim code: eight characters your friend sends separately. It is not in this link and expires after 15 minutes.": "Ihr ROMarr fragt nach einem Bestätigungscode. Ihr Freund sendet Ihnen die acht Zeichen separat. Der Code steht nicht im Link und läuft nach 15 Minuten ab."
+  "Your ROMarr asks for a claim code: eight characters your friend sends separately. It is not in this link and expires after 15 minutes.": "Ihr ROMarr fragt nach einem Bestätigungscode. Ihr Freund sendet Ihnen die acht Zeichen separat. Der Code steht nicht im Link und läuft nach 15 Minuten ab.",
+  "Patches": "Patches",
+  "Change password": "Passwort ändern",
+  "Confirm authenticator code": "Authenticator-Code bestätigen",
+  "Current authenticator or recovery code, if enabled": "Aktueller Authenticator- oder Wiederherstellungscode, falls aktiviert",
+  "Current password (for security changes)": "Aktuelles Passwort (für Sicherheitsänderungen)",
+  "Reveal provider key": "Anbieterschlüssel anzeigen",
+  "Revoke other sessions": "Andere Sitzungen beenden",
+  "Rotate provider key": "Anbieterschlüssel erneuern",
+  "SeerrNG provider key": "SeerrNG-Anbieterschlüssel",
+  "Switch updates folder": "Ordner für Switch-Updates",
+  "Switch DLC folder": "Ordner für Switch-DLC",
+  "Automatically identify games and artwork": "Spiele und Bilder automatisch erkennen"
 }

@@ -21,7 +21,8 @@ def _first_screen() -> str:
 
 def test_first_screen_shows_at_most_five_badges():
     head = _first_screen()
-    for label in ("iOS & macOS TestFlight Beta", "Android Google Play Beta", "Windows Microsoft Store"):
+    assert len(BADGE.findall(head)) <= 5
+    for label in ("Tests and images", "Release", "Downloads", "License: MIT", "GHCR"):
         assert f"[![{label}]" in head, label
 
 
@@ -37,10 +38,10 @@ def test_tour_gif_is_above_the_install_steps():
 
 
 def test_moved_badges_still_live_in_works_with():
-    head = _first_screen()
-    for name in ("GHCR", "RomM Ecosystem", "Unraid Community Apps", "Android APK",
-                 "Open Collective", "CodeQL", "Windows Microsoft Store", "Cartridge Player"):
-        assert f"[![{name}]" in head, name
+    section = README.split("## Works with", 1)[1].split("\n## ", 1)[0]
+    for name in ("RomM Ecosystem", "Android APK", "GG Requestz", "Argosy Compatible"):
+        assert f"[![{name}]" in section, name
+        assert f"[![{name}]" not in _first_screen()
 
 
 def test_star_history_chart_is_shown():

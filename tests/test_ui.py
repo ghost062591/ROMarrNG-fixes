@@ -645,10 +645,11 @@ def test_issue_122_platform_placeholder_defaults_and_dropdown_display():
     assert "if(o.disabled && o.value==='') continue;" in html
 
 
-def test_sidebar_promotes_github_above_android_beta():
+def test_sidebar_links_to_the_fork_and_its_downloads():
     html = page()
-    assert html.index('id="github-star-link"') < html.index('id="github-star-goal"') < html.index('Android Beta')
-    assert "1,000" in html
+    assert html.index('id="github-star-link"') < html.index('id="fork-links"')
+    assert 'href="https://github.com/snapetech-org/ROMarrNG/releases"' in html
+    assert 'Android Beta' not in html
     assert 'href="#reports"' in html
 
 

@@ -4,8 +4,7 @@ from __future__ import annotations
 
 import json
 import threading
-import urllib.error
-import urllib.request
+import requests
 from http.server import ThreadingHTTPServer
 
 import pytest
@@ -26,16 +25,9 @@ def server(tmp_path):
 
 
 def call(base, path, body=None):
-    req = urllib.request.Request(base + path, method="POST" if body is not None else "GET")
-    req.add_header("X-Api-Key", "k")
-    if body is not None:
-        req.add_header("Content-Type", "application/json")
-        req.data = json.dumps(body).encode()
-    try:
-        with urllib.request.urlopen(req, timeout=10) as r:
-            return r.status, json.loads(r.read())
-    except urllib.error.HTTPError as exc:
-        return exc.code, json.loads(exc.read() or b"{}")
+    response = requests.request("POST" if body is not None else "GET", base + path,
+                                headers={"X-Api-Key": "k"}, json=body, timeout=10)
+    return response.status_code, response.json()
 
 
 def test_add_wanted_unmonitored_then_monitor(server):
@@ -132,15 +124,16 @@ def test_igdb_search_is_never_sent_with_sort():
 
     def fake(cfg, endpoint, body, strict=False):
         seen["body"] = body
-        return []
+        return [{"id": 1, "name": "Correct platform", "platforms": [{"id": 8}]},
+                {"id": 2, "name": "Wrong platform", "platforms": [{"id": 9}]}]
     orig = metadata.igdb_query
     metadata.igdb_query = fake
     try:
-        metadata.igdb_catalog_search({"client_id": "x", "token": "y"}, 'ze"lda', 5, 0, [8])
+        games, _ = metadata.igdb_catalog_search({"client_id": "x", "token": "y"}, 'ze"lda', 5, 0, [8])
     finally:
         metadata.igdb_query = orig
     assert 'search "ze\\"lda"' in seen["body"] and "sort " not in seen["body"]
-    assert "platforms = (8)" in seen["body"]
+    assert [game["title"] for game in games] == ["Correct platform"]
 
 
 def test_non_latin_titles_remain_distinct(server):

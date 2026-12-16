@@ -1421,6 +1421,9 @@ def _source_for(download: Path, platform: Platform | None = None, *,
             # Flat ZIPs retain their existing reader, including streaming
             # verification. Only ZIPs containing another ZIP need an index.
             non_dirs = [info.filename.lower() for info in archive.infolist() if not info.is_dir()]
+            # A Vita homebrew package is a ZIP with an executable at its root.
+            if platform and platform.slug == "psvita" and "eboot.bin" in non_dirs:
+                return _PathSource(download)
             nested_zip = any(name.endswith(".zip") for name in non_dirs)
             nested_mixed = any(name.endswith((".7z", ".rar")) for name in non_dirs)
         # A nested ZIP may be a required Windows installer payload. Keep it
@@ -2227,6 +2230,11 @@ def _import_rom_from_source(source, candidates, chosen_sets, download, platform,
                     key = normalized.casefold()
                     parents = {parent.as_posix().casefold() for parent in path.parents
                                if parent.as_posix() != "."}
+                    if key in folded and not chosen.preserve_paths and platform.media != "digital":
+                        name = path.name
+                        raise ValueError(
+                            f"two files in this download are both called {name!r} "
+                            f"({folded[key]!r} and {member!r}); refusing to guess which one the game needs")
                     if (key in folded or key in folded_dirs
                             or any(parent in folded for parent in parents)):
                         raise ValueError(
