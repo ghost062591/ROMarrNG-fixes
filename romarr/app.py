@@ -3566,84 +3566,10 @@ class ROMarr:
         while fetching the file. Keep this in sync when Media Management is
         saved, without rebuilding live clients.
         """
-        out = dict(self.store.settings)
-        installed_channel = self._installed_update_channel()
-        if installed_channel:
-            out["update_channel"] = installed_channel
-        out["update_channel_managed"] = bool(installed_channel)
-        from .oidc import signature_verification_enabled
-        out["account_roles_enabled"] = self.account_inbox is not None
-        out["oidc_signature_verification_requested"] = signature_verification_enabled(
-            out, self._env)
-        # An MDM client's form shows the plugin's settings once they are the
-        # ones in force, so what is edited is what runs.
-        from . import mdm_plugin
-        mdm_now = mdm_plugin.settings()
-        out["download_clients"] = [redact(mdm_plugin.apply(c, mdm_now))
-                                   for c in out.get("download_clients", [])]
-        out["indexers"] = [redact_indexer(i) for i in out.get("indexers", [])]
-        out["libraries"] = [redact_library(lib) for lib in out.get("libraries", [])]
-        # General Settings shows the configured, enabled qBittorrent clients.
-        # The legacy _qbit_url is only the startup environment value.
-        qbit_urls = []
+        mappings = self.store.settings.get("remote_path_mappings") or []
         for client in self.clients:
-            if not isinstance(client, QBittorrent):
-                continue
-            url = str(client._config.base_url or "")
-            if not url:
-                continue
-            try:
-                parts = urlsplit(url)
-            except ValueError:
-                continue
-            # A pasted URL can contain embedded credentials; never expose them.
-            netloc = parts.netloc.rsplit("@", 1)[-1]
-            qbit_urls.append(urlunsplit((parts.scheme, netloc, parts.path, "", "")))
-        out["_qbit_urls"] = qbit_urls
-        # The two settings that ARE the credential. Removed by name rather
-        # than by a leading-underscore rule, because the other underscore keys
-        # (`_prowlarr_url`, `_romm_url`, `_stream_url`) are deliberately shown
-        # -- a rule would have hidden the wrong half of them.
-        # `_peers` carries one bearer token per relationship. It is removed
-        # here by name for the same reason as the two above: the underscore
-        # is a naming convention, not a boundary, and `_romm_url` proves the
-        # convention is not a reliable one to filter on.
-        out["github_token_set"] = bool(str(out.get("_github_token") or "").strip())
-        out["nexus_mods_api_key_set"] = bool(str(out.get(nexus_mods.SETTING_KEY) or "").strip())
-        for secret in ("_api_key", "_password_hash", "_peers",
-                       "_oidc_client_secret", "_github_token", nexus_mods.SETTING_KEY):
-            out.pop(secret, None)
-        # Everything else that carries a credential, by the same masking the
-        # dedicated endpoints already use. The dedicated endpoints masked these;
-        # this one did not, so GET/PUT /api/v1/config returned the IGDB token,
-        # notification webhook URLs and import-list keys in the clear.
-        for key, fields in MASKED_ITEM_FIELDS.items():
-            if isinstance(out.get(key), list):
-                out[key] = [mask_item(item, fields) for item in out[key]]
-        out.pop("owned_devices", None)
-        # Handheld Sync keeps its RomM token in its own secret store; only its
-        # two plain settings are ever shown here, whatever an old file holds.
-        handheld = out.get("handheld_sync")
-        if isinstance(handheld, dict):
-            out["handheld_sync"] = {k: handheld[k] for k in ("projections_root", "romm_url")
-                                    if k in handheld}
-        out.pop("giveaway_history", None)
-        for item in out.get("import_lists", []):
-            if isinstance(item, dict):
-                item.pop("owned_snapshot", None)
-        for key, value in list(out.items()):
-            if (isinstance(value, str) and value
-                    and any(t in key.lower() for t in _SECRET_KEY_WORDS)):
-                out[key] = SECRET_MASK
-        if "@" in str(out.get("redis_url") or ""):
-            # A Redis address can carry its password (redis://:pw@host).
-            out["redis_url"] = SECRET_MASK
-        if isinstance(out.get("chat_agent"), dict):
-            # The chat agent's provider key is nested, so the rule above misses it.
-            chat = dict(out["chat_agent"])
-            chat["api_key"] = SECRET_MASK if chat.get("api_key") else ""
-            out["chat_agent"] = chat
-        return out
+            if hasattr(client, "path_mappings"):
+                client.path_mappings = mappings
 
     @staticmethod
     def _restore_list_sync_fields(item: dict, stored: dict) -> None:
@@ -7176,10 +7102,128 @@ class ROMarr:
 
     def safe_settings(self) -> dict:
         """Return public settings with credentials and internal metadata removed."""
-        out = redact_settings(self.store.settings, public=True)
+        out = dict(self.store.settings)
+        installed_channel = self._installed_update_channel()
+        if installed_channel:
+            out["update_channel"] = installed_channel
+        out["update_channel_managed"] = bool(installed_channel)
+        from .oidc import signature_verification_enabled
+        out["account_roles_enabled"] = self.account_inbox is not None
+        out["oidc_signature_verification_requested"] = signature_verification_enabled(
+            out, self._env)
+        # An MDM client's form shows the plugin's settings once they are the
+        # ones in force, so what is edited is what runs.
+        from . import mdm_plugin
+        mdm_now = mdm_plugin.settings()
+        out["download_clients"] = [redact(mdm_plugin.apply(c, mdm_now))
+                                   for c in out.get("download_clients", [])]
+        out["indexers"] = [redact_indexer(i) for i in out.get("indexers", [])]
+        out["libraries"] = [redact_library(lib) for lib in out.get("libraries", [])]
+        # General Settings shows the configured, enabled qBittorrent clients.
+        # The legacy _qbit_url is only the startup environment value.
+        qbit_urls = []
+        for client in self.clients:
+            if not isinstance(client, QBittorrent):
+                continue
+            url = str(client._config.base_url or "")
+            if not url:
+                continue
+            try:
+                parts = urlsplit(url)
+            except ValueError:
+                continue
+            # A pasted URL can contain embedded credentials; never expose them.
+            netloc = parts.netloc.rsplit("@", 1)[-1]
+            qbit_urls.append(urlunsplit((parts.scheme, netloc, parts.path, "", "")))
+        out["_qbit_urls"] = qbit_urls
+        # The two settings that ARE the credential. Removed by name rather
+        # than by a leading-underscore rule, because the other underscore keys
+        # (`_prowlarr_url`, `_romm_url`, `_stream_url`) are deliberately shown
+        # -- a rule would have hidden the wrong half of them.
+        # `_peers` carries one bearer token per relationship. It is removed
+        # here by name for the same reason as the two above: the underscore
+        # is a naming convention, not a boundary, and `_romm_url` proves the
+        # convention is not a reliable one to filter on.
+        out["github_token_set"] = bool(str(out.get("_github_token") or "").strip())
+        out["nexus_mods_api_key_set"] = bool(str(out.get(nexus_mods.SETTING_KEY) or "").strip())
+        for secret in ("_api_key", "_password_hash", "_peers",
+                       "_oidc_client_secret", "_github_token", nexus_mods.SETTING_KEY):
+            out.pop(secret, None)
+        # Everything else that carries a credential, by the same masking the
+        # dedicated endpoints already use. The dedicated endpoints masked these;
+        # this one did not, so GET/PUT /api/v1/config returned the IGDB token,
+        # notification webhook URLs and import-list keys in the clear.
+        for key, fields in MASKED_ITEM_FIELDS.items():
+            if isinstance(out.get(key), list):
+                out[key] = [mask_item(item, fields) for item in out[key]]
+        out.pop("owned_devices", None)
+        # Handheld Sync keeps its RomM token in its own secret store; only its
+        # two plain settings are ever shown here, whatever an old file holds.
+        handheld = out.get("handheld_sync")
+        if isinstance(handheld, dict):
+            out["handheld_sync"] = {k: handheld[k] for k in ("projections_root", "romm_url")
+                                    if k in handheld}
+        out.pop("giveaway_history", None)
+        for item in out.get("import_lists", []):
+            if isinstance(item, dict):
+                item.pop("owned_snapshot", None)
+        for key, value in list(out.items()):
+            if (isinstance(value, str) and value
+                    and any(t in key.lower() for t in _SECRET_KEY_WORDS)):
+                out[key] = SECRET_MASK
+        if "@" in str(out.get("redis_url") or ""):
+            # A Redis address can carry its password (redis://:pw@host).
+            out["redis_url"] = SECRET_MASK
+        if isinstance(out.get("chat_agent"), dict):
+            # The chat agent's provider key is nested, so the rule above misses it.
+            chat = dict(out["chat_agent"])
+            chat["api_key"] = SECRET_MASK if chat.get("api_key") else ""
+            out["chat_agent"] = chat
         out.pop("library_metadata", None)
-        out.pop("_oidc_client_secret", None)
-        return out
+        return redact_settings(out, public=True)
+
+    def apply_settings(self, candidate):
+        # Config and restore never replace authentication identity, including
+        # a recovery code consumed while the request body was being prepared.
+        with self.security_lock, self.store._lock:
+            candidate = dict(candidate)
+            for key in IDENTITY_KEYS:
+                if key in self.store.settings:
+                    candidate[key] = self.store.settings[key]
+                else:
+                    candidate.pop(key, None)
+            from .settings_security import validate_settings
+            validate_settings(candidate, DEFAULT_SETTINGS)
+            # Constructors validate their client-specific configuration before
+            # any candidate is durable. They do not call remote services.
+            for group, build in (("download_clients", build_client),
+                                 ("indexers", build_indexer),
+                                 ("libraries", build_library_from_config)):
+                for cfg in candidate.get(group, []):
+                    if cfg.get("enable", True):
+                        build(cfg)
+            ReleaseProfile.from_settings(candidate)
+            Metadata(candidate.get("metadata_providers", []))
+            previous = dict(self.store.settings)
+            self.store.replace_settings(candidate)
+            try:
+                self.reload_clients()
+                self.reload_libraries()
+                self.reload_metadata()
+                self.reload_policy()
+                self.reload_dats(str(candidate.get("dat_path") or ""))
+                if candidate.get("library_path"):
+                    self.library = Path(candidate["library_path"])
+                self._apply_remote_path_mappings()
+            except Exception:
+                self.store.replace_settings(previous)
+                self.reload_clients()
+                self.reload_libraries()
+                self.reload_metadata()
+                self.reload_policy()
+                self.reload_dats(str(previous.get("dat_path") or ""))
+                self.library = Path(previous["library_path"])
+                raise
 
     def verify_second_factor(self, code) -> bool:
         with self.security_lock, self.store._lock:
@@ -8240,7 +8284,7 @@ class ROMarr:
                 and not getattr(self, "_library_partial", False))
         )
         cached_rows = 0
-        if not on_disk and (platform or not slug):
+        if not on_disk and not inventory_error and (platform or not slug):
             games = self._library_cache[0] or ()
             for game in games:
                 if not self._is_local(game) or (platform and self._slug_of(game) != slug):
@@ -18566,6 +18610,9 @@ def make_handler(service: ROMarr):
                     self.send_header("Content-Length", str(len(body)))
                     self.end_headers()
                     return self.wfile.write(body)
+            if not browser_mutation_allowed(self, service):
+                self.close_connection = True
+                return self._json(403, {"error": "cross-origin mutation refused"})
             if path == "/api/v1/widget":
                 # Dashboards send a header, never a credential in a logged URL.
                 # Require it independently of the browser's auth mode.
@@ -18885,14 +18932,14 @@ def make_handler(service: ROMarr):
                     },
                 })
             if route.path == "/api/v1/integration/requests":
-                requests = sorted(
+                request_rows = sorted(
                     service.store.list_seerr_requests(),
                     key=lambda row: (row.updated_at, row.external_request_id),
                     reverse=True,
                 )
                 return self._json(200, {
                     "requests": [_seerr_request_view(service, row)
-                                 for row in requests],
+                                 for row in request_rows],
                 })
             if route.path == "/api/v1/integration/requests/current":
                 current = service.store.latest_seerr_request()
@@ -19467,6 +19514,12 @@ def make_handler(service: ROMarr):
                     return self._json(400, {"error": str(exc)})
             if route.path == "/api/v1/backup":
                 include = query.get("secrets", ["0"])[0] in ("1", "true", "yes")
+                if include:
+                    with service.security_lock:
+                        if not self._fresh_security_auth({
+                                "password": self.headers.get("X-ROMarr-Password"),
+                                "totp": self.headers.get("X-ROMarr-TOTP")}):
+                            return self._json(401, {"error": "fresh administrator authentication required"})
                 return self._json(200, make_backup(service.store.settings,
                                                    include_secrets=include,
                                                    cipher=service.store.state_crypto))
@@ -23569,6 +23622,8 @@ def make_handler(service: ROMarr):
                         if "update_channel" in body and service._installed_update_channel():
                             body.pop("update_channel")
                         try:
+                            if "library_path" in body and not isinstance(body["library_path"], str):
+                                raise ValueError("library_path must be a string")
                             updated = service.store.update_settings(body)
                         except OSError:
                             return self._json(503, {"error": ("Could not save settings to the state database; retry after it is available."
@@ -23640,6 +23695,15 @@ def _mdm_status() -> dict:
 
 
 def serve(port: int = 6868, env: dict[str, str] | None = None):
+    bind_env = env if env is not None else os.environ
+    cert, key = bind_env.get("ROMARR_SSL_CERT", ""), bind_env.get("ROMARR_SSL_KEY", "")
+    context = None
+    if cert or key:
+        import ssl
+        if not cert or not key:
+            raise ValueError("ROMARR_SSL_CERT and ROMARR_SSL_KEY must both be configured")
+        context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        context.load_cert_chain(cert, key)
     service = ROMarr(env, defer_dats=True)
     # Reconcile integration rows that were mid-dispatch when the server
     # died: if the external platform still wants them, reset to searching
@@ -23649,7 +23713,6 @@ def serve(port: int = 6868, env: dict[str, str] | None = None):
     except Exception:
         log.exception("integration recovery skipped (non-fatal)")
 
-    bind_env = env if env is not None else os.environ
     # All ROM Hub plugins and downloaders are strictly opt-in from self-hosted
     # forges (git.romarr.app, git.moveweight.com, git.blizzhackers.net).
     # ROMarr does not auto-install any plugins on startup.
@@ -23667,27 +23730,8 @@ def serve(port: int = 6868, env: dict[str, str] | None = None):
         )
     httpd = BoundedThreadingHTTPServer((host, port), make_handler(service))
 
-    # Native HTTPS, for installs with no reverse proxy in front. Both
-    # variables or neither: half a cert is a typo, and refusing to boot over
-    # a typo would take the whole service down -- so it logs, serves HTTP,
-    # and the operator reads why.
-    e = env if env is not None else os.environ
-    host = e.get("ROMARR_HOST", "0.0.0.0")
-    # A configured TLS endpoint must never silently become plaintext.
-    context = None
-    scheme = "http"
-    cert, key = e.get("ROMARR_SSL_CERT", ""), e.get("ROMARR_SSL_KEY", "")
-    if cert or key:
-        import ssl
-        try:
-            context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
-            context.load_cert_chain(certfile=cert, keyfile=key or None)
-            httpd.tls_context = context
-            scheme = "https"
-        except (OSError, ssl.SSLError) as err:
-            log.error("could not load ROMARR_SSL_CERT/ROMARR_SSL_KEY (%s); "
-                      "serving plain HTTP", err)
-
+    httpd.tls_context = context
+    scheme = "https" if context else "http"
     log.info("ROMarr listening on %s://%s:%d, library=%s",
              scheme, host, port, service.library)
     if service.load_dats_in_background():

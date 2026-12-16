@@ -93,6 +93,9 @@ def _post(url: str, *, data: bytes | None = None, headers: dict | None = None,
     _last.reason = ""
     _last.status = 0
     try:
+        parts = urllib.parse.urlsplit(url)
+        if parts.scheme not in ("https", "http") or not parts.hostname:
+            raise ValueError("expected an HTTP or HTTPS endpoint")
         request = urllib.request.Request(url, data=data, method=method)
     except ValueError as exc:
         _last.reason = f"not a usable URL ({exc})"
@@ -101,6 +104,8 @@ def _post(url: str, *, data: bytes | None = None, headers: dict | None = None,
     for name, value in (headers or {}).items():
         request.add_header(name, value)
     try:
+        # Only HTTP(S) webhook endpoints are accepted above.
+        # nosemgrep: python.lang.security.audit.dynamic-urllib-use-detected.dynamic-urllib-use-detected
         with urllib.request.urlopen(request, timeout=TIMEOUT) as response:
             _last.status = response.status
             return 200 <= response.status < 300
@@ -122,7 +127,7 @@ def _post(url: str, *, data: bytes | None = None, headers: dict | None = None,
             pass
         _last.reason = f"the endpoint answered HTTP {exc.code}{detail}"
         log.warning("notification to %s rejected: HTTP %s",
-                    _safe(url), response.status_code)
+                    _safe(url), exc.code)
     except ValueError as exc:
         _last.reason = f"not a usable URL ({exc.__class__.__name__})"
         log.warning("notification not sent: %s", _last.reason)
@@ -606,5 +611,5 @@ def send_test(cfg: dict) -> tuple[bool, str]:
     except Exception as exc:
         return False, f"failed: {exc.__class__.__name__}"
     if ok:
-        return True, "Delivered"
+        return True, "test notification delivered"
     return False, "Not delivered: " + (getattr(_last, "reason", "") or "unknown error")

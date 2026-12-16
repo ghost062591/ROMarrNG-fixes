@@ -4,7 +4,7 @@ import zipfile
 import zlib
 
 from romarr.app import ROMarr
-from romarr.collections import PRESENT_UNKNOWN, PRESENT_VERIFIED
+from romarr.collections import PRESENT_BAD, PRESENT_UNKNOWN, PRESENT_VERIFIED
 from romarr.dat import Dat, Game as DatGame, Rom
 from romarr.libraries import Game
 
@@ -14,6 +14,14 @@ def service_with(tmp_path, games=None, *, partial=False, error=""):
     if games is not None:
         service._publish_library(games, error, partial=partial)
     return service
+
+
+def folder_service(tmp_path):
+    library = tmp_path / "library"
+    library.mkdir()
+    service = service_with(tmp_path)
+    service.game_libraries = [({"name": "L", "type": "folder", "path": str(library)}, object())]
+    return service, library
 
 
 def test_ownership_uses_the_complete_snapshot_beyond_the_first_page(tmp_path):
@@ -44,7 +52,7 @@ def test_ownership_is_scoped_to_the_selected_platform(tmp_path):
 def test_it_falls_back_to_the_shelf_when_there_is_no_directory(tmp_path):
     """A server-backed library ROMarr cannot list on disk still gets an
     answer, just a partial one."""
-    service, library = service_with(tmp_path)
+    service, library = folder_service(tmp_path)
     service._library_cache = ([
         *(Game(id=str(i), name=f"NES Friend {i} (USA)", platform="nes")
           for i in range(125)),
@@ -97,9 +105,11 @@ def test_bad_dump_verdict_is_preserved(tmp_path):
     ])
     service.store.record(Event(kind="imported", game="Metroid (USA)",
                                platform="nes", detail="bad-dump: /x/y"))
+    assert service._present_titles("nes")["Metroid (USA)"] == PRESENT_BAD
+
 
 def test_an_empty_platform_directory_is_not_an_error(tmp_path):
-    service, library = service_with(tmp_path)
+    service, library = folder_service(tmp_path)
     (library / "snes").mkdir()
     assert service._present_titles("snes") == {}
 
@@ -108,7 +118,7 @@ def test_a_nested_library_is_read_from_its_roms_folder(tmp_path):
     """Structure B files ROMs in <root>/<platform>/roms. The planner scanned
     <root>/<platform>, found only the `roms` directory, and reported every
     title as missing (issue #34)."""
-    service, library = service_with(tmp_path)
+    service, library = folder_service(tmp_path)
     service.game_libraries = [({"name": "L", "type": "folder",
                                 "path": str(library), "layout": "nested"},
                                object())]
@@ -122,7 +132,7 @@ def test_a_nested_library_is_read_from_its_roms_folder(tmp_path):
 
 
 def test_a_flat_library_is_unchanged_by_the_layout_fix(tmp_path):
-    service, library = service_with(tmp_path)
+    service, library = folder_service(tmp_path)
     (library / "ps2").mkdir()
     (library / "ps2" / "Manhunt (Europe).iso").write_text("x")
 
@@ -137,7 +147,7 @@ def test_a_game_filed_in_a_subfolder_counts_as_present(tmp_path):
     itself read as missing -- so a collection batch queued a fresh download
     of a game already on disk.
     """
-    service, library = service_with(tmp_path)
+    service, library = folder_service(tmp_path)
     platform = library / "snes"
     (platform / "Nintendo").mkdir(parents=True)
     (platform / "Nintendo" / "Chrono Trigger (USA).sfc").write_text("x")
@@ -153,7 +163,7 @@ def test_a_game_filed_in_a_subfolder_counts_as_present(tmp_path):
 def test_translations_subfolder_contents_are_seen(tmp_path):
     """keep-both policy files T-En patches under Translations/; the planner
     must see the titles there or it re-downloads every patched game."""
-    service, library = service_with(tmp_path)
+    service, library = folder_service(tmp_path)
     trans = library / "snes" / "Translations"
     trans.mkdir(parents=True)
     (trans / "Final Fantasy VI (USA) (T-En).sfc").write_text("x")
@@ -162,7 +172,7 @@ def test_translations_subfolder_contents_are_seen(tmp_path):
 
 
 def test_a_deep_disc_set_answers_to_its_directory_name(tmp_path):
-    service, library = service_with(tmp_path)
+    service, library = folder_service(tmp_path)
     disc = library / "psx" / "Square" / "Final Fantasy VII (USA)"
     disc.mkdir(parents=True)
     (disc / "FF7 (USA) (Disc 1).bin").write_text("x")
@@ -176,7 +186,7 @@ def test_a_deep_disc_set_answers_to_its_directory_name(tmp_path):
 
 def test_collection_preview_and_queue_recognize_renamed_zips(tmp_path):
     """The SNES preview identifies dumps whose archive names omit DAT tags."""
-    service, library = service_with(tmp_path)
+    service, library = folder_service(tmp_path)
     folder = library / "snes"
     folder.mkdir()
     records = {
@@ -222,7 +232,7 @@ def test_collection_preview_and_queue_recognize_renamed_zips(tmp_path):
 
 def test_a_dat_filename_matches_case_insensitively_with_variant_tags(tmp_path):
     """Exact region and revision still matter when matching by name."""
-    service, library = service_with(tmp_path)
+    service, library = folder_service(tmp_path)
     folder = library / "snes"
     folder.mkdir()
     (folder / "chrono trigger (usa) (rev 1).7z").touch()
@@ -234,7 +244,7 @@ def test_a_dat_filename_matches_case_insensitively_with_variant_tags(tmp_path):
 
 def test_zip_headers_do_not_guess_from_ambiguous_or_partial_dumps(tmp_path):
     """A CRC shared by variants, a single track and a multi-ROM ZIP are ambiguous."""
-    service, library = service_with(tmp_path)
+    service, library = folder_service(tmp_path)
     folder = library / "snes"
     folder.mkdir()
     games = {}
@@ -260,7 +270,7 @@ def test_zip_headers_do_not_guess_from_ambiguous_or_partial_dumps(tmp_path):
 
 def test_a_zip_using_an_unsupported_version_does_not_abort_the_preview(tmp_path):
     """ZIP metadata that this Python cannot parse is skipped."""
-    service, library = service_with(tmp_path)
+    service, library = folder_service(tmp_path)
     folder = library / "snes"
     folder.mkdir()
     name, data = "Game (USA)", b"cart data"
@@ -281,7 +291,7 @@ def test_nds_zip_preview_matches_trimmed_rom_with_documentation(tmp_path):
     """A renamed ZIP can identify the selected DAT dump by its padded CRC."""
     from romarr.dat import hash_bytes
 
-    service, library = service_with(tmp_path)
+    service, library = folder_service(tmp_path)
     folder = library / "nds"
     folder.mkdir()
     payload = b"A" + bytes((7 << 20) - 1)
@@ -304,7 +314,7 @@ def test_an_unverified_import_note_is_not_a_verified_presence(tmp_path):
     """"— unverified: not in any loaded DAT" contains the word verified (#505)."""
     from romarr.store import Event
 
-    service, library = service_with(tmp_path)
+    service, library = folder_service(tmp_path)
     platform = library / "nes"
     platform.mkdir()
     (platform / "Contra (USA).nes").write_text("x")
