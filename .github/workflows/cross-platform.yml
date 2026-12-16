@@ -847,6 +847,19 @@ jobs:
             python -m playwright install chromium
           fi
 
+      - name: Permit sandboxed Playwright Chromium on Ubuntu
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          if [[ $(cat /proc/sys/kernel/apparmor_restrict_unprivileged_userns 2>/dev/null) == 1 ]]; then
+            sudo apparmor_parser -r <<'PROFILE'
+          abi <abi/4.0>,
+          include <tunables/global>
+          profile playwright-headless /home/runner/.cache/ms-playwright/chromium_headless_shell-*/chrome-headless-shell-linux64/chrome-headless-shell flags=(unconfined) {
+            userns,
+          }
+          PROFILE
+          fi
       - name: Require rclone and browser cases to pass without skips
         shell: bash
         run: |

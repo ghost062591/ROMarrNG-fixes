@@ -30,6 +30,19 @@ jobs:
           python -m pip install --require-hashes --only-binary=:all: --no-binary=rom-hub -r locks/ci.txt
           python -m pip install --require-hashes --only-binary=:all: -r locks/browser-ci.txt
           python -m playwright install --with-deps chromium
+      - name: Permit sandboxed Playwright Chromium on Ubuntu
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          if [[ $(cat /proc/sys/kernel/apparmor_restrict_unprivileged_userns 2>/dev/null) == 1 ]]; then
+            sudo apparmor_parser -r <<'PROFILE'
+          abi <abi/4.0>,
+          include <tunables/global>
+          profile playwright-headless /home/runner/.cache/ms-playwright/chromium_headless_shell-*/chrome-headless-shell-linux64/chrome-headless-shell flags=(unconfined) {
+            userns,
+          }
+          PROFILE
+          fi
       - name: Test download, conversion, and resumable upload
         shell: bash
         run: |

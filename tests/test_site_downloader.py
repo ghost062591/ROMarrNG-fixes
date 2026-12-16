@@ -24,6 +24,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from types import SimpleNamespace
 
 import pytest
+import requests
 
 from romarr import browser, downloaders
 from romarr.downloaders import (
@@ -753,11 +754,17 @@ def test_the_referer_the_browser_sends_is_one_it_actually_earned(tmp_path):
     threading.Thread(target=server.serve_forever, daemon=True).start()
     try:
         page = f"http://127.0.0.1:{server.server_address[1]}/game/42"
-        client = build_client({"type": "browser", "save_path": str(tmp_path / "dl"),
-                               "delay": 0})
-        assert client.add(page, name="Contra (USA)")
-        done = client.completed()
-        assert done, json.dumps(client._read())
+        # Only this fixture serves robots.txt on loopback. Production's
+        # PublicSession deliberately refuses local destinations.
+        with requests.Session() as session:
+            session.trust_env = False
+            client = SiteDownloader(
+                SiteConfig(save_path=str(tmp_path / "dl"), mode="browser", delay=0),
+                session=session,
+            )
+            assert client.add(page, name="Contra (USA)")
+            done = client.completed()
+            assert done, json.dumps(client._read())
     finally:
         server.shutdown()
 
