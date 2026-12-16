@@ -61,6 +61,7 @@ def _expanded_translations(values: dict[str, object]) -> dict[str, object]:
 
 UI_LABELS = {message["source"]: _expanded_translations(message["translations"])
              for message in UI_MESSAGES.values()}
+PAD_JS = Path(__file__).with_name("pass-pad.mjs").read_text(encoding="utf-8").replace("export function ", "function ")
 I18N_RUNTIME = Path(__file__).with_name("i18n_runtime.js").read_text(encoding="utf-8")
 
 
@@ -8971,6 +8972,7 @@ RENDER.stats=async()=>{
       <div id="rl-out" style="margin-top:8px"></div>
       <details id="never-backlog" style="margin-top:8px"><summary>Never-played backlog</summary>
         <div id="never-backlog-out" aria-live="polite"></div></details></div>
+    <details class="card stats-full-help"><summary>Pass the pad</summary><div id="pad-scoreboard"></div></details>
     <div class="card stats-full-help"><h3>Stats Card and Friends</h3>
       <p class="help">Save a picture of your stats to share. Linked friends show up on the leaderboard if they turn on
         <b>Share my stats with friends</b> in Settings → General.</p>
@@ -9133,6 +9135,8 @@ RENDER.stats=async()=>{
     statsResults.leaderboard=out.innerHTML;
   };
   lb.onclick=loadLeaderboard;
+  const pad=$('#pad-scoreboard');
+  if(pad)mountPad(pad);
   const never=$('#never-backlog');
   if(never)never.ontoggle=async()=>{
     if(!never.open)return;
@@ -19143,7 +19147,7 @@ def page() -> str:
   </div>
 </aside>
 {_release_announcement()}
-<script>{JS}</script><script>{APP_BOOT}</script><script>{RELEASE_ANNOUNCEMENT_JS}</script></body></html>"""
+<script>{PAD_JS}</script><script>{JS}</script><script>{APP_BOOT}</script><script>{RELEASE_ANNOUNCEMENT_JS}</script></body></html>"""
 
 
 # ------------------------------------------------------------ the door in --
