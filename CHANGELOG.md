@@ -10,6 +10,7 @@
 
 #### Fixed
 
+- **Library:** The library WebSocket relay stays connected when the server has many files open. Android now includes the Pass the pad script needed at startup.
 - **Library:** Renamed downloads now match active requests more reliably and retain their translation folders. Library metadata refresh, Switch identification, optional update and DLC routing, frontend import previews and authenticated archive downloads work again. SeerrNG requests retain their status when a download is replaced.
 - **Release Pipeline:** Docker release validation now follows the build for the exact release tag and commit. If that build fails, validation reports the failed run immediately. The Proxmox updater stages code and dependencies together and can roll back a failed switch without restoring stale library state.
 

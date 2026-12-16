@@ -33,7 +33,7 @@ android {
 }
 tasks.register('stageROMarr', Sync) {
  from('../../../romarr') {
-  include '**/*.py', '**/*.json', 'i18n_runtime.js', 'oidc-provider-icons.svg', 'public_help.md'
+  include '**/*.py', '**/*.json', 'i18n_runtime.js', 'pass-pad.mjs', 'oidc-provider-icons.svg', 'public_help.md'
   exclude '_version.py'
  }
  into(layout.buildDirectory.dir('generated/python/romarr'))
