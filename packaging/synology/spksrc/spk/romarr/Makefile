@@ -5,8 +5,7 @@ SPK_ICON = src/romarr.png
 
 DEPENDS = cross/romarr
 
-# Pure Python: the server is the standard library plus requests, and every
-# wheel below is py3-none-any, so one package serves every DSM architecture.
+# A single SPK bundles CPython 3.12 wheels for both supported CPU families.
 override ARCH=noarch
 
 SPK_DEPENDS = "python312"
@@ -38,13 +37,16 @@ POST_STRIP_TARGET = romarr_extra_install
 
 include ../../mk/spksrc.spk.mk
 
-# spksrc's WHEELS machinery cross-compiles a Python per architecture, which a
-# noarch package has none of. Every wheel here is py3-none-any, so fetch them
-# as built and ship them in the wheelhouse that install_python_wheels reads.
+# DSM chooses compatible wheels locally without contacting an index.
 .PHONY: romarr_extra_install
 romarr_extra_install:
 	install -m 755 -d $(STAGING_DIR)/share/wheelhouse
 	pip3 download --disable-pip-version-check --no-deps --only-binary=:all: \
 	    --python-version 3.12 --implementation py --abi none --platform any \
 	    --dest $(STAGING_DIR)/share/wheelhouse --requirement src/requirements-pure.txt
-	install -m 644 src/requirements-pure.txt $(STAGING_DIR)/share/wheelhouse/requirements.txt
+	set -e; for cpu in x86_64 aarch64; do \
+	    pip3 download --disable-pip-version-check --no-deps --only-binary=:all: \
+	        --python-version 3.12 --implementation cp --abi cp312 --platform manylinux2014_$$cpu \
+	        --dest $(STAGING_DIR)/share/wheelhouse --requirement src/requirements-security.txt; \
+	done
+	cat src/requirements-pure.txt src/requirements-security.txt > $(STAGING_DIR)/share/wheelhouse/requirements.txt
