@@ -157,8 +157,26 @@ jobs:
           --root "$GITHUB_WORKSPACE" --private "$RUNNER_TEMP/romarr-evidence-private"
           --public "$RUNNER_TEMP/romarr-evidence-public"
 
+  native-arm64:
+    if: github.event_name != 'pull_request'
+    runs-on: ubuntu-24.04-arm
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ inputs.release_tag || github.event.release.tag_name || github.sha }}
+          persist-credentials: false
+      - name: Load the ROM Hub sandbox on a native ARM64 kernel
+        run: |
+          test "$(uname -m)" = aarch64
+          docker build --platform linux/arm64 --build-arg ROMARR_WITH_DISCORD=1 -t romarr:arm64-check .
+          docker run --rm --network none --cap-drop ALL --security-opt no-new-privileges \
+            --user 1000:1000 --entrypoint python romarr:arm64-check \
+            -c "from rom_hub.sandbox import install; install()"
+
   image:
-    needs: test
+    needs: [test, native-arm64]
     if: github.event_name != 'pull_request'
     runs-on: ubuntu-latest
     permissions:

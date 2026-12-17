@@ -188,7 +188,11 @@ def test_pull_request_image_validation_has_no_publish_permissions():
         job = docker["jobs"][name]
         assert job["if"] == "github.event_name != 'pull_request'"
         assert job["permissions"]["packages"] == "write"
-        assert job["needs"] == "test"
+        assert job["needs"] == (["test", "native-arm64"] if name == "image" else "test")
+    native = docker["jobs"]["native-arm64"]
+    assert native["runs-on"] == "ubuntu-24.04-arm"
+    assert native["permissions"] == {"contents": "read"}
+    assert "from rom_hub.sandbox import install; install()" in native["steps"][-1]["run"]
     scan = docker["jobs"]["scan-published-images"]
     assert scan["if"] == "github.event_name == 'push' && github.ref == 'refs/heads/main'"
     assert set(scan["needs"]) == {"image", "image-browser"}

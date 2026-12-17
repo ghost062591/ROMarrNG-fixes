@@ -17,7 +17,7 @@ def test_release_pipeline_uses_public_hosted_capacity():
             runners = {x["runner"] for x in matrix["include"]} if "include" in matrix else set(matrix["runner"])
             assert runners == {"ubuntu-24.04", "ubuntu-24.04-arm"}
         else:
-            assert job["runs-on"] in {"ubuntu-24.04", "ubuntu-latest"}
+            assert job["runs-on"] in {"ubuntu-24.04", "ubuntu-latest", "ubuntu-24.04-arm"}
     assert "test" in workflow["jobs"]["image"]["needs"]
     windows = yaml.safe_load((WORKFLOWS / "frontend-contracts.yml").read_text())
     assert windows["jobs"]["windows"]["runs-on"] == "windows-2025"

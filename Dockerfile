@@ -135,8 +135,15 @@ RUN rm -rf /usr/local/lib/python*/ensurepip \
 # another unconstrained image.
 RUN python -c "import pathlib,sysconfig; p=pathlib.Path(sysconfig.get_path('purelib'))/'pyseccomp.py'; s=p.read_text(); old='_libseccomp_path = ctypes.util.find_library(\"seccomp\")'; assert s.count(old)==1; p.write_text(s.replace(old, old+' or \"/usr/lib/libseccomp.so.2\"'))"
 
-# Every published architecture is built and exercised on a native CI runner.
-RUN python -c "import rom_hub, pyseccomp; from rom_hub.sandbox import install; install()"
+# A foreign process under user-mode QEMU cannot load a host kernel filter.
+# Always resolve the target binding. Native builds must load the real filter.
+ARG BUILDPLATFORM
+ARG TARGETPLATFORM
+RUN set -eu; \
+    python -c "import rom_hub, pyseccomp; from rom_hub.sandbox import install; assert pyseccomp.system_arch()"; \
+    if [ "$BUILDPLATFORM" = "$TARGETPLATFORM" ]; then \
+      python -c "from rom_hub.sandbox import install; install()"; \
+    fi
 
 WORKDIR /app
 COPY romarr/ /app/romarr/
