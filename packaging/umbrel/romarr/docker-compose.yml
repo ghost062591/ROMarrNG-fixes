@@ -8,8 +8,20 @@ services:
       PROXY_AUTH_WHITELIST: "/api/*"
 
   web:
-    image: ghcr.io/snapetech-org/romarrng:0.15.0@sha256:0000000000000000000000000000000000000000000000000000000000000000
+    image: ghcr.io/snapetech-org/romarrng:0.16.1@sha256:045511189d8a8e16b2ac2daae7b3ee4b6e14b859eaaccaf4edf9a5fb6b308b81
     restart: on-failure
+    read_only: true
+    cap_drop:
+      - ALL
+    # The root entrypoint needs these only to own /config and switch to PUID:PGID.
+    cap_add:
+      - CHOWN
+      - SETGID
+      - SETUID
+    security_opt:
+      - no-new-privileges:true
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,nodev,size=256m
     stop_grace_period: 1m
     volumes:
       - ${APP_DATA_DIR}/data/config:/config

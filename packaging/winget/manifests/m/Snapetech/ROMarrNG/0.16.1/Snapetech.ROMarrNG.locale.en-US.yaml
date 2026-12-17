@@ -1,0 +1,43 @@
+# yaml-language-server: $schema=https://aka.ms/winget-manifest.defaultLocale.1.28.0.schema.json
+
+PackageIdentifier: Snapetech.ROMarrNG
+PackageVersion: 0.16.1
+PackageLocale: en-US
+Publisher: Snapetech
+PublisherUrl: https://github.com/snapetech-org/ROMarrNG
+PublisherSupportUrl: https://github.com/snapetech-org/ROMarrNG/issues
+PrivacyUrl: https://github.com/snapetech-org/ROMarrNG/blob/main/docs/PRIVACY.md
+Author: Snapetech
+PackageName: ROMarrNG
+PackageUrl: https://github.com/snapetech-org/ROMarrNG
+License: MIT
+LicenseUrl: https://github.com/snapetech-org/ROMarrNG/blob/main/LICENSE
+Copyright: Copyright (c) 2026 Snapetech
+ShortDescription: The *arr for games. Request a title and ROMarr finds, downloads, verifies and files it into your game library.
+Description: |-
+  ROMarrNG searches the indexers you configure through Prowlarr, hands the best release to qBittorrent, SABnzbd or NZBGet, verifies what arrived against No-Intro and Redump, and files the game into RomM, Gaseous, Retrom or a plain folder tree for LaunchBox, Playnite, RetroArch and ES-DE.
+  The Windows app bundles its own Python backend and WebView2 runtime. It runs ROMarr on this PC (loopback only) or connects to a ROMarrNG server elsewhere on your network.
+  ROMarr includes no games or BIOS files.
+Moniker: romarr
+Tags:
+- arr
+- emulation
+- games
+- launchbox
+- playnite
+- prowlarr
+- retro
+- roms
+ReleaseNotes: |-
+  - Open Pass the pad on Stats to run a local tournament, rotate the starter, set handicaps and play a rematch. The scoreboard stays in the current browser tab.
+  - Renamed downloads now match active requests more reliably and keep their translation folders. SeerrNG requests retain their status when a download is replaced.
+  - Restored library metadata refresh, Switch identification, optional update and DLC routing, frontend import previews and authenticated archive downloads.
+  - Fixed Windows file imports and SQLite backup handling, macOS download cleanup, Android startup assets and Apple build paths. The library WebSocket relay also works when the server has many files open.
+  - Docker validation follows the exact release tag and commit. Container users upgrading from 0.14.27 should use the 0.16.1 images once published. The missing 0.15.0, 0.15.1 and 0.16.0 images have not been backfilled.
+  - The Proxmox updater stages code and dependencies together and can roll back a failed switch without restoring stale library state.
+ReleaseNotesUrl: https://github.com/snapetech-org/ROMarrNG/releases/tag/v0.16.1
+Documentations:
+- DocumentLabel: Getting started
+  DocumentUrl: https://github.com/snapetech-org/ROMarrNG/blob/main/docs/GETTING-STARTED.md
+ManifestType: defaultLocale
+ManifestVersion: 1.28.0

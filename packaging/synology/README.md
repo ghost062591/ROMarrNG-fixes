@@ -10,7 +10,7 @@ There are two packages. The user guide is [docs/NAS.md](../../docs/NAS.md#synolo
 
 ## The native package
 
-- **Architecture.** `noarch`, DSM 7.0+. It's pure Python on SynoCommunity's `python312` package, with requests and its four dependencies shipped as `py3-none-any` wheels and installed offline into a venv.
+- **Architecture.** The DSM 7 SPK bundles offline Python 3.12 wheels for x86-64 and ARM64. It requires SynoCommunity’s python312. For ARMv7 use the standard container image.
 - **Source.** The release tarball, checked against `cross/romarr/digests`. That's the same SHA-256 the Flatpak and Homebrew packages pin.
 - **Package user.** DSM runs it as `sc-romarr`. The install wizard asks for the games shared folder; DSM creates it and gives `sc-romarr` read/write through the `data-share` resource worker.
 - **State.** Everything lives in `/var/packages/romarr/var`: `romarr.json`, `rom-hub/`, `backends/`, and `romarr.env`, which is written once at install. DSM keeps that folder across upgrades.
