@@ -1,6 +1,6 @@
 pkgbase = romarrng
 	pkgdesc = Find, verify and file games into your library
-	pkgver = 0.15.0
+	pkgver = 0.16.1
 	pkgrel = 1
 	url = https://github.com/snapetech-org/ROMarrNG
 	arch = any
@@ -8,11 +8,14 @@ pkgbase = romarrng
 	depends = bash
 	depends = python
 	depends = python-requests
+	depends = python-defusedxml
+	depends = python-authlib
+	depends = python-pycryptodomex
 	depends = libarchive
 	optdepends = 7zip: import 7z and split RAR archives
-	source = romarrng-0.15.0.tar.gz::https://github.com/snapetech-org/ROMarrNG/archive/refs/tags/v0.15.0.tar.gz
+	source = romarrng-0.16.1.tar.gz::https://github.com/snapetech-org/ROMarrNG/archive/refs/tags/v0.16.1.tar.gz
 	source = romarrng
-	sha256sums = 0000000000000000000000000000000000000000000000000000000000000000
+	sha256sums = 4ba0b514bf8ce9e91e63b0089bde2d90260e7c4eb01e3e34f7bf0ba81f6f4018
 	sha256sums = 7d83a4f7b47cb5064677284563742c73e63cba1097bc774df288b974b5eebd8e
 
 pkgname = romarrng

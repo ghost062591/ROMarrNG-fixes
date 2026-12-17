@@ -2,14 +2,14 @@
 
 let
   inherit (pkgs) lib;
-  python = pkgs.python3.withPackages (ps: [ ps.requests ]);
+  python = pkgs.python3.withPackages (ps: [ ps.requests ps.defusedxml ps.authlib ps.pycryptodomex ]);
 in
 pkgs.stdenvNoCC.mkDerivation rec {
   pname = "romarrng";
-  version = "0.15.0";
+  version = "0.16.1";
   src = pkgs.fetchurl {
     url = "https://github.com/snapetech-org/ROMarrNG/archive/refs/tags/v${version}.tar.gz";
-    hash = "sha256-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=";
+    hash = "sha256-S6C1FL+M6ekeY7AIm94tkCYOfE6wHj40978LqB9vQBg=";
   };
 
   nativeBuildInputs = [ pkgs.makeWrapper ];
