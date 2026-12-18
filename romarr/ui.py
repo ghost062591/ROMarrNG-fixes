@@ -10949,6 +10949,8 @@ function settingsPage(title, help, body, after){
         : el.dataset.list ? el.value.split(',').map(s=>s.trim()).filter(Boolean)
         : el.value;
       });
+      const folderBox=document.getElementById('platform-folder-mappings');
+      if(folderBox) patch.platform_folder_mappings=readPlatformFolderRows(folderBox);
     }catch(err){toast(err.message||'Invalid DAT mapping');return;}
     const saved=await j('/api/v1/config',{method:'PUT',
       headers:{'content-type':'application/json'},body:JSON.stringify(patch)});
@@ -11002,6 +11004,17 @@ function wireInlineConfig(id, afterSave){
 }
 
 const mapLines=m=>(m||[]).map(x=>(x.remote||'')+' = '+(x.local||'')).join('\n');
+// Per-platform folder aliases: one row per {folder name -> platform slug}.
+const platformFolderRow=(folder,platform)=>`<div class="mapping-row platform-folder"
+    style="display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1fr) auto;gap:8px;margin-bottom:6px">
+    <input class="pf-folder" aria-label="Folder name" placeholder="Folder name, e.g. PS2 Games" value="${esc(folder)}">
+    <input class="pf-platform" aria-label="Platform" placeholder="Platform, e.g. ps2" value="${esc(platform)}">
+    <button class="btn ghost pf-remove" type="button" aria-label="Remove folder mapping">Remove</button></div>`;
+const platformFolderRows=m=>Object.entries(m||{}).map(([folder,platform])=>
+  platformFolderRow(folder,typeof platform==='string'?platform:(platform&&(platform.slug||platform.id))||'')).join('');
+const readPlatformFolderRows=box=>Object.fromEntries([...box.querySelectorAll('.mapping-row.platform-folder')]
+  .map(row=>[row.querySelector('.pf-folder').value.trim(),row.querySelector('.pf-platform').value.trim()])
+  .filter(([folder,platform])=>folder&&platform));
 const folderLines=m=>Array.isArray(m)
   ?m.map(x=>(x.platform||x.slug||'')+' = '+(x.folder||x.name||'')).join('\n')
   :Object.entries(m||{}).map(([k,v])=>k+' = '+v).join('\n');
@@ -11165,6 +11178,17 @@ RENDER.media=()=>settingsPage('Media Management',
      +'in your regions.')
   +`</details>`,
   ()=>{
+    const folderBox=$('#platform-folder-mappings'), folderAdd=$('#platform-folder-mapping-add');
+    if(folderBox&&folderAdd){
+      folderAdd.onclick=()=>{
+        folderBox.insertAdjacentHTML('beforeend',platformFolderRow('',''));
+        folderBox.lastElementChild.querySelector('.pf-folder').focus();
+      };
+      folderBox.addEventListener('click',event=>{
+        const remove=event.target.closest('.pf-remove');
+        if(remove) remove.closest('.mapping-row').remove();
+      });
+    }
     // XCI compression usually fails its round-trip; say so when it is ticked.
     const box=document.querySelector('[data-k="compress_switch_xci"]');
     if(!box) return;
